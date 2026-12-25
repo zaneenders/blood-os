@@ -11,8 +11,8 @@ priv fn checked(cmd: std.sys.Command) needs { std.sys.Process, std.sys.Stdio } f
     }
 }
 
-/// Packages imported as-is from the pin. The two adapted packages below
-/// use an explicit list of Blood files so their C helpers are never staged.
+/// Packages copied from the pin before toolchain compatibility fixes.
+/// PTY and Kitty use explicit file lists to exclude their C helpers.
 priv fn shared_packages() -> Vec<str> {
     ["vt", "ui/tokens", "terminal", "ansi", "verify", "image", "tls", "schedule", "http", "tar",
         "ui/doc", "fuzzy", "tui", "time"]
@@ -83,6 +83,18 @@ priv fn prepared() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
         if !std.sys.Fs.exists("../pkg/$name")? { return false }
     }
     true
+}
+
+/// The pinned HTTP and terminal packages predate Blood 0.0.23. Check for
+/// the applied patch first so repeated runs also work without the source
+/// checkout. Git refuses conflicting local edits without a partial write.
+priv fn adapt_toolchain() needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let patch = "bootstrap/blood-0.0.23.patch"
+    let git = std.sys.command("git")
+    git.args = ["-C", "..", "apply", "--no-index", "--reverse", "--check", patch.clone()]
+    if std.sys.Process.run_status(git)?.status is .Code { code: 0 } { return }
+    git.args = ["-C", "..", "apply", "--no-index", patch.clone()]
+    checked(git)?
 }
 
 /// Refresh local adapters on every run, even without the sibling checkout.
@@ -217,6 +229,7 @@ pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         try {
             prepare_workspace()?
+            adapt_toolchain()?
             retire_copy("../pkg/pty/pty.c", "fef9eeeb3c627ba86c4ac722cab357ddc7f63a9c")?
             retire_copy("../pkg/pty/README.md", "0f3e2e5b2625389d43e3cc62eb4068d2777018fa")?
             retire_copy("../pkg/ui/terminal/kitty_transfer.c", "ec76ad121ea441133ea9c3a0af49d77b4a9a4763")?

@@ -1,0 +1,175 @@
+diff --git a/pkg/http/algebra.blood b/pkg/http/algebra.blood
+index 2b860fc..8a61009 100644
+--- a/pkg/http/algebra.blood
++++ b/pkg/http/algebra.blood
+@@ -260,23 +260,20 @@ pub fn TraceContext.format(tc: TraceContext) -> str {
+ /// Converts a version-`00` [[TraceContext]] to a valid `std.log.SpanContext`, preserving
+ /// `flags`. Returns `Option.None` when `tc.version != 0` or either ID is all zero.
+ pub fn TraceContext.to_span_context(tc: TraceContext) -> Option<std.log.SpanContext> {
+-    if tc.version != 0u8 || trace_all_zero_16(tc.trace_id) || trace_all_zero_8(tc.parent_id) {
++    if tc.version != 0u8 {
+         return Option.None
+     }
+     let sc: std.log.SpanContext = std.log.SpanContext {
+-        trace_id: std.log.TraceId.from_bytes(tc.trace_id),
+-        span_id: std.log.SpanId.from_u64(std.bytes.load_u64_be(tc.parent_id, 0u64)),
++        trace_id: std.log.TraceId.from_bytes(tc.trace_id)?,
++        span_id: std.log.SpanId.from_u64(std.bytes.load_u64_be(tc.parent_id, 0u64))?,
+         flags: tc.flags,
+     }
+     Option.Some(sc)
+ }
+
+-/// Converts a valid `std.log.SpanContext` to a version-`00` [[TraceContext]], preserving
+-/// `flags`. Returns `Option.None` when the span context has a zero `trace_id` or `span_id`.
++/// Converts a `std.log.SpanContext` to a version-`00` [[TraceContext]], preserving
++/// `flags`. The span's ID types guarantee nonzero values.
+ pub fn TraceContext.from_span_context(sc: std.log.SpanContext) -> Option<TraceContext> {
+-    if !sc.is_valid() {
+-        return Option.None
+-    }
+     let trace_id: [u8; 16] = sc.trace_id.to_bytes()
+     let parent_id: [u8; 8] = [0u8; 8]
+     std.bytes.store_u64_be_slice(mut parent_id, 0u64, sc.span_id.as_u64())
+diff --git a/pkg/http/algebra_tests.blood b/pkg/http/algebra_tests.blood
+index 812affd..8a979b1 100644
+--- a/pkg/http/algebra_tests.blood
++++ b/pkg/http/algebra_tests.blood
+@@ -133,8 +133,8 @@ test "TraceContext converts to and from std.log.SpanContext" {
+         let tc: TraceContext = TraceContext.parse(valid) ?? { assert false; return }
+         let sc: std.log.SpanContext = tc.to_span_context() ?? { assert false; return }
+         assert sc.flags == tc.flags
+-        assert sc.to_traceparent() == Option.Some(tc.format())
+-        assert sc.to_traceparent() == Option.Some(valid.clone())
++        assert sc.to_traceparent() == tc.format()
++        assert sc.to_traceparent() == valid
+         let back: TraceContext = TraceContext.from_span_context(sc) ?? { assert false; return }
+         assert back == tc
+         assert back.format() == tc.format()
+@@ -162,22 +162,9 @@ test "TraceContext converts to and from std.log.SpanContext" {
+         flags: 1u8,
+     }).to_span_context() is Option.None
+
+-    // from_span_context rejects invalid SpanContext (zero trace_id or zero span_id).
+-    assert TraceContext.from_span_context(std.log.SpanContext {
+-        trace_id: std.log.TraceId.zero(),
+-        span_id: std.log.SpanId.from_u64(1u64),
+-        flags: 1u8,
+-    }) is Option.None
+-    assert TraceContext.from_span_context(std.log.SpanContext {
+-        trace_id: std.log.TraceId.from_u64s(1u64, 2u64),
+-        span_id: std.log.SpanId.zero(),
+-        flags: 1u8,
+-    }) is Option.None
+-    assert TraceContext.from_span_context(std.log.SpanContext {
+-        trace_id: std.log.TraceId.zero(),
+-        span_id: std.log.SpanId.zero(),
+-        flags: 0u8,
+-    }) is Option.None
++    // Invalid IDs are rejected before a SpanContext can be constructed.
++    assert std.log.TraceId.from_bytes([0u8; 16]) is Option.None
++    assert std.log.SpanId.from_u64(0u64) is Option.None
+ }
+
+ test "ResponseHead validates headers and builds SSE heads" {
+diff --git a/pkg/terminal/diff_tests.blood b/pkg/terminal/diff_tests.blood
+index 03a2e71..9b614fb 100644
+--- a/pkg/terminal/diff_tests.blood
++++ b/pkg/terminal/diff_tests.blood
+@@ -795,18 +795,19 @@ test "a two-line scroll away from the viewport center uses one hardware scroll"
+     assert tdt_is(out, 0, prefix)
+ }
+
+-test "random frames replay to the same screen" (ops: [u8; 24], sync: bool, rep: bool, bce: bool) {
++test "random frames replay to the same screen" (seed: u64) {
++    let t = std.tape.fresh(seed)
+     let g: Grid = new_grid(12, 4)
+-    let e: Encoder = new_encoder(sync)
+-    e.rep = rep
+-    e.bce = bce
++    let e: Encoder = new_encoder(t.pick(2) == 1)
++    e.rep = t.pick(2) == 1
++    e.bce = t.pick(2) == 1
+     let m: TdtVt = tdt_vt(12, 4)
+     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+     let ok: bool = loop (i: u64 = 0) {
+         if i >= 24 {
+             break true
+         } else {
+-            let b: u64 = ops[i].to_u64()
++            let b: u64 = t.pick(256)
+             let col: u64 = b % 12
+             let row: u64 = (b >> 3) % 4
+             let st: Style = tdt_style((b >> 5) & 3)
+diff --git a/pkg/terminal/grid_draw_tests.blood b/pkg/terminal/grid_draw_tests.blood
+index 8a57187..a8518c0 100644
+--- a/pkg/terminal/grid_draw_tests.blood
++++ b/pkg/terminal/grid_draw_tests.blood
+@@ -503,16 +503,17 @@ test "row compare scalar vector and tail lanes allocate nothing" {
+     assert ok
+ }
+
+-test "random wide narrow clipped ops preserve invariants" (ops: [u8; 24], clip_x: u8, clip_w: u8) {
++test "random wide narrow clipped ops preserve invariants" (seed: u64) {
++    let t = std.tape.fresh(seed)
+     let g: Grid = new_grid(12, 4)
+     let st: Style = style_fg_bg(palette(45), ansi(ANSI_BLACK))
+-    let cx: u64 = clip_x.to_u64() % 13
+-    let cw: u64 = clip_w.to_u64() % 13
++    let cx: u64 = t.pick(13)
++    let cw: u64 = t.pick(13)
+     let ok: bool = loop (i: u64 = 0) {
+         if i >= 24 {
+             break true
+         } else {
+-            let b: u64 = ops[i].to_u64()
++            let b: u64 = t.pick(256)
+             let col: u64 = b % 13
+             let row: u64 = (b >> 4) % 5
+             let kind: u64 = (b >> 2) & 7
+@@ -572,18 +573,20 @@ priv fn tgt_same_next(a: Grid, b: Grid) -> bool {
+ /// `put_str` writes runs of ASCII straight into the row; whatever is under them (wide glyphs,
+ /// their halves, a clip edge), the cells and the damage come out as cluster-by-cluster drawing
+ /// leaves them.
+-test "a string is drawn as its clusters would be one by one" (ops: [u8; 16], clip_x: u8, clip_w: u8) {
++test "a string is drawn as its clusters would be one by one" (seed: u64) {
++    let t = std.tape.fresh(seed)
+     let a: Grid = new_grid(12, 3)
+     let b: Grid = new_grid(12, 3)
+     let ok: bool = loop (i: u64 = 0) {
+         if i >= 16 {
+             break true
+         }
+-        let op: u64 = ops[i].to_u64()
++        let op: u64 = t.pick(256)
+         let st: Style = if op & 1 == 0 { default_style() } else { style_fg_bg(palette(45), ansi(ANSI_BLACK)) }
+         if i == 5 {
+-            push_clip(mut a, rect(clip_x.to_u64() % 13, 0, clip_w.to_u64() % 13, 3))
+-            push_clip(mut b, rect(clip_x.to_u64() % 13, 0, clip_w.to_u64() % 13, 3))
++            let clip = rect(t.pick(13), 0, t.pick(13), 3)
++            push_clip(mut a, clip)
++            push_clip(mut b, clip)
+         }
+         if i == 9 { commit(mut a); commit(mut b); }
+         if i == 12 { pop_clip(mut a); pop_clip(mut b); }
+diff --git a/pkg/terminal/input_tests.blood b/pkg/terminal/input_tests.blood
+index 27b09d9..506381a 100644
+--- a/pkg/terminal/input_tests.blood
++++ b/pkg/terminal/input_tests.blood
+@@ -516,12 +516,13 @@ test "decoding makes zero heap allocations" {
+
+ /// At `input[i] = if b < 64 { 27 } else if b < 96 { 91 } else if b < 112 { 60 …`: Bias toward the
+ /// bytes sequences are made of, so the decoder's branches get hit.
+-test "random bytes always make progress" (raw: [u8; 32], cut: u8) {
++test "random bytes always make progress" (seed: u64) {
++    let t = std.tape.fresh(seed)
+     provide { std.mem.Arena } {
+-        let n: u64 = 1 + cut.to_u64() % 32
++        let n: u64 = 1 + t.pick(32)
+         let input: [u8] = std.slice.new<u8>(n, 0)
+         for i in 0..n {
+-            let b: u8 = raw[i]
++            let b: u8 = t.pick(256).to_u8()
+             input[i] = if b < '@' { 27 } else if b < '`' { 91 } else if b < 'p' { 60 } else if b < 128 { 59 } else { b }
+         }
+         let d: Decoder = decoder()
