@@ -101,7 +101,7 @@ The [blood-wireguard client](https://github.com/zaneenders/blood-wireguard/blob/
 
 Check `ip route get PEER_IP` for the tunnel interface before selecting a saved host. `btail` lacks MagicDNS. Use an HTTPS name that resolves to the peer IP through local DNS or a hosts entry and matches the trusted certificate. A literal IP requires a certificate covering that IP. For a peer running ordinary OpenSSH, a saved `ssh://user@PEER_IP` endpoint also works with a verified host key and non-interactive login.
 
-The [isolated integration test](tests/loopback.md#rex-over-a-blood-tailnet) uses local control and a stock Tailscale peer. Hosted enrollment, real tailnet policy and production deployment remain unverified.
+The [isolated Rex integration test](tests/loopback.md#rex-over-a-blood-tailnet) uses local control and a stock Tailscale peer. A separate [hosted tunnel test](https://github.com/zaneenders/blood-wireguard/blob/main/TAILNET.md) verified browser enrollment and IP traffic. Rex sessions across physical machines on a hosted tailnet remain unverified.
 
 ## Copy, paste and files
 
