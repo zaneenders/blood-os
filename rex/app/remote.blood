@@ -242,7 +242,7 @@ priv fn switch_host(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStr
     }
     if !create && (id.is_empty() || (!back && block.is_empty())) { fail rex_error("Missing Rex session or block.") }
     if !c.disconnected { drain_rex(mut c, mut w, streams.len())? }
-    let next = if back { connect_app(opts.path)? } else { endpoint_control(route.address)? }
+    let next = if back { connect_app(opts.path)? } else { endpoint_control(route.address, opts.path)? }
     defer close_control(move next)
     let request = RexOptions { selection: id.clone(), exact: !create, create, inside: opts.inside.clone() }
     let target = AttachTarget { route, request, block, preview: !back && !create, open: docked(w) && w.sidebar.open }

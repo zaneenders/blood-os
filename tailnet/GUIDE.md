@@ -1,6 +1,33 @@
 # Blood OS tailnet
 
-**Experimental.** Try this on a Linux test machine with a local console. The service manages a system-wide tunnel. A disconnect affects all users and can interrupt remote shells. Keep an independent way back in. Stock Tailscale and Blood must not own the same routes. The service skips startup when it sees `tailscale0`. It never stops the stock daemon. Check for other overlapping routes or custom interface names yourself.
+**Experimental.** Keep an independent way back in. Choose one service per identity. The private Rex service owns a separate network namespace and can run beside stock Tailscale. The system-wide service skips startup when it sees `tailscale0`. Disconnecting either service can interrupt remote shells.
+
+## Private Rex service
+
+Build and enroll as described below. Use a recent blood-wireguard with the private `owners` snapshot. Install Rex at `~/.local/bin/rex` with support for `tailnet://` and `--tailscaled-socket`. The user service requires Linux user namespaces, TUN, systemd's resolved stub, Bash, util-linux, iproute2, slirp4netns and Node.js 22 or later. The Node adapters translate local Rex requests and relay TCP streams. Blood handles the network map, WireGuard, packet policy and peer identity records.
+
+Create `~/.local/state/blood-os/tailnet/rex-access.json` with mode 0600. Obtain device IDs and the numeric owner from a trusted tailnet inventory. On an already connected administration machine, inspect the ID, DNSName and UserID fields in `tailscale status --json`. Set `self` to the Blood device's stable ID. Allow only devices you trust with full terminal access.
+
+```json
+{"self":"BLOOD_STABLE_ID","owner":12345,"devices":["CLIENT_STABLE_ID"]}
+```
+
+Run as the desktop user. The installer enables the persistent user unit. For startup before login, enable lingering for the account if appropriate.
+
+```sh
+tailnet/install-rex.sh
+systemctl --user status blood-rex
+~/.local/lib/blood-rex/blood-tailnet user-status
+blood-rex --list
+```
+
+Use `http://BLOOD_FQDN:7297` in the remote Rex client. This endpoint uses WireGuard encryption and Rex owner authentication over IPv4. HTTP has no separate TLS layer. Use it only inside the authenticated tailnet. The listener allows the configured stable IDs belonging to the same user and disables the Rex file transfer API. The local adapter reads the current Blood map on each lookup and denies missing or expired identities. After editing the allowlist restart the unit to disconnect existing sessions.
+
+New Blood OS and Blood Rex instances prefer `$XDG_RUNTIME_DIR/blood-rex/server.sock` when present. An explicit `--socket` takes priority. Saved tailnet peers use the private dial socket for IPv4 ports 443 and 7297. HTTPS still verifies the original hostname. The private server has its own sessions and host list. Other host applications retain their usual routes and DNS.
+
+Use `blood-rex --list --socket "$XDG_RUNTIME_DIR/rex/server.sock"` to inspect the original server. To roll back, run `systemctl --user disable --now blood-rex` from an independent terminal, then reopen Blood Rex. Remove the user unit and run `systemctl --user daemon-reload` before switching to system-wide installation. Retain the enrolled identity. Changes to installed binaries take effect on the next service restart.
+
+Run `node --test tailnet/rex.test.cjs` for access and destination checks. For a live outbound check set `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_REX_LIVE_URL=https://PEER_FQDN` when running `blood test blood_rex -k 'live Blood Rex'`.
 
 ## Build and enroll once
 

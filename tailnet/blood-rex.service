@@ -1,0 +1,21 @@
+[Unit]
+Description=Blood OS private WireGuard network and Rex
+StartLimitIntervalSec=0
+ConditionPathExists=%h/.local/state/blood-os/tailnet/identity
+
+[Service]
+Type=exec
+UMask=0077
+RuntimeDirectory=blood-rex
+RuntimeDirectoryMode=0700
+WorkingDirectory=%h/.local/lib/blood-rex
+ExecStart=/usr/bin/bash ./network.sh
+Restart=always
+RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=2min
+RestartPreventExitStatus=2 3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

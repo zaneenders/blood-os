@@ -4,6 +4,8 @@ namespace blood_rex
 
 priv struct RexEndpoint {
     priv socket: str = "",
+    priv dial: str = "",
+    priv destination: str = "",
     priv address: Option<std.sys.SocketAddr> = .None,
     priv authority: str = "localhost",
     priv server_name: str = "",
@@ -66,7 +68,48 @@ priv fn endpoint_choices(address: str) -> Vec<str> {
     [secure.clone()]
 }
 
-priv fn network_control(address: str) -> RexControl
+// The per-user server and dial socket share one private network. Resolve
+// against its current map and pin the same IP for every stream.
+priv fn blood_peer(status: str, name: str) -> str fails { RexError } {
+    let found = ""
+    for line in status.lines() {
+        let fields = line.split("\t")
+        if fields.len() != 3 || fields[0] == "local" { continue }
+        if fields[1] != name && fields[2] != name && fields[2].split(".")[0] != name { continue }
+        if !found.is_empty() { fail rex_error("Ambiguous Blood tailnet peer.") }
+        found = fields[1].clone()
+    }
+    found
+}
+
+priv fn blood_route(home: str, name: str) -> (str, str) needs { std.os.Libc } fails { RexError } {
+    if !home.ends_with("/blood-rex/server.sock") { return ("", "") }
+    let root = home[0..home.len()-"/server.sock".len()]
+    let fd = std.os.open("$root/status", std.os.O_RDONLY, 0) ?? fail rex_error("Blood tailnet map unavailable.")
+    defer std.os.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    let buf = [0u8; 4096]
+    loop {
+        let n = fd.read(mut buf) ?? fail rex_error("Cannot read Blood tailnet map.")
+        if n == 0 { break }
+        if data.len()+n > 2097152 { fail rex_error("Oversized Blood tailnet map.") }
+        data.push_bytes(buf[0..n])
+    }
+    let key = name.lower()
+    let ip = blood_peer(data.to_str() ?? fail rex_error("Invalid Blood tailnet map."), key)?
+    if !ip.is_empty() { return ("$root/dial.sock", ip) }
+    if key.ends_with(".ts.net") || key.ends_with(".ts.net.") || key.starts_with("fd7a:115c:a1e0:") {
+        fail rex_error("Unknown Blood tailnet peer.")
+    }
+    let parsed = std.sys.IpAddr.parse(key) ?? return ("", "")
+    if parsed is .V4(v) {
+        let bytes = v.octets()
+        if bytes[0] == 100 && (bytes[1] & 192) == 64 { fail rex_error("Unknown Blood tailnet peer.") }
+    }
+    ("", "")
+}
+
+priv fn network_control(address: str, home: str) -> RexControl
     needs { std.os.Libc, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } fails { RexError }
 {
     let target = http.parse_url(address) ?? fail rex_error("Invalid Rex network endpoint.")
@@ -75,7 +118,9 @@ priv fn network_control(address: str) -> RexControl
     let port = target.port
     let authority = if port == http.default_port(target.scheme) { host.clone() } else { "$host:$port" }
     let name = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
-    let addrs = std.sys.Dns.resolve(name) ?? fail rex_error("Rex hostname unavailable.")
+    let (dial, peer) = blood_route(home, name)?
+    let addrs: Vec<str> = if dial.is_empty() { std.sys.Dns.resolve(name) ?? fail rex_error("Rex hostname unavailable.") }
+        else { [peer] }
     let roots: Option<tls.TrustStore> = if target.scheme is .Https {
         Option.Some(tls.TrustStore.system() ?? fail rex_error("Rex TLS roots unavailable."))
     } else { .None }
@@ -86,6 +131,7 @@ priv fn network_control(address: str) -> RexControl
         if std.perf.now_ns() >= deadline { break }
         let addr = std.sys.SocketAddr.parse_ip(ip, port) ?? { continue }
         let endpoint = RexEndpoint { address: .Some(addr), server_name: name.clone(), authority: authority.clone(),
+            dial: dial.clone(), destination: "$ip:$port\n",
             roots: roots.clone(), wall: std.sys.Clock.wall().ns, measured: std.perf.now_ns() }
         let c = connect_kind(move endpoint, "app") ?? { continue }
         return move c
@@ -139,14 +185,14 @@ priv fn ssh_control(address: str, token: str = "") -> RexControl
     move c
 }
 
-priv fn endpoint_control(address: str) -> RexControl
+priv fn endpoint_control(address: str, home: str = "") -> RexControl
     needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } fails { RexError }
 {
     if address.is_empty() || address.contains("\x00") { fail rex_error("No Rex host selected.") }
     if address.starts_with("unix:///") { return connect_app(address[7..address.len()].clone())? }
     if address.starts_with("/") { return connect_app(address)? }
     if address.starts_with("ssh://") { return ssh_control(address)? }
-    if address.starts_with("https://") || address.starts_with("http://") { return network_control(address)? }
+    if address.starts_with("https://") || address.starts_with("http://") { return network_control(address, home)? }
     if address.contains("/") { fail rex_error("Unsupported Rex host type.") }
-    network_control("https://$address")?
+    network_control("https://$address", home)?
 }

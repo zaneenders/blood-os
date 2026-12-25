@@ -17,20 +17,24 @@ priv fn zone(raw: str) -> str {
     "$label.ts.net"
 }
 
-priv fn show() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn show(runtime: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(["/usr/bin/systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "blood-tailnet.service"])
+    if !runtime.is_empty() {
+        cmd.args = ["--user", "show", "-p", "LoadState", "-p", "ActiveState", "blood-rex.service"]
+    }
     cmd.stdout = .Capture
     let result = std.sys.Process.run_status(cmd)?
     let state = result.stdout
     if !state.contains("LoadState=loaded\n") { std.sys.Stdio.eprintln("Tailnet service unavailable"); return }
     if state.contains("ActiveState=active\n") {
-        let text = std.sys.Fs.read_text(STATUS) ?? ""
+        let path = if runtime.is_empty() { STATUS } else { "$runtime/blood-rex/status" }
+        let text = std.sys.Fs.read_text(path) ?? ""
         if !zone(text).is_empty() { std.sys.Stdio.write_out(text)?; return }
         std.sys.Stdio.write_out("refreshing\n")?
     } else if state.contains("ActiveState=activating\n") { std.sys.Stdio.write_out("connecting\n")? }
     else if state.contains("ActiveState=deactivating\n") { std.sys.Stdio.write_out("stopping\n")? }
     else if state.contains("ActiveState=failed\n") { std.sys.Stdio.write_out("failed\n")? }
-    else if std.sys.Fs.exists("/sys/class/net/tailscale0")? { std.sys.Stdio.write_out("conflict\n")? }
+    else if runtime.is_empty() && std.sys.Fs.exists("/sys/class/net/tailscale0")? { std.sys.Stdio.write_out("conflict\n")? }
     else { std.sys.Stdio.write_out("stopped\n")? }
 }
 
@@ -59,7 +63,12 @@ pub fn main() -> u8 {
                 return soak(args[1], args[2], std.num.parse_u64(args[3]) ?? return 2, args[4])?
             }
             if args.len() != 1 { return 2 }
-            if args[0] == "status" { show()? }
+            if args[0] == "status" { show("")? }
+            else if args[0] == "user-status" {
+                let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? return 2
+                if !runtime.starts_with("/") { return 2 }
+                show(runtime)?
+            }
             else if args[0] == "configure-dns" { configure()? }
             else { return 2 }
             0u8

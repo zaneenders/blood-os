@@ -20,6 +20,8 @@ test "tailnet settings display presence without turning peer names into actions"
     assert w.status.radios.pending is .Some(req) && req.op == .TailStop
     assert radio_args(.TailStop, "--all", false) == ["systemctl","--no-ask-password","--no-block","stop","blood-tailnet.service"]
     assert radio_args(.TailStart, "", false)[3] == "start"
+    assert radio_args(.TailStatus, "", false, true) == ["blood-tailnet", "user-status"]
+    assert radio_args(.TailStop, "", false, true) == ["systemctl","--user","--no-block","stop","blood-rex.service"]
 }
 
 test "tailnet status fails closed on absent or malformed output and stock route conflict" {

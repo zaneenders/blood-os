@@ -600,3 +600,26 @@ test "server restart restores the exact session and a replacement with the same 
         assert client.done()
     }
 }
+
+test "Blood Rex selects a unique mapped peer for every channel" {
+    let rows = "local\t100.64.0.1\there.lab.ts.net\nonline\t100.64.0.2\ttower.lab.ts.net\n"
+    for host in ["tower", "tower.lab.ts.net", "100.64.0.2"] {
+        assert blood_peer(rows, host)? == "100.64.0.2"
+    }
+    assert blood_peer(rows, "here")?.is_empty()
+    assert blood_peer(rows, "missing")?.is_empty()
+    assert (try blood_peer("$rows$rows", "tower")).is_err()
+}
+
+test "live Blood Rex connects to a saved tailnet peer through the private dial socket" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let .Some(url) = std.sys.Env.var("BLOOD_REX_LIVE_URL") else { return }
+        let path = rex_path("")
+        assert path.ends_with("/blood-rex/server.sock")
+        let c = endpoint_control(url, path)?
+        defer close_control(move c)
+        assert c.path.dial.ends_with("/blood-rex/dial.sock")
+        let _ = rex_sessions(mut c)?
+    }
+}

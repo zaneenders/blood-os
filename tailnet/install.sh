@@ -14,6 +14,10 @@ helper=bin/blood-tailnet
 key="$HOME/.local/state/blood-os/tailnet/identity"
 dest=/var/lib/blood-tailnet
 unit=blood-tailnet.service
+if test -e "$HOME/.config/systemd/user/blood-rex.service"; then
+    echo "The private Rex service manages this identity. See tailnet/GUIDE.md." >&2
+    exit 2
+fi
 if ! test -x "$client" || ! test -x "$helper"; then
     echo "Build btail and blood_tailnet.main first. See tailnet/GUIDE.md." >&2
     exit 2

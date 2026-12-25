@@ -53,12 +53,16 @@ priv fn close_socket(move s: RexSocket) needs { std.os.Libc, std.sys.Random } {
     std.os.close_quiet(move fd)
 }
 
-priv fn rex_path(override_path: str) -> str needs { std.sys.Env } {
+priv fn rex_path(override_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if !override_path.is_empty() { return override_path.clone() }
     let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
-    if !dir.is_empty() { return "$dir/rex/server.sock" }
-    let uid = std.os.current_euid() ?? 0u32
-    "/run/user/$uid/rex/server.sock"
+    if dir.is_empty() {
+        let uid = std.os.current_euid() ?? 0u32
+        dir = "/run/user/$uid"
+    }
+    let primary = "$dir/blood-rex/server.sock"
+    if std.sys.Fs.exists(primary) ?? false { return primary }
+    "$dir/rex/server.sock"
 }
 
 priv fn wait_socket(fd: i32, events: i16, deadline: u64) needs { std.os.Libc } fails { RexError } {
@@ -226,12 +230,18 @@ priv fn open_channel(path: RexEndpoint, binary: bool, proto: str) -> RexSocket
 {
     // Use a single budget for dialing, TLS, and the WebSocket upgrade.
     let deadline = std.perf.now_ns() + REX_WAIT_NS
-    let fd = if path.address is .Some(addr) {
+    let fd = if !path.dial.is_empty() { unix_rex_socket(path.dial)? }
+    else if path.address is .Some(addr) {
         std.os.tcp_connect_addr(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 })) ?? fail rex_error("Rex host unavailable.")
     } else { unix_rex_socket(path.socket)? }
     let s = RexSocket { fd: move fd, binary }
     errdefer close_socket(move s)
     std.os.fcntl_nonblocking(rex_fd(s), true) ?? fail rex_error("Could not configure the Rex socket.")
+    if !path.dial.is_empty() {
+        let request = std.bytes.Bytes.new()
+        request.push_str(path.destination)
+        let _ = write_socket(s.fd, request.view_of(), deadline)?
+    }
     if path.roots is .Some(_) { start_tls(mut s, path, deadline)? }
     let path_part = if binary { "data" } else { "control" }
     let random = std.sys.Random.bytes(16) ?? fail rex_error("Could not create a WebSocket nonce.")

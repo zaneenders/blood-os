@@ -144,7 +144,7 @@ The desktop bar shows elapsed time while recording and briefly shows the filenam
 
 ### Tailnet
 
-Open **Settings → Tailnet** or search for **WireGuard** to connect, confirm a disconnect or view peer names, addresses and online status. The optional [Blood tailnet service](tailnet/GUIDE.md) reuses an enrolled identity, restarts after failures and resolves peer names through MagicDNS. Install it before using the controls. Keep stock Tailscale on a separate network stack.
+Open **Settings → Tailnet** or search for **WireGuard** to connect, confirm a disconnect or view peer names, addresses and online status. With the [private Blood Rex service](tailnet/GUIDE.md#private-rex-service) installed, these controls manage the Rex tunnel. Disconnecting it ends remote access through that endpoint. Blood OS prefers its Rex socket when available. The system-wide service remains available for machines without the private service.
 
 ### Wi-Fi, Bluetooth and power
 

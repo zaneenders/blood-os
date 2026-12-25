@@ -22,7 +22,13 @@ priv fn radio_probe(op: RadioOp) -> bool { op == .WifiStatus || op == .WifiList 
 
 priv fn radio_output(op: RadioOp) -> bool { radio_probe(op) || op == .Pair || op == .BlueScan }
 
-priv fn radio_args(op: RadioOp, id: str, ask: bool) -> Vec<str> {
+priv fn radio_args(op: RadioOp, id: str, ask: bool, private_rex: bool = false) -> Vec<str> {
+    if private_rex {
+        if op == .TailStatus { return ["blood-tailnet", "user-status"] }
+        if op == .TailStart || op == .TailStop {
+            return ["systemctl", "--user", "--no-block", if op == .TailStart { "start" } else { "stop" }, "blood-rex.service"]
+        }
+    }
     if (op == .Join || op == .Pair || op == .Connect || op == .Disconnect) && !radio_address(id) { return [] }
     match op {
         .TailStatus => ["blood-tailnet", "status"],
@@ -57,7 +63,7 @@ priv fn radio_args(op: RadioOp, id: str, ask: bool) -> Vec<str> {
 }
 
 priv fn start_radio(mut jobs: Vec<RadioJob>, move req: RadioRequest, now: u64, tools: str) -> bool
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
 {
     let op = req.op
     let password = move req.password
@@ -65,12 +71,19 @@ priv fn start_radio(mut jobs: Vec<RadioJob>, move req: RadioRequest, now: u64, t
     let ask = op == .Join && !password.is_empty()
     if ask && (password.len() > 128 || password.contains("\n") || password.contains("\r") ||
         password.contains("\x00")) { return false }
-    let argv = radio_args(op, req.id, ask)
+    let tail = tools == "/usr/bin" && (op == .TailStatus || op == .TailStart || op == .TailStop)
+    let home = if tail { std.sys.Env.var("HOME") ?? "" } else { "" }
+    let runtime = if tail { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "" } else { "" }
+    let private_rex = home.starts_with("/") && runtime.starts_with("/") &&
+        (std.sys.Fs.exists("$home/.config/systemd/user/blood-rex.service") ?? false)
+    let argv = radio_args(op, req.id, ask, private_rex)
     if argv.is_empty() { return false }
-    let dir = if op == .TailStatus && tools == "/usr/bin" { "/usr/local/bin" } else { tools.clone() }
+    let dir = if private_rex && op == .TailStatus { "$home/.local/lib/blood-rex" }
+        else if op == .TailStatus && tail { "/usr/local/bin" } else { tools.clone() }
     let cmd = std.sys.command("$dir/${argv[0]}")
     cmd.args = argv.slice(1, argv.len())
     cmd.env = .Some(["LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "TERM=dumb", "NO_COLOR=1"])
+    if private_rex { cmd.env = .Some(["LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=$runtime"]) }
     let options = std.sys.SpawnOptions {
         stdin: if ask || op == .Pair { .Pipe } else { .Null },
         stdout: if radio_output(op) { .Capture } else { .Null },
@@ -235,7 +248,7 @@ priv fn update_radio(mut w: Workspace, op: RadioOp, raw: str, success: bool, now
 }
 
 priv fn radio_turn(mut jobs: Vec<RadioJob>, mut w: Workspace, now: u64, tools: str = "/usr/bin", monitor: bool = true)
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
 {
     let panel = w.launcher.control
     let i = 0u64
