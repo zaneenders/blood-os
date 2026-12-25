@@ -1,0 +1,94 @@
+namespace blood_rex
+
+priv fn theme_hex(rgb: vt.Rgb) -> str {
+    let channels = [rgb.r, rgb.g, rgb.b]
+    "#${std.enc.hex_str(channels)}"
+}
+
+/// Use the same defaults as the Blood desktop. The xterm color cube and
+/// grayscale ramp remain unchanged.
+priv fn blood_theme_args() -> str {
+    let theme = graphical_palette()
+    let entries = Vec.new<str>()
+    for i in 0..16u64 { entries.push("$i=${theme_hex(theme.base_ansi[i])}") }
+    let fg = theme_hex(theme.base_fg)
+    let bg = theme_hex(theme.base_bg)
+    let cursor = theme_hex(theme.base_cursor)
+    "{\"foreground\":\"$fg\",\"background\":\"$bg\",\"cursor\":\"$cursor\",\"scheme\":\"dark\",\"palette\":${std.json.encode(entries)}}"
+}
+
+priv fn theme_rgb(raw: str) -> Option<vt.Rgb> {
+    let hex = if raw.len() == 7 && raw.starts_with("#") { raw[1..7] } else { raw }
+    if hex.len() != 6 { return .None }
+    let rgb = [0u8; 3]
+    if (std.enc.hex_decode(hex, mut rgb) ?? 0) != 3 { return .None }
+    .Some(vt.Rgb.new(rgb[0], rgb[1], rgb[2]))
+}
+
+priv fn theme_default(event: std.json.Value, name: str, fallback: vt.Rgb) -> Option<vt.Rgb> {
+    let .Some(field) = event.get_view(name) else { return .Some(fallback) }
+    let .Some(text) = field.as_str() else { return .None }
+    if text.is_empty() { .Some(fallback) } else { theme_rgb(text) }
+}
+
+/// Called only for nonce-qualified data events. Decode the whole theme
+/// before replacing any defaults. Program OSC overrides keep precedence.
+priv fn terminal_theme(mut p: View, event: std.json.Value) -> bool {
+    let .Some(fg) = theme_default(event, "foreground", vt.DEFAULT_FG_DARK) else { return false }
+    let .Some(bg) = theme_default(event, "background", vt.DEFAULT_BG_DARK) else { return false }
+    let .Some(cursor) = theme_default(event, "cursor", vt.DEFAULT_CURSOR_DARK) else { return false }
+    let scheme = if event.get_view("scheme") is .Some(value) { value.as_str() ?? { return false } } else { "" }
+    if !scheme.is_empty() && scheme != "light" && scheme != "dark" { return false }
+    let entries = field(event, "palette")
+    if (!entries.is_array() && !entries.is_null()) || entries.len() > 256 { return false }
+    let theme = vt.Palette.default_dark()
+    theme.base_fg = fg
+    theme.base_bg = bg
+    theme.base_cursor = cursor
+    for i in 0..entries.len() {
+        let .Some(entry) = entries.at_view(i) else { return false }
+        let .Some(pair) = entry.as_str() else { return false }
+        if pair.len() > 11 { return false }
+        let parts = pair.split("=")
+        if parts.len() != 2 { return false }
+        let index = std.num.parse_u64(parts[0]) ?? { return false }
+        if index > 255 { return false }
+        let .Some(rgb) = theme_rgb(parts[1]) else { return false }
+        if index < 16 { theme.base_ansi[index] = rgb }
+        else { theme.set(.Palette(index.to_u8()), rgb) }
+    }
+    theme.fg_override = p.term.palette.fg_override
+    theme.bg_override = p.term.palette.bg_override
+    theme.cursor_override = p.term.palette.cursor_override
+    for i in 0..p.term.palette.overrides.len() {
+        if p.term.palette.overrides[i] is .Some(color) { theme.set(.Palette(i.to_u8()), color) }
+    }
+    p.term.set_palette(move theme)
+    let light = scheme == "light" || (scheme.is_empty() &&
+        299 * bg.r.to_u64() + 587 * bg.g.to_u64() + 114 * bg.b.to_u64() >= 128000)
+    p.term.set_color_scheme(if light { .Light } else { .Dark })
+    drain_replies(mut p)
+    p.changed = true
+    p.palette_changed = true
+    true
+}
+
+/// A nested client uses the host terminal's defaults until it receives an
+/// explicit base palette. Send just the affected colors as per-cell SGR,
+/// keeping OSC palette changes out of the surrounding terminal.
+priv fn terminal_base_color(t: vt.Terminal, color: vt.Color, bg: bool) -> vt.Color {
+    let rgb = match color {
+        .Default => {
+            let base = if bg { t.palette.base_bg } else { t.palette.base_fg }
+            if base == (if bg { vt.DEFAULT_BG_DARK } else { vt.DEFAULT_FG_DARK }) { return color }
+            base
+        },
+        .Indexed(index) => {
+            let i = index.to_u64()
+            if i >= 16 || t.palette.base_ansi[i] == vt.DEFAULT_ANSI_COLORS[i] { return color }
+            t.palette.base_ansi[i]
+        },
+        .Rgb { .. } => return color,
+    }
+    .Rgb { r: rgb.r, g: rgb.g, b: rgb.b }
+}

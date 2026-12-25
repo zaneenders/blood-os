@@ -1,0 +1,117 @@
+namespace blood_rex
+
+// Include the opening and closing bracketed-paste markers in enqueue's 4 MiB.
+priv const COPY_LIMIT: u64 = 4_194_304 - 12
+
+// Only direct selection and explicit local copy commands publish. A VT
+// reply or a server event must never access the desktop clipboard.
+priv fn copied(mut w: Workspace, move text: str) {
+    w.files.clipboard = move text
+    w.files.published = w.embedded
+}
+
+pub fn Client.take_copy(mut c: Client) -> Option<str> {
+    if !std.mem.replace(mut c.state.files.published, false) { return .None }
+    .Some(c.state.files.clipboard.clone())
+}
+
+pub fn Client.receive_copy(mut c: Client, revision: u64, text: str) {
+    if c.state.files.published || c.state.files.clipboard_revision == revision || text.len() > COPY_LIMIT { return }
+    c.state.files.clipboard_revision = revision
+    c.state.files.clipboard = text.clone()
+}
+
+priv struct CopyResult {
+    priv id: u64 = 0,
+    priv total: u64 = 0,
+    priv text: str = "",
+}
+
+/// Ctrl-click copies an OSC 8 target locally. Never launch a server-supplied
+/// URI or forward it to the outer terminal's clipboard.
+priv fn copy_terminal_link(mut w: Workspace, i: u64, col: u64, row: u64) -> bool {
+    if !w.rex || previewing(w) || i >= w.views.len() { return false }
+    let t = w.views[i].term
+    if row >= t.rows() || col >= t.cols() { return false }
+    let .Some(link) = t.hyperlink_at(row, col) else { return false }
+    if link.uri.is_empty() || link.uri.len() > COPY_LIMIT || vt.check_paste(link.uri) is .Unsafe { .. } {
+        file_notice(mut w, "Invalid terminal link")
+        return true
+    }
+    if w.files.busy { file_notice(mut w, "Cancel the current transfer first"); return true }
+    clear_selection(mut w.views[i])
+    copied(mut w, move link.uri)
+    file_notice(mut w, "Link copied to Rex clipboard")
+    true
+}
+
+priv fn paste_copy(mut p: View, text: str) fails { RexError } {
+    if p.exit_code is .Some(code) { fail file_error(finished_notice(code)) }
+    if text.is_empty() { fail file_error("Rex clipboard is empty") }
+    if p.term.check_paste(text) is .Unsafe { has_newline, has_control, .. } {
+        if has_control { fail file_error("Cannot paste terminal controls") }
+        if has_newline && !p.term.modes().bracketed_paste { fail file_error("Multiline paste requires bracketed paste") }
+    }
+    let bytes = p.term.encode_paste(text)
+    if !enqueue(mut p, bytes.view_of()) { fail file_error("Paste queue full") }
+}
+
+/// Host input, deferred input and the private clipboard all use the
+/// destination terminal's current mode. Reject the whole paste on failure.
+priv fn paste_terminal(mut w: Workspace, text: str) {
+    let i = w.active
+    try { paste_copy(mut w.views[i], text)? } catch {
+        RexError { message, .. } => { file_notice(mut w, message); return },
+    }
+    clear_selection(mut w.views[i])
+    if w.views[i].term.viewport_offset() != 0 { scroll_active(mut w, .Bottom) }
+    file_notice(mut w, "")
+}
+
+/// Offset counts UTF-8 bytes. Pin the first result id even if another copy
+/// arrives between parts. Publish only a complete, consistent result.
+priv fn append_copy(mut copy: CopyResult, reply: std.json.Value, initial_format: bool) -> bool fails { RexError } {
+    let key = if initial_format { "content" } else { "data" }
+    let chunk = field(reply, key).as_str() ?? fail file_error("Missing clipboard text")
+    let id = number_field(reply, "id")
+    if initial_format && id == 0 {
+        if chunk.len() > COPY_LIMIT { fail file_error("Copy exceeds 4 MiB") }
+        if field(reply, "eof").as_bool() == .Some(false) ||
+            (field(reply, "total").as_u64() ?? chunk.len()) != chunk.len() { fail file_error("Incomplete scrollback") }
+        copy.text = move chunk
+        return true
+    }
+    let total = field(reply, "total").as_u64() ?? fail file_error("Missing copy size")
+    if total > COPY_LIMIT { fail file_error("Copy exceeds 4 MiB") }
+    if id == 0 || (copy.id != 0 && (copy.id != id || copy.total != total)) { fail file_error("Copy changed while reading") }
+    // format omits a false eof when it supplies a blob id.
+    let eof = if initial_format { field(reply, "eof").as_bool() ?? false }
+        else { field(reply, "eof").as_bool() ?? fail file_error("Missing copy progress") }
+    let end = copy.text.len() + chunk.len()
+    if end > total || eof != (end == total) || (!eof && chunk.is_empty()) { fail file_error("Incomplete copy") }
+    copy.id = id
+    copy.total = total
+    copy.text.push(chunk)
+    eof
+}
+
+/// One bounded RPC per turn leaves time for input and cancellation.
+priv fn copy_step(mut w: Workspace, mut c: RexControl, mut req: FileRequest) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let scrollback = req.command == "scrollback"
+    let id = req.copy.id
+    let initial = scrollback && id == 0
+    let offset = req.copy.text.len()
+    let method = if initial { "format" } else if scrollback { "blob_read" } else { "clipboard_read" }
+    let args = if initial { r#"{"format":"text","trim":true,"unwrap":true,"max_bytes":131072}"# }
+        else { "{\"id\":$id,\"offset\":$offset,\"max_bytes\":131072}" }
+    let reply = terminal_rpc(mut c, req.block, method, args)?
+    if !append_copy(mut req.copy, reply, initial)? {
+        file_notice(mut w, "Copying ${req.copy.text.len()} / ${req.copy.total} bytes")
+        return true
+    }
+    copied(mut w, std.mem.take(mut req.copy.text))
+    file_notice(mut w, "Copied ${w.files.clipboard.len()} bytes to Rex clipboard")
+    false
+}

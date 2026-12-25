@@ -1,0 +1,279 @@
+/// NetworkManager and BlueZ are independent of the render loop. A probe
+/// only reads cached state. Discovery and changes require a user action.
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum PairStep { Register, Pairing, Approved, Rejected, Paired }
+
+priv struct RadioJob {
+    priv child: std.sys.IoChild, priv op: RadioOp, priv deadline: u64,
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv target: str, priv step: PairStep = .Register, priv seen: u64 = 0,
+}
+
+priv fn close_radios(move jobs: Vec<RadioJob>) needs { std.sys.Process } {
+    for job in move jobs {
+        let RadioJob { child, .. } = move job
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn radio_probe(op: RadioOp) -> bool { op == .WifiStatus || op == .WifiList || op == .BlueStatus }
+
+priv fn radio_output(op: RadioOp) -> bool { radio_probe(op) || op == .Pair || op == .BlueScan }
+
+priv fn radio_args(op: RadioOp, id: str, ask: bool) -> Vec<str> {
+    if (op == .Join || op == .Pair || op == .Connect || op == .Disconnect) && !radio_address(id) { return [] }
+    match op {
+        .WifiStatus => ["nmcli", "-c", "no", "-t", "-e", "yes", "-f", "WIFI-HW,WIFI,CONNECTIVITY", "general", "status"],
+        .WifiList => ["nmcli", "-c", "no", "-t", "-e", "yes", "-f", "IN-USE,BSSID,SSID,SIGNAL,SECURITY",
+            "device", "wifi", "list", "--rescan", "no"],
+        .BlueStatus => ["busctl", "--system", "--json=short", "call", "org.bluez", "/",
+            "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+        .WifiOn | .WifiOff => ["nmcli", "radio", "wifi", if op == .WifiOn { "on" } else { "off" }],
+        .WifiScan => ["nmcli", "--wait", "12", "device", "wifi", "rescan"],
+        .Join => {
+            let args: Vec<str> = ["nmcli", "-c", "no", "--wait", "25"]
+            if ask { args.push("--ask") }
+            args.push("device")
+            args.push("wifi")
+            args.push("connect")
+            args.push(id.clone())
+            args
+        },
+        // bluetoothctl --timeout keeps the process alive and can mask a
+        // failed command with exit status 0. Only discovery needs that timer.
+        .BlueOn | .BlueOff => ["bluetoothctl", "power", if op == .BlueOn { "on" } else { "off" }],
+        .BlueScan => ["bluetoothctl", "--timeout", "10", "scan", "on"],
+        // One-shot pair skips agent registration. Start the interactive
+        // agent, then send the validated address once the agent is ready.
+        .Pair => ["bluetoothctl", "--agent", "DisplayYesNo"],
+        .Connect | .Disconnect => ["bluetoothctl",
+            if op == .Connect { "connect" } else { "disconnect" }, id.clone()],
+        .Idle => [],
+    }
+}
+
+priv fn start_radio(mut jobs: Vec<RadioJob>, move req: RadioRequest, now: u64, tools: str) -> bool
+    needs { std.sys.Process }
+{
+    let op = req.op
+    let password = move req.password
+    defer std.text.zeroize(mut password)
+    let ask = op == .Join && !password.is_empty()
+    if ask && (password.len() > 128 || password.contains("\n") || password.contains("\r") ||
+        password.contains("\x00")) { return false }
+    let argv = radio_args(op, req.id, ask)
+    if argv.is_empty() { return false }
+    let cmd = std.sys.command("$tools/${argv[0]}")
+    cmd.args = argv.slice(1, argv.len())
+    cmd.env = .Some(["LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "TERM=dumb", "NO_COLOR=1"])
+    let options = std.sys.SpawnOptions {
+        stdin: if ask || op == .Pair { .Pipe } else { .Null },
+        stdout: if radio_output(op) { .Capture } else { .Null },
+        stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) ?? return false
+    // Never put Wi-Fi keys in command arguments, the environment, logs or a
+    // temporary file. A single line fits into the fresh pipe without waiting.
+    if ask {
+        let line = std.bytes.Bytes.new()
+        line.push_str(password)
+        line.push_str("\n")
+        let ok = (try child.write_all(line.view_of())).is_ok()
+        line.zeroize()
+        child.close_stdin()
+        if !ok { std.sys.IoChild.abort(move child); return false }
+    }
+    let seconds = if radio_probe(op) { 5u64 } else if op == .Pair { 50u64 } else if op == .Join { 30u64 } else { 22u64 }
+    jobs.push_linear(RadioJob { child: move child, op, target: move req.id, deadline: now+seconds*1_000_000_000 })
+    true
+}
+
+priv fn radio_done(mut job: RadioJob, now: u64) -> Option<bool> {
+    if now >= job.deadline { return .Some(false) }
+    if radio_output(job.op) {
+        for i in 0..8u64 {
+            let n = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => return .None,
+                std.sys.IoError { .. } => return .Some(false),
+            }
+            if job.output.len() > 1_048_576 { return .Some(false) }
+            if n == 0 { break }
+            if i == 7 { return .None }
+        }
+    }
+    let .Some(status) = job.child.try_wait() ?? { return .Some(false) } else { return .None }
+    if !(status is .Code { code: 0 }) { return .Some(false) }
+    if job.op == .Pair { return .Some(job.step == .Paired) }
+    if job.op == .BlueScan {
+        let output = job.output.to_str() ?? ""
+        return .Some((output.starts_with("Discovery started\n") || output.contains("\nDiscovery started\n")) &&
+            !output.contains("Failed to start discovery"))
+    }
+    .Some(true)
+}
+
+priv fn pair_code(output: str) -> str {
+    let parts = output.split("[agent] Confirm passkey ")
+    if parts.len() < 2 { return "" }
+    let text = parts[parts.len()-1]
+    if text.len() < 6 { return "" }
+    for i in 0..6u64 { if text.byte(i) < 48 || text.byte(i) > 57 { return "" } }
+    if !text[6..text.len()].starts_with(" (yes/no)") { return "" }
+    text[0..6].clone()
+}
+
+priv fn pair_line(output: str, line: str) -> bool {
+    output.starts_with("$line\n") || output.contains("\r$line\n") || output.contains("\n$line\n")
+}
+
+priv fn pairing(mut w: Workspace, mut job: RadioJob) -> bool needs { std.sys.Process } {
+    if job.step == .Paired { return true }
+    if w.launcher.control != .Bluetooth && (job.step == .Register || job.step == .Pairing) {
+        if w.status.radios.code.is_empty() { return false }
+        w.status.radios.answer = .Some(false)
+    }
+    if job.seen != job.output.len() {
+        let output = job.output.to_str() ?? return true
+        job.seen = job.output.len()
+        if output.contains("Failed to register agent") || output.contains("Failed to pair:") ||
+            output.contains("No default controller available") || output.contains("Device ${job.target} not available") ||
+            output.contains("[agent] Enter PIN code") || output.contains("[agent] Enter passkey") { return false }
+        if job.step == .Register {
+            if !pair_line(output, "Agent registered") { return true }
+            let line = std.bytes.Bytes.new()
+            line.push_str("pair ${job.target}\n")
+            job.child.write_all(line.view_of()) ?? return false
+            job.step = .Pairing
+            job.output = std.bytes.Bytes.new()
+            job.seen = 0
+            return true
+        }
+        if pair_line(output, "Pairing successful") {
+            if job.step == .Rejected || !w.status.radios.code.is_empty() { return false }
+            job.child.write_all(b"quit\n") ?? return false
+            job.child.close_stdin()
+            job.step = .Paired
+            return true
+        }
+        if job.step == .Pairing && w.status.radios.code.is_empty() {
+            let code = pair_code(output)
+            if !code.is_empty() {
+                w.status.radios.code = move code
+                refresh_controls(mut w)
+            }
+        }
+    }
+    if w.status.radios.code.is_empty() { return true }
+    if std.mem.replace(mut w.status.radios.answer, .None) is .Some(yes) {
+        if yes { job.child.write_all(b"yes\n") ?? return false } else { job.child.write_all(b"no\n") ?? return false }
+        job.step = if yes { .Approved } else { .Rejected }
+        w.status.radios.code = ""
+        refresh_controls(mut w)
+    }
+    true
+}
+
+priv fn radio_notice(op: RadioOp, pending: bool, success: bool) -> str {
+    if pending {
+        return match op {
+            .Pair => "Pairing device…", .Connect | .Join => "Connecting…", .Disconnect => "Disconnecting…",
+            .WifiScan => "Scanning for networks…", .BlueScan => "Searching for devices…", _ => "Updating…",
+        }
+    }
+    if success { return if op == .Pair { "Device paired" } else { "" } }
+    match op {
+        .Join => "Join failed. Check the password.",
+        .Pair => "Pairing failed or cancelled",
+        .Connect => "Could not connect to device",
+        .Disconnect => "Could not disconnect device",
+        .BlueScan | .WifiScan => "Scan failed. Check radio power.",
+        _ => "Could not change radio power",
+    }
+}
+
+priv fn update_radio(mut w: Workspace, op: RadioOp, raw: str, success: bool, now: u64) {
+    let kind = radio_control(op)
+    if op == .BlueStatus {
+        let next = if success { blue_status(raw) } else { Bluetooth {} }
+        if w.status.radios.blue == next { return }
+        w.status.radios.blue = move next
+    } else if op == .WifiStatus {
+        let next = if success { wifi_status(raw) } else { Wifi {} }
+        w.status.radios.list = next.powered
+        if next.powered { next.networks = std.mem.take(mut w.status.radios.wifi.networks) }
+        let previous = std.mem.replace(mut w.status.radios.wifi, move next)
+        if previous.powered == w.status.radios.wifi.powered && previous.blocked == w.status.radios.wifi.blocked &&
+            previous.known == w.status.radios.wifi.known && previous.connectivity == w.status.radios.wifi.connectivity { return }
+    } else if op == .WifiList {
+        let next = if success { wifi_networks(raw) } else { [] }
+        if w.status.radios.wifi.networks == next { return }
+        w.status.radios.wifi.networks = move next
+    } else {
+        w.status.radios.busy = .Idle
+        w.status.radios.code = ""
+        w.status.radios.answer = .None
+        w.status.radios.notice_for = kind
+        w.status.radios.notice = radio_notice(op, false, success)
+        w.status.radios.until = now + 6_000_000_000
+        if kind == .Wifi { w.status.radios.wifi_due = 0 } else { w.status.radios.blue_due = 0 }
+        diagnose(mut w, .Radio { op, success })
+    }
+    w.redraw = true
+    if w.launcher.control == kind { refresh_controls(mut w) }
+}
+
+priv fn radio_turn(mut jobs: Vec<RadioJob>, mut w: Workspace, now: u64, tools: str = "/usr/bin", monitor: bool = true)
+    needs { std.sys.Process }
+{
+    let panel = w.launcher.control
+    let i = 0u64
+    while i < jobs.len() {
+        let op = jobs[i].op
+        let done = radio_done(mut jobs[i], now)
+        if done.is_none() && (op != .Pair || pairing(mut w, mut jobs[i])) {
+            i += 1
+            continue
+        }
+        let job = jobs.swap_remove(i) ?? break
+        let RadioJob { child, output, .. } = move job
+        let success = done == .Some(true)
+        if success { let _ = std.sys.IoChild.wait(move child) ?? .Unknown }
+        else { std.sys.IoChild.abort(move child) }
+        update_radio(mut w, op, output.to_str() ?? "", success, now)
+    }
+    if w.status.radios.until != 0 && now >= w.status.radios.until {
+        w.status.radios.until = 0
+        w.status.radios.notice = ""
+        if panel == w.status.radios.notice_for { w.redraw = true }
+    }
+    if std.mem.replace(mut w.status.radios.pending, .None) is .Some(req) {
+        let op = req.op
+        w.status.radios.notice_for = radio_control(op)
+        w.status.radios.notice = radio_notice(op, true, false)
+        w.status.radios.until = 0
+        if !start_radio(mut jobs, move req, now, tools) { update_radio(mut w, op, "", false, now) }
+        w.redraw = true
+    }
+    if w.way.dedicated { return }
+    let probing_wifi = false
+    let probing_blue = false
+    for job in jobs {
+        if job.op == .WifiStatus || job.op == .WifiList { probing_wifi = true }
+        if job.op == .BlueStatus { probing_blue = true }
+    }
+    if !probing_wifi && (monitor || panel == .Wifi || w.status.radios.list) {
+        if w.status.radios.list {
+            w.status.radios.list = false
+            if !start_radio(mut jobs, RadioRequest { op: .WifiList }, now, tools) { update_radio(mut w, .WifiList, "", false, now) }
+        } else if now >= w.status.radios.wifi_due {
+            w.status.radios.wifi_due = now + (if panel == .Wifi { 4_000_000_000u64 } else { 20_000_000_000u64 })
+            if !start_radio(mut jobs, RadioRequest { op: .WifiStatus }, now, tools) { update_radio(mut w, .WifiStatus, "", false, now) }
+        }
+    }
+    if !probing_blue && (monitor || panel == .Bluetooth) && now >= w.status.radios.blue_due {
+        w.status.radios.blue_due = now + (if panel == .Bluetooth { 2_000_000_000u64 } else { 20_000_000_000u64 })
+        if !start_radio(mut jobs, RadioRequest { op: .BlueStatus }, now, tools) { update_radio(mut w, .BlueStatus, "", false, now) }
+    }
+}

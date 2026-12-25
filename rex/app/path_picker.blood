@@ -1,0 +1,94 @@
+/// Server paths are fetched only for a local Tab request in the server side
+/// of a file command. No upload or local destination path goes over the wire.
+namespace blood_rex
+
+priv fn server_path_prompt(w: Workspace, menu: ActionMenu) -> bool {
+    if menu.kind != .Argument || menu.items.len() != 1 || !menu.first_arg.is_empty() ||
+        w.views.is_empty() || w.views[w.active].creator != "com.superlogical.terminal" ||
+        w.layout.forwarded.contains(menu.target) { return false }
+    let cmd = menu.items[0]
+    (cmd.kind == .File && cmd.id == "download") ||
+        (cmd.kind == .Local && (cmd.id == "pane.open.file" || cmd.id == "pane.open.directory"))
+}
+
+priv fn path_query(input: str, files: bool) -> str {
+    let at = input.len()
+    while at > 0 && input.byte(at-1) != '/' { at -= 1 }
+    if input == "~" { at = 1 }
+    let path = quoted(input[0..at])
+    let prefix = quoted(input[at..input.len()])
+    "{\"path\":$path,\"prefix\":$prefix,\"files\":$files,\"limit\":300}"
+}
+
+priv fn valid_path(text: str) -> bool {
+    if text.is_empty() || text.len() > 16384 { return false }
+    for cp in text.chars() { if cp < 32 || (cp >= 127 && cp < 160) { return false } }
+    true
+}
+
+priv fn path_rows(data: std.json.Value, dirs_only: bool) -> Vec<RexCommand> {
+    let list = Vec.new<RexCommand>()
+    let base = text_field(data, "path")
+    if !base.starts_with("/") || !valid_path(base) || text_field(data, "status") != "ok" { return list }
+    let dir = if base.ends_with("/") { base.clone() } else { "$base/" }
+    let .Some(entries) = data.get_view("entries") else { return list }
+    for i in 0..std.num.min(300u64, entries.len()) {
+        let .Some(row) = entries.at_view(i) else { continue }
+        let file = field(row, "file").as_bool() ?? false
+        if dirs_only && file { continue }
+        let name = text_field(row, "name")
+        if !valid_path(name) || name == "." || name == ".." || name.contains("/") { continue }
+        let title = if file { name.clone() } else { "$name/" }
+        let path = "$dir$title"
+        if path.len() > 16384 { continue }
+        list.push(RexCommand { id: path, kind: .Choice, title: action_label(title),
+            detail: if file { "File" } else { "Directory" } })
+    }
+    list
+}
+
+priv fn path_target(w: Workspace) -> bool {
+    w.actions.menu.target == active_block(w) && w.actions.menu.window == selected_window(w) &&
+        !remote_blocked(w) && !previewing(w) && !w.done
+}
+
+// Selecting a choice only edits the pending argument. It cannot confirm a
+// transfer or open the selected file without a second, explicit Enter.
+priv fn fill_path(mut w: Workspace, value: str) {
+    if !path_target(w) { close_menu(mut w); action_notice(mut w, "Action target changed"); return }
+    let .Some(cmd) = w.actions.menu.path_command.clone() else { return }
+    let path = value.clone()
+    let _ = command_prompt(mut w, cmd, "")
+    w.actions.menu.query = path
+    w.actions.menu.cursor = w.actions.menu.query.len()
+}
+
+priv fn service_paths(mut c: RexControl, mut w: Workspace)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    w.actions.menu.complete_path = false
+    if !server_path_prompt(w, w.actions.menu) || !path_target(w) {
+        close_menu(mut w)
+        action_notice(mut w, "Action target changed")
+        return
+    }
+    let target = active_block(w)
+    let cmd = w.actions.menu.items[0].clone()
+    let dirs_only = cmd.id == "pane.open.directory"
+    let draft = w.actions.menu.query.clone()
+    let data = try { terminal_rpc(mut c, target, "list_dir", path_query(draft, !dirs_only))? } catch {
+        RexError { rejected: true, .. } => std.json.Value.Null,
+        _ => ?,
+    }
+    let rows = path_rows(data, dirs_only)
+    if rows.is_empty() {
+        w.actions.menu.confirm = if text_field(data, "status") == "ok" { "No matching entries" } else { "Cannot list this path" }
+        w.redraw = true
+        return
+    }
+    let hint = if field(data, "truncated").as_bool() ?? false { "First 300 entries. Esc to narrow the path" }
+        else { "Filter entries" }
+    let menu = ActionMenu { kind: .Targets, title: "Choose Server Path", target, hint,
+        items: rows, path_command: .Some(move cmd), first_arg: draft, confirm: "Enter to fill path" }
+    begin_menu(mut w, move menu)
+}

@@ -1,0 +1,129 @@
+/// The root process owns PAM until logout. Only a child with the verified
+/// account's groups, gid and uid may start the user-facing launcher.
+namespace desktop
+
+@derive(Copy)
+@repr(C)
+priv struct Passwd {
+    priv name: u64, priv reserved: u64, priv uid: u32, priv gid: u32,
+    priv gecos: u64, priv home: u64, priv shell: u64,
+}
+
+priv struct Account {
+    priv user: str, priv uid: u32, priv gid: u32, priv home: str, priv shell: str,
+}
+
+priv extern service AccountSys {
+    fn get(name: std.ffi.CStr) -> u64 = "getpwnam";
+    fn groups(name: std.ffi.CStr, gid: u32) -> i32 = "initgroups";
+    fn set_gid(gid: u32) -> i32 = "setgid";
+    fn set_uid(uid: u32) -> i32 = "setuid";
+    fn uid() -> u32 = "getuid";
+    fn euid() -> u32 = "geteuid";
+    fn gid() -> u32 = "getgid";
+    fn owner(fd: i32, uid: u32, gid: u32) -> i32 = "fchown";
+    fn perms(fd: i32, mode: u32) -> i32 = "fchmod";
+    fn cd(path: std.ffi.CStr) -> i32 = "chdir";
+    fn fork() -> i32 = "fork";
+    fn wait(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn close_fds(low: u32, high: u32, flags: i32) -> i32 = "close_range";
+    fn exit(code: i32) = "_exit";
+    fn option(key: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+}
+
+priv fn passwd_text(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0 { return "" }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let text = std.bytes.Bytes.new()
+    for i in 0..4096u64 {
+        let b = p.read_at(i)
+        if b == 0 { return text.to_str() ?? "" }
+        text.push_byte(b)
+    }
+    ""
+}
+
+priv fn lookup_user(user: str, name: std.ffi.CStr) -> Option<Account> needs { AccountSys, Login, std.Unsafe } {
+    let addr = AccountSys.get(name)
+    if addr == 0 { return .None }
+    let pw = std.ffi.Ptr.from_raw<Passwd>(addr).read()
+    if pw.uid < 1000 || pw.uid == 65534 || pw.gid == 0 || pw.name == 0 || Login.same(pw.name, name) != 0 { return .None }
+    let home = passwd_text(pw.home)
+    let shell = passwd_text(pw.shell)
+    // Never substitute a graphical session for a restricted shell.
+    if !home.starts_with("/") || (shell != "/bin/bash" && shell != "/usr/bin/bash") { return .None }
+    .Some(Account { user: user.clone(), uid: pw.uid, gid: pw.gid, home, shell })
+}
+
+priv fn session_env(t: Transaction, account: Account) -> std.sys.EnvMap
+    needs { Pam } fails { std.Malformed }
+{
+    let env = std.sys.EnvMap.from([("HOME", account.home.clone()), ("USER", account.user.clone()),
+        ("LOGNAME", account.user.clone()), ("SHELL", account.shell.clone()), ("TERM", "linux"),
+        ("LANG", "C.UTF-8"), ("PATH", "/usr/local/bin:/usr/bin")])?
+    // Keep the session information provided by pam_systemd. Never inherit
+    // the greeter's environment, search path or display settings.
+    for key in [c"XDG_RUNTIME_DIR", c"XDG_SESSION_ID", c"XDG_SEAT", c"XDG_VTNR", c"XDG_SESSION_TYPE",
+            c"XDG_SESSION_CLASS", c"DBUS_SESSION_BUS_ADDRESS", c"LANG"] {
+        if Pam.env(t.handle, key) is .Some(value) {
+            env = std.sys.EnvMap.set(env, key.to_str()?, value.to_str()?)?
+        }
+    }
+    env
+}
+
+priv fn launch_user(account: Account, home: std.ffi.CStr, env: std.sys.EnvMap) -> i32
+    needs { AccountSys, std.sys.ProcSys } fails { std.os.Errno }
+{
+    if account.uid == 0 || AccountSys.set_gid(account.gid) != 0 || AccountSys.set_uid(account.uid) != 0 ||
+        AccountSys.uid() != account.uid || AccountSys.euid() != account.uid || AccountSys.gid() != account.gid ||
+        AccountSys.close_fds(3, 0xffffffff, 0) != 0 || AccountSys.cd(home) != 0 { return 126 }
+    let path = "/usr/local/lib/blood-login/session"
+    std.sys.exec_replace(path, [path.clone(), "--desktop"], env)?
+    127
+}
+
+priv fn wait_for_user(pid: i32) -> bool needs { AccountSys } {
+    let status = 0i32
+    loop {
+        let result = try { AccountSys.wait(pid, mut status, 0)? } catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; -1i32 },
+        }
+        return result == pid && status == 0
+    }
+}
+
+priv fn start_session(mut t: Transaction, user: str) -> bool
+    needs { std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.ProcSys, Pam, Login, AccountSys }
+{
+    if !t.authenticated || t.handle == 0 || t.result != 0 || !valid_account(user) || !foreground_vt(1) { return false }
+    let name = std.ffi.CStr.from_str(user) ?? return false
+    if !same_account(t, name) { return false }
+    let .Some(account) = lookup_user(user, name) else { return false }
+    let home = std.ffi.CStr.from_str(account.home) ?? return false
+    let st = std.sys.zero_stat()
+    if (std.os.Libc.fstat(0, mut st) ?? -1) != 0 || std.sys.stat_uid(st) != 0 ||
+        device_major(std.sys.stat_rdev(st)) != 4 || device_minor(std.sys.stat_rdev(st)) != 1 { return false }
+    if AccountSys.groups(name, account.gid) != 0 { return false }
+    // Once process groups have changed the service must be restarted on
+    // any failure. Never exec a fresh getty inside an existing PAM scope.
+    t.session_started = true
+    t.result = Pam.credentials(t.handle, 2) // PAM_ESTABLISH_CRED
+    if t.result != 0 { return false }
+    t.credentials = true
+    t.result = Pam.open(t.handle, 0)
+    if t.result != 0 { return false }
+    t.opened = true
+    if !same_account(t, name) { return false }
+    let env = session_env(t, account) ?? return false
+    if AccountSys.perms(0, 0o600) != 0 || AccountSys.owner(0, account.uid, std.sys.stat_gid(st)) != 0 { return false }
+    defer { let _ = AccountSys.owner(0, 0, std.sys.stat_gid(st)); let _ = AccountSys.perms(0, 0o600) }
+    let pid = AccountSys.fork()
+    if pid < 0 { return false }
+    if pid == 0 {
+        let failure = launch_user(account, home, env) ?? 127
+        AccountSys.exit(failure)
+        return false
+    }
+    wait_for_user(pid)
+}

@@ -1,0 +1,55 @@
+/// Operations in the local command palette only. Confirmations are never sent
+/// to the server, and block methods cannot be substituted by user input.
+namespace blood_rex
+
+priv fn terminal_operation(id: str) -> bool {
+    id == "terminal.clear" || id == "terminal.reset" || id == "terminal.theme.dark"
+}
+
+priv fn terminal_confirmed(id: str, word: str) -> bool {
+    (id == "terminal.clear" && word == "clear") || (id == "terminal.reset" && word == "reset") ||
+        (id == "terminal.theme.dark" && word.is_empty())
+}
+
+priv fn terminal_target(w: Workspace) -> bool {
+    action_available(w) && !sidebar_focused(w) && w.active < w.views.len() &&
+        w.views[w.active].creator == "com.superlogical.terminal"
+}
+
+priv fn terminal_action(mut w: Workspace, mut c: RexControl, req: FileRequest)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !terminal_target(w) || active_block(w) != req.block || selected_window(w) != req.window ||
+        !terminal_confirmed(req.command, req.source) {
+        fail file_error("Terminal changed. Command cancelled")
+    }
+    let i = w.active
+    if req.command == "terminal.theme.dark" {
+        let _ = terminal_rpc(mut c, req.block, "set_theme", blood_theme_args())?
+        // The owner may change before the RPC completes. Apply colors only
+        // when the server actually announces them on this block's stream.
+        let owner = w.views[i].owner
+        file_notice(mut w, if !owner.is_empty() && owner != c.client_id {
+            "Blood Dark queued until this client owns the pane"
+        } else { "Blood Dark requested" })
+        return
+    }
+    if req.command == "terminal.clear" {
+        // Clear is a no-op in a full-screen app. Check the live server as
+        // well as the local VT, which may still have output to consume.
+        if w.views[i].term.is_alt_screen() ||
+            text_field(optional_terminal_info(mut c, req.block, "modes")?, "screen") == "alternate" {
+            fail file_error("Leave the full-screen app before clearing")
+        }
+        let _ = terminal_rpc(mut c, req.block, "clear", "{}")?
+        file_notice(mut w, "Screen and scrollback cleared")
+    } else {
+        let _ = terminal_rpc(mut c, req.block, "reset", "{}")?
+        file_notice(mut w, "Terminal reset. Program still running")
+    }
+    // Rex emits the erase or reset sequence in order with PTY output. A
+    // second local reset could discard text printed immediately afterwards.
+    clear_selection(mut w.views[i])
+    scroll_active(mut w, .Bottom)
+    w.files.info = TerminalInfo {}
+}

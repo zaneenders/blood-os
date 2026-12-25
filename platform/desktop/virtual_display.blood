@@ -1,0 +1,32 @@
+/// The simulated console runs its normal renderer with a user-space
+/// framebuffer. Only the private test build includes this layer.
+namespace desktop
+
+priv layer VirtualScreen: Display needs { linuxvt.Console, std.sys.Env, std.sys.Fs } {
+    fn open(mut grid: [u32], preview: u32) -> i32 {
+        let failure = std.sys.Env.var("BLOOD_OS_TEST_DISPLAY_FAILURE") ?? ""
+        if failure == "open" || preview != 0 { return 0 }
+        if !linuxvt.Console.offscreen(mut grid, 1280, 800, 20) { return 0 }
+        grid[0] = grid[2] * 80
+        grid[1] = grid[3] * 24
+        1i32
+    }
+    fn start() -> i32 { if (std.sys.Env.var("BLOOD_OS_TEST_DISPLAY_FAILURE") ?? "") == "start" { 0 } else { 1 } }
+    fn poll() -> i32 { 0 }
+    fn close() { linuxvt.Console.close() }
+    fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32) {
+        linuxvt.Console.glyph(mut pixels, stride, x, y, cp, fg, style)
+    }
+    fn present(pixels: [u32], stride: u32) { test_frame(pixels, stride) }
+    fn present_regions(pixels: [u32], stride: u32, regions: [Bounds]) {
+        if regions.len != 0 { test_frame(pixels, stride) }
+    }
+}
+
+priv fn test_frame(pixels: [u32], stride: u32) needs { std.sys.Fs } {
+    let frame = std.bytes.Bytes.with_capacity(8 + pixels.len * 4)
+    frame.push_u32_le(stride / 80)
+    frame.push_u32_le((pixels.len / stride.to_u64() / 24).to_u32())
+    for pixel in pixels { frame.push_u32_le(pixel) }
+    let _ = std.sys.Fs.write_atomic("frame.rgb", frame.view_of()) ?? ()
+}

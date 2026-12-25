@@ -1,0 +1,93 @@
+namespace blood_login
+
+test "native tty1 inherits the getty terminal and selects an account without shell interpolation" {
+    assert account_config("alex")? == "alex\n"
+    assert graphical_unit().contains("ExecStart=\nExecStart=$GREETER --tty1")
+    // Machine-specific boot ordering belongs in a separate local drop-in.
+    assert !graphical_unit().contains("[Unit]")
+    for flag in ["StandardInput=null", "--autologin", "/home/", "PAMName=", "sh -c"] {
+        assert !graphical_unit().contains(flag)
+    }
+    for value in ["", "root", "-f", ".bad", "a b", "a;b", "a\nb", "a'"] {
+        let invalid = try { let _ = account_config(value)?; false } catch { std.Malformed { .. } => true }
+        assert invalid
+    }
+}
+
+test "same Arch getty and PAM path with no autologin" {
+    let config = unit()
+    assert config.contains("ExecStart=\nExecStart=-/usr/bin/agetty ")
+    assert config.contains("--issue-file /etc/blood-login/tty1.issue - \x24{TERM}")
+    assert !config.contains("--autologin") && !config.contains("--skip-login") && !config.contains("--login-program")
+    assert !config.contains("/home/") && !config.contains("PAMName")
+    assert !welcome().contains("\\")
+}
+
+test "keep the session controls visible and use standalone only for a missing socket" {
+    assert client_args("/path/blood-rex", true) == ["/path/blood-rex"]
+    assert client_args("/path/blood-rex", false) == ["/path/blood-rex", "--standalone"]
+}
+
+test "agetty on a PTY expands the Blood banner with a visible cursor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, pty.PtySys } {
+        let temp = std.test.TempDir.with_prefix("issue")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let file = temp.join("tty1.issue")?
+        std.sys.write_text(file, welcome())?
+        let child = pty.Pty.spawn("/usr/bin/agetty", ["--show-issue", "--issue-file", file.clone()],
+            pty.SpawnOptions { size: pty.WinSize.new(24, 80) })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        let data = std.bytes.Bytes.new()
+        while child.read_within(mut data, std.time.millis(2000))? > 0 {}
+        let t = vt.Terminal.new(24, 80)
+        t.feed(data.view_of())
+        let title = false
+        let recovery = false
+        for row in 0..t.rows() {
+            let line = t.row_text(row)
+            if !line.is_empty() { std.sys.Stdio.eprintln(line) }
+            if line.contains("Blood OS") { title = true }
+            if line.contains("Alt+F2") { recovery = true }
+        }
+        assert title && recovery && t.modes().cursor_visible
+        assert t.cursor().row < 18
+    }
+}
+
+test "systemd accepts the text setup and the graphical override together" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let temp = std.test.TempDir.with_prefix("units")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.Fs.make_dir_all("$base/getty@tty1.service.d")?
+        std.sys.write_text("$base/getty@tty1.service.d/60-blood-login.conf", unit())?
+        let cmd = std.sys.command("/usr/bin/systemd-analyze")
+        cmd.args = ["verify", "--man=no", "--generators=no", "--recursive-errors=no", "getty@tty1.service"]
+        cmd.env = .Some(["PATH=/usr/bin", "SYSTEMD_UNIT_PATH=$base:"])
+        for graphics in [false, true] {
+            if graphics {
+                // The installed copy need not exist on development machines.
+                let fixture = graphical_unit().replace(GREETER, "/usr/bin/true")
+                std.sys.write_text("$base/getty@tty1.service.d/80-blood-graphical.conf", fixture)?
+            }
+            let result = std.sys.Process.run_status(cmd)?
+            if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr) }
+            assert result.status is .Code { code: 0 }
+        }
+    }
+}
+
+test "refuse to replace unrelated configuration" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.test.TempDir.with_prefix("login")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let config = temp.join("local.conf")?
+        std.sys.write_text(config, "other settings")?
+        let refused = try { protect(config, unit())?; false } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert std.sys.Fs.read_text(config)? == "other settings"
+    }
+}

@@ -1,0 +1,66 @@
+namespace blood_rex
+
+test "server path suggestions reject invalid components, retain spaces and ignore local destinations" {
+    let data = std.json.Value.parse(r#"{"path":"/tmp","status":"ok","entries":[
+        {"name":"α folder"},{"name":"note.txt","file":true},{"name":""},{"name":".."},
+        {"name":"bad/name"},{"name":"new\nline"},{"name":"bad\u001b[1m"}]}"#)?
+    let dirs = path_rows(data, true)
+    let all = path_rows(data, false)
+    assert dirs.len() == 1 && dirs[0].id == "/tmp/α folder/"
+    assert all.len() == 2 && all[1].id == "/tmp/note.txt"
+    let request = std.json.Value.parse(path_query("~/α folder/sear", true))?
+    assert text_field(request, "path") == "~/α folder/" && text_field(request, "prefix") == "sear"
+    assert field(request, "files").as_bool() == .Some(true)
+    let w = action_workspace()
+    for id in ["upload", "drop", "download"] {
+        let cmd = RexCommand { id: id.clone(), title: "File", kind: .File }
+        assert command_prompt(mut w, cmd, if id == "download" { "/server/file" } else { "" })
+        handle_paste(mut w, "/local/private")
+        handle_key(mut w, terminal.KEY_TAB, 0, terminal.KEY_PRESS, .None)
+        assert !w.actions.menu.complete_path && !w.files.busy
+    }
+}
+
+test "a private server fills its own path on Tab, then waits for a separate user confirmation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "path-picker")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/test.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        std.sys.Fs.make_dir_all("$home/some folder")?
+        std.sys.write_text("$home/some folder/file name.txt", "Hello")?
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(104, 30, 10, 19)
+        t.attach(mut client, "Browser", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert open_palette(mut client.state)
+        client.paste("Download File")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        client.paste("~/some")
+        client.key(terminal.KEY_TAB, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        assert client.state.actions.menu.kind == .Targets && client.state.actions.menu.items.len() == 1
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert client.state.actions.menu.kind == .Argument && client.state.actions.menu.query == "~/some"
+        client.key(terminal.KEY_TAB, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert client.state.actions.menu.query == "$home/some folder/"
+        client.key(terminal.KEY_TAB, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert client.state.actions.menu.query == "$home/some folder/file name.txt"
+        assert !client.state.files.busy && !pane_pending(client.state)
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert client.state.actions.menu.first_arg == "$home/some folder/file name.txt"
+        client.paste("/private/local/destination")
+        client.key(terminal.KEY_TAB, 0, terminal.KEY_PRESS, .None)
+        assert !client.state.actions.menu.complete_path
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert !client.state.files.busy && client.take_input().is_empty()
+    }
+}

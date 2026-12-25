@@ -1,0 +1,11 @@
+Package {
+    name: "linuxvt"
+    src: "."
+    deps: [Dep { name: "vtinput", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "drm*", "Fc*", "FT_*", "memcpy", "memset", "mmap", "munmap", "raise"
+        ]
+        linux: Link { libs: ["drm", "fontconfig", "freetype"] }
+    }
+}

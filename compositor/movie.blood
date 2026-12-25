@@ -1,0 +1,205 @@
+/// QuickTime Photo-JPEG. Stream independent frames straight to disk, keeping
+/// only sizes and presentation times for the index written at stop.
+namespace desktop
+
+@derive(Copy)
+priv struct MovieSample {
+    priv ms: u32,
+    priv size: u32,
+}
+
+priv struct Movie {
+    priv fd: std.os.Fd,
+    priv path: str,
+    priv name: str,
+    priv width: u32,
+    priv height: u32,
+    priv started: u64,
+    priv next: u64 = 0,
+    priv dirty: bool = true,
+    priv samples: Vec<MovieSample> = [],
+}
+
+priv fn atom(mut out: std.bytes.Bytes, kind: str) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_str(kind)
+    at
+}
+
+priv fn end_atom(mut out: std.bytes.Bytes, at: u64) {
+    let size = (out.len() - at).to_u32()
+    std.bytes.store_u32_be_slice(mut out.slice_mut(at, at + 4), 0, size)
+}
+
+priv fn identity_matrix(mut out: std.bytes.Bytes) {
+    for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { out.push_u32_be(v) }
+}
+
+priv fn movie_clock(mut out: std.bytes.Bytes, duration: u32) {
+    out.push_u32_be(0) // version and flags
+    out.push_u64_be(0) // creation and modification times
+    out.push_u32_be(1000)
+    out.push_u32_be(duration)
+}
+
+priv fn jpeg_description(mut out: std.bytes.Bytes, width: u32, height: u32) {
+    let stsd = atom(mut out, "stsd")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    let jpeg = atom(mut out, "jpeg")
+    out.push_u64_be(1) // reserved, data reference index
+    out.push_bytes([0u8; 16])
+    out.push_u16_be(width.to_u16())
+    out.push_u16_be(height.to_u16())
+    out.push_u32_be(72 << 16)
+    out.push_u32_be(72 << 16)
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    out.push_bytes([0u8; 32]) // compressor name
+    out.push_u16_be(24)
+    out.push_u16_be(0xffff)
+    end_atom(mut out, jpeg)
+    end_atom(mut out, stsd)
+}
+
+priv fn sample_table(mut out: std.bytes.Bytes, movie: Movie, duration: u32) {
+    let stbl = atom(mut out, "stbl")
+    jpeg_description(mut out, movie.width, movie.height)
+    let samples = movie.samples.view_of()
+    let count = samples.len.to_u32()
+    // Hold each frame until the next change, including an idle final frame.
+    let stts = atom(mut out, "stts")
+    out.push_u32_be(0)
+    out.push_u32_be(count)
+    for i in 0..samples.len {
+        let end = if i + 1 < samples.len { samples[i+1].ms } else { duration }
+        out.push_u32_be(1)
+        out.push_u32_be(end - samples[i].ms)
+    }
+    end_atom(mut out, stts)
+    let stsc = atom(mut out, "stsc")
+    out.push_u32_be(0)
+    // One entry, one sample per chunk, one description.
+    for _ in 0..4u64 { out.push_u32_be(1) }
+    end_atom(mut out, stsc)
+    let stsz = atom(mut out, "stsz")
+    out.push_u64_be(0)
+    out.push_u32_be(count)
+    for sample in samples { out.push_u32_be(sample.size) }
+    end_atom(mut out, stsz)
+    let co64 = atom(mut out, "co64")
+    out.push_u32_be(0)
+    out.push_u32_be(count)
+    let offset = MOVIE_HEADER.len
+    for sample in samples {
+        out.push_u64_be(offset)
+        offset += sample.size.to_u64()
+    }
+    end_atom(mut out, co64)
+    end_atom(mut out, stbl)
+}
+
+priv fn movie_index(movie: Movie, duration: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let moov = atom(mut out, "moov")
+    let mvhd = atom(mut out, "mvhd")
+    movie_clock(mut out, duration)
+    out.push_u32_be(0x10000) // normal rate
+    out.push_u16_be(0x100)
+    out.push_bytes([0u8; 10])
+    identity_matrix(mut out)
+    out.push_bytes([0u8; 24])
+    out.push_u32_be(2)
+    end_atom(mut out, mvhd)
+    let trak = atom(mut out, "trak")
+    let tkhd = atom(mut out, "tkhd")
+    out.push_u32_be(7) // enabled, in movie, in preview
+    out.push_u64_be(0)
+    out.push_u32_be(1)
+    out.push_u32_be(0)
+    out.push_u32_be(duration)
+    out.push_bytes([0u8; 16])
+    identity_matrix(mut out)
+    out.push_u32_be(movie.width << 16)
+    out.push_u32_be(movie.height << 16)
+    end_atom(mut out, tkhd)
+    let mdia = atom(mut out, "mdia")
+    let mdhd = atom(mut out, "mdhd")
+    movie_clock(mut out, duration)
+    out.push_u32_be(0)
+    end_atom(mut out, mdhd)
+    let hdlr = atom(mut out, "hdlr")
+    out.push_u32_be(0)
+    out.push_str("mhlrvide")
+    out.push_bytes([0u8; 13])
+    end_atom(mut out, hdlr)
+    let minf = atom(mut out, "minf")
+    let vmhd = atom(mut out, "vmhd")
+    out.push_u32_be(1)
+    out.push_u64_be(0)
+    end_atom(mut out, vmhd)
+    let dinf = atom(mut out, "dinf")
+    let dref = atom(mut out, "dref")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    let url = atom(mut out, "url ")
+    out.push_u32_be(1) // self-contained
+    end_atom(mut out, url)
+    end_atom(mut out, dref)
+    end_atom(mut out, dinf)
+    sample_table(mut out, movie, duration)
+    end_atom(mut out, minf)
+    end_atom(mut out, mdia)
+    end_atom(mut out, trak)
+    end_atom(mut out, moov)
+    out
+}
+
+// ftyp followed by an extended-size mdat, so a recording can cross 4 GiB.
+priv const MOVIE_HEADER: [u8; 36] = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  \x00\x00\x00\x01mdat\x00\x00\x00\x00\x00\x00\x00\x00"
+
+priv fn start_movie(frame: Canvas, home: str, stamp: str, now: u64) -> Movie
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let (fd, path, name) = create_capture(home, stamp, .Recording)?
+    Movie { fd: move fd, path, name, width: frame.width.to_u32(), height: frame.height.to_u32(), started: now }
+}
+
+priv fn movie_frame(mut movie: Movie, frame: Canvas, now: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if movie.samples.is_empty() { std.sys.Fs.write_all(movie.fd, MOVIE_HEADER)? }
+    let bytes = try { image.jpeg_encode(frame_image(frame), 88)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail std.sys.io(.Invalid, movie.path),
+    }
+    std.sys.Fs.write_all(movie.fd, bytes.view_of())?
+    movie.samples.push(MovieSample { ms: ((now - movie.started)/1_000_000).to_u32(), size: bytes.len().to_u32() })
+    movie.next = now + 50_000_000
+    movie.dirty = false
+}
+
+priv fn finalize_movie(movie: Movie, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if movie.samples.is_empty() { fail std.sys.io(.Invalid, movie.path) }
+    let last = movie.samples[movie.samples.len()-1].ms
+    let duration = std.num.max(last + 1, ((now - movie.started)/1_000_000).to_u32())
+    let index = movie_index(movie, duration)
+    std.sys.Fs.write_all(movie.fd, index.view_of())?
+    let size = 16u64
+    for sample in movie.samples { size += sample.size.to_u64() }
+    let length = std.bytes.Bytes.new()
+    length.push_u64_be(size)
+    if std.sys.Fs.write_at(movie.fd, MOVIE_HEADER.len - 8, length.view_of())? != 8 {
+        fail std.sys.io(.Invalid, movie.path)
+    }
+    std.sys.Fs.sync(movie.fd, .Stable)?
+}
+
+priv fn close_movie(move movie: Movie, now: u64, save: bool) -> str needs { std.sys.Fs } {
+    let ok = save && (try finalize_movie(movie, now)).is_ok()
+    let Movie { fd, path, name, .. } = move movie
+    let closed = try std.sys.Fs.close(move fd)
+    if ok && closed.is_ok() { return "Saved $name" }
+    if (try std.sys.Fs.remove(path)).is_err() { return "Incomplete recording: $name" }
+    "Could not save recording"
+}

@@ -1,0 +1,164 @@
+namespace blood_rex
+
+priv fn layer_args(id: str, rect: CellRect, full: CellRect) -> str {
+    let layer = quoted(id)
+    let x = rect.x.to_f64() / full.cols.to_f64()
+    let y = rect.y.to_f64() / full.rows.to_f64()
+    let width = std.num.min(1.0 - x, rect.cols.to_f64() / full.cols.to_f64())
+    let height = std.num.min(1.0 - y, rect.rows.to_f64() / full.rows.to_f64())
+    let fractions: Vec<f64> = [x, y, width, height]
+    let bounds = std.json.encode(fractions)
+    "\"layer_id\":$layer,\"bounds\":$bounds"
+}
+
+priv fn float_drag(bounds: CellRect, full: CellRect, resize: bool,
+    x: u64, y: u64, col: u64, row: u64) -> CellRect
+{
+    let r = bounds
+    if resize {
+        let right = std.num.min(full.cols, std.num.max(col + 1, bounds.x + std.num.min(12u64, full.cols - bounds.x)))
+        let bottom = std.num.min(full.rows, std.num.max(row + 1, bounds.y + std.num.min(4u64, full.rows - bounds.y)))
+        r.cols = right - bounds.x
+        r.rows = bottom - bounds.y
+    } else {
+        r.x = std.num.min(full.cols - bounds.cols, std.num.max(col + bounds.x, x) - x)
+        r.y = std.num.min(full.rows - bounds.rows, std.num.max(row + bounds.y, y) - y)
+    }
+    r
+}
+
+// A peer can replace a split or move the layer while this pointer is
+// captured. Validate against the current view before applying its geometry.
+priv fn drag_available(w: Workspace, drag: PaneDrag) -> bool {
+    let layers = pane_grid(w, selected_slot(w))
+    match drag {
+        .Split(border) => {
+            for layer in layers {
+                if layer.borders.contains(border) { return true }
+            }
+        },
+        .Float { id, bounds, .. } => {
+            for layer in layers {
+                if layer.floating && layer.id == id && layer.area == bounds { return true }
+            }
+        },
+    }
+    false
+}
+
+priv fn cancel_drag(mut w: Workspace) {
+    w.panes.drag = .None
+    w.panes.guide = .None
+    w.redraw = true
+}
+
+priv fn drag_pane(mut w: Workspace, kind: u8, button: u8, x: u64, y: u64) -> bool {
+    let .Some(drag) = w.panes.drag else { return false }
+    if kind == terminal.MOUSE_LEAVE { cancel_drag(mut w); return true }
+    let release = kind == terminal.MOUSE_RELEASE
+    if button != 0 || (!release && kind != terminal.MOUSE_DRAG && kind != terminal.MOUSE_MOVE) { return true }
+    let full = full_area(w)
+    let guide = CellRect {}
+    let cmd = ""
+    let fields = ""
+    match drag {
+        .Split(border) => {
+            let parent = border.parent
+            guide = border.area
+            if border.vertical { guide.y = std.num.clamp(y, parent.y + 1, parent.y + parent.rows - 2) }
+            else { guide.x = std.num.clamp(x, parent.x + 1, parent.x + parent.cols - 2) }
+            if guide != border.area {
+                cmd = "pane.drag"
+                fields = divider_args(border, guide.x, guide.y)
+            }
+        },
+        .Float { id, x: start_x, y: start_y, bounds, resize } => {
+            if bounds.x + bounds.cols > full.cols || bounds.y + bounds.rows > full.rows {
+                cancel_drag(mut w)
+                return true
+            }
+            guide = float_drag(bounds, full, resize, start_x, start_y, x, y)
+            if guide != bounds { cmd = "layer.drag"; fields = layer_args(id, guide, full) }
+        },
+    }
+    if release {
+        let released = std.mem.replace(mut w.panes.drag, .None)
+        cancel_drag(mut w)
+        if !cmd.is_empty() {
+            queue_pane(mut w, cmd, fields)
+            w.panes.released = move released
+        }
+    } else if w.panes.guide != .Some(guide) { w.panes.guide = .Some(guide); w.status_dirty = true }
+    true
+}
+
+priv fn float_press(mut w: Workspace, layer: PaneLayer, col: u64, row: u64) -> bool {
+    let r = layer.area
+    let resize = col + 1 == r.x + r.cols && row + 1 == r.y + r.rows
+    if !resize && (row != r.y || r.rows < 2) { return false }
+    if !layer_has(layer, active_block(w)) {
+        for place in layer.panes {
+            if block_index(w, place.block) is .Some(i) { focus_view(mut w, i); break }
+        }
+    }
+    if !layer_has(layer, active_block(w)) { return true }
+    if !resize && r.cols >= 7 && col + 6 >= r.x + r.cols {
+        queue_pane(mut w, if col + 3 >= r.x + r.cols { "pane.zoom" } else { "layer.minimize" }, "")
+    } else { w.panes.drag = .Some(.Float { id: layer.id.clone(), x: col, y: row, bounds: r, resize }) }
+    true
+}
+
+priv fn mouse_in_pane(mut w: Workspace, i: u64, r: CellRect, kind: u8, button: u8,
+    col: u64, row: u64, mods: u8, dx: u64, dy: u64)
+{
+    let src = pane_source(w.views[i].term, r)
+    let x = std.num.min(std.num.max(col, r.x) - r.x, r.cols - 1)
+    let y = std.num.min(std.num.max(row, r.y) - r.y, r.rows - 1)
+    if (x >= src.cols || y >= src.rows) && kind != terminal.MOUSE_RELEASE { return }
+    view_mouse(mut w, i, kind, button, src.x + x, src.y + y, mods, dx, dy)
+}
+
+priv fn pane_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mods: u8, dx: u64, dy: u64) {
+    let layers = pane_grid(w, selected_slot(w))
+    let press = kind == terminal.MOUSE_PRESS
+    let left = press && button == 0
+    // Capture is tied to the terminal that got the press. Never release a
+    // button in another shell, even if it currently covers the pointer.
+    if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_DRAG {
+        let i = w.active
+        if pane_area(layers, w.views[i].block_id) is .Some(r) {
+            mouse_in_pane(mut w, i, r, kind, button, col, row, mods, dx, dy)
+        } else { release_mouse(mut w.views[i]) }
+        return
+    }
+    for n in 0..layers.len() {
+        let layer = layers[layers.len() - 1 - n]
+        if !covers(layer.area, col, row) { continue }
+        if left && layer.floating && float_press(mut w, layer, col, row) { return }
+        for border in layer.borders {
+            if !covers(border.area, col, row) { continue }
+            if left { w.panes.drag = .Some(.Split(border.clone())) }
+            return
+        }
+        for place in layer.panes {
+            let r = place.area
+            let heading = place.heading && row + 1 == r.y && col >= r.x && col < r.x + r.cols
+            if !heading && !covers(r, col, row) { continue }
+            let .Some(i) = block_index(w, place.block) else {
+                if press { w.notice = "Pane unavailable"; w.status_dirty = true }
+                return
+            }
+            if press {
+                focus_view(mut w, i)
+                if sidebar_focused(w) { focus_terminal(mut w); return }
+            }
+            if heading {
+                if left && col + 4 >= r.x + r.cols { queue_pane(mut w, "pane.zoom", "") }
+                return
+            }
+            mouse_in_pane(mut w, i, r, kind, button, col, row, mods, dx, dy)
+            return
+        }
+        return
+    }
+}

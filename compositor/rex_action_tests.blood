@@ -1,0 +1,64 @@
+namespace desktop
+
+test "native and nested releases retain their original physical keys without operating desktop shortcuts" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let w = sample()
+                w.client.feed(b"\x1b[>3u")
+                let keys = ConsoleKeys {}
+                keys.layout[30] = 0x0b61
+                // Ctrl+A, repeated A, then Ctrl up before A up.
+                console_input(mut keys, mut w, b"\x1d\x1e\x1e\x9d\x9e")
+                let expected = "\x1b[97;5u\x1b[97;5:2u\x1b[97;1:3u"
+                assert (w.client.take_input().to_str() ?? "") == expected
+                console_input(mut keys, mut w, b"\x1d\x1e")
+                resume_keyboard(mut keys, mut w)
+                console_input(mut keys, mut w, b"\x9e\x9d")
+                assert (w.client.take_input().to_str() ?? "") == "\x1b[97;5u\x1b[97;1:3u"
+                assert keys.reported[30] == 0 && !keys.down[30]
+                let host = Nested {}
+                nested_input(mut host, mut w, b"\x1b[97;5u\x1b[97;5:2u\x1b[97;1:3u", false, 1)
+                assert (w.client.take_input().to_str() ?? "") == expected
+                nested_input(mut host, mut w, b"\x1b[27;7:3u\x1b[57375;1:3u", false, 2)
+                assert !w.done && w.client.take_input().is_empty()
+                open_picker(mut w)
+                w.picker.refresh_at = 1
+                nested_input(mut host, mut w, b"\x1b[97;1:3u\x1b[27;1:3u", false, 3)
+                assert w.picker.open && w.picker.query.is_empty()
+            }
+        }
+    }
+}
+
+test "desktop VT and nested Rex match the same physical shortcut on a non-US layout" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            let temp = std.test.TempDir.new_in("/tmp", "desktop-keys")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let home = temp.path()
+            let socket = "$home/rex.sock"
+            std.sys.Fs.make_dir_all("$home/.config/rex")?
+            std.sys.write_text("$home/.config/rex/init.lua", "rex.bind(\"cmd+[KeyQ]\", \"client.palette\")\n")?
+            let server = private_server(home, socket)?
+            defer stop_server(move server)
+            let w = sample()
+            let t = blood_rex.Transport.new(socket, home)
+            defer blood_rex.Transport.close(move t)
+            t.attach(mut w.client, "keyboard", .Create)?
+            expect(mut w, mut t, "blood-os >")?
+            provide { KeyboardDriver } {
+                let keys = ConsoleKeys {}
+                keys.layout[16] = 0x0b61
+                console_input(mut keys, mut w, b"\x7d\x10\xfd\x90")
+                assert w.client.actions_open()
+                console_input(mut keys, mut w, b"\x01\x81")
+                assert !w.client.actions_open()
+            }
+            let host = Nested {}
+            nested_input(mut host, mut w, b"\x1b[97::113;9u", false, 1)
+            assert w.client.actions_open() && w.client.take_input().is_empty()
+        }
+    }
+}

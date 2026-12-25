@@ -1,0 +1,237 @@
+namespace blood_rex
+
+test "Command slash toggles hosts once per press and leaves plain slash alone" {
+    let w = pair()
+    w.rex = true
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"/\x1b[47;9u", false, 1)
+    assert w.sidebar.open
+    input_bytes(mut k, mut w, b"\x1b[47;9:2u\x1b[47;9:3u", false, 2)
+    assert w.sidebar.open
+    input_bytes(mut k, mut w, b"\x1b[47;9u/", false, 3)
+    assert !w.sidebar.open && (w.views[0].tx.to_str() ?? "") == "//"
+    w.rex = false
+    input_bytes(mut k, mut w, b"\x1b[47;9u", false, 4)
+    assert !w.sidebar.open
+}
+
+test "only Command slash controls the directory and L remains available to applications" {
+    let w = pair()
+    w.rex = true
+    let k = Keyboard {}
+    assert !owns_shortcut(w, 'l', terminal.MOD_SUPER) && !owns_shortcut(w, 'L', terminal.MOD_SUPER)
+    for mods in [terminal.MOD_ALT, KEYBOARD_META, terminal.MOD_CTRL] { assert !owns_shortcut(w, '/', mods) }
+    receive_bytes(mut w.views[0], b"\x1b[>1u", 0)
+    input_bytes(mut k, mut w, b"\x1b[108;9u", false, 1)
+    assert !w.sidebar.open && (w.views[0].tx.to_str() ?? "") == "\x1b[108;9u"
+    receive_bytes(mut w.views[0], b"\x1b[<u", 1)
+    w.views[0].tx.clear()
+    input_bytes(mut k, mut w, b"l\x0c\x1b[47;", false, 1)
+    assert !w.sidebar.open
+    input_bytes(mut k, mut w, b"9u\x1b[200~nrq\x1b[201~\x1b2", false, 2)
+    assert w.sidebar.open && w.sidebar.target is .None
+    assert w.active == 0 && !w.resize
+    input_bytes(mut k, mut w, b"\x1b[47;9u", false, 3)
+    assert !w.sidebar.open
+    input_bytes(mut k, mut w, b"\x1b[47;9u\x1b[B\x1b[B", false, 4)
+    assert w.sidebar.open && w.sidebar.deferred.len() == 2
+    input_bytes(mut k, mut w, b"q", false, 5)
+    assert !w.sidebar.open && w.sidebar.deferred.is_empty()
+    assert (w.views[0].tx.to_str() ?? "") == "l\x0c"
+}
+
+test "a rejected session refresh preserves selection and retries on the normal interval" {
+    let panel = Sidebar { open: true }
+    let rows = std.json.Value.parse(r#"[{"session_id":"one"},{"session_id":"two"}]"#)?
+    refresh_sessions(mut panel, "two", .Some(rows), 1)
+    refresh_sessions(mut panel, "two", .None, 9)
+    assert panel.next_update == 3_000_000_009 && !panel.message.is_empty()
+    assert panel.entries[panel.selected].id == "two"
+    let next = std.json.Value.parse(r#"[{"session_id":"one"}]"#)?
+    refresh_sessions(mut panel, "one", .Some(next), panel.next_update)
+    assert panel.message.is_empty() && panel.entries[panel.selected].id == "one"
+}
+
+test "the right panel restores the shell and cursor after another client updates the directory" {
+    let w = pair()
+    w.rex = true
+    receive_bytes(mut w.views[0], b"shell\x1b[1;64HSHOULD RETURN", 0)
+    let out = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(24, 80)
+    toggle_sidebar(mut w)
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"session:1","label":"editing"},{"session_id":"session:2","label":"work"}]"#)?
+    w.sidebar.hosts = std.json.Value.parse(r#"[{"host":{"label":"box\u001b[2J","id":"host:1","endpoints":["private"]}}]"#)?
+    build_directory(mut w.sidebar, "session:2")
+    paint(mut w, mut out, 1)
+    host.feed(out.view_of())
+    assert host.row_text(0).starts_with("shell") && host.row_text(0).contains("REX   Local")
+    assert !host.row_text(0).contains("SHOULD RETURN") && !host.modes().cursor_visible
+    assert host.style_at(0, 47).bg() is .Default
+    assert host.style_at(0, 48).bg() == vt.Color.Rgb { r: 115, g: 225, b: 197 }
+    assert host.row_text(1).contains("SESSIONS") && host.row_text(3).contains("> work")
+    assert host.row_text(3).contains("here") && host.row_text(4).contains("HOSTS")
+    assert host.row_text(5).contains("box?[2J") && !host.row_text(5).contains("private")
+    assert host.row_text(23).contains("Super+/ sessions")
+    assert w.views[0].term.cols() == 80 && content_rows(w) == 23 && !w.resize
+    move_sidebar(mut w.sidebar, false, 1)
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"session:2","label":"work"},{"session_id":"session:1","label":"renamed"}]"#)?
+    build_directory(mut w.sidebar, "session:2")
+    assert w.sidebar.selected == 2
+    sidebar_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    paint(mut w, mut out, 2)
+    host.feed(out.view_of())
+    assert host.row_text(0).contains("SHOULD RETURN") && host.modes().cursor_visible
+    assert host.row_text(1) == "" && !w.resize
+}
+
+test "native scrolling skips headings and browsing a host never sends input to its sessions" {
+    let w = pair()
+    w.rex = true
+    toggle_sidebar(mut w)
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"one"},{"session_id":"b","label":"two"}]"#)?
+    w.sidebar.hosts = std.json.Value.parse(r#"[{"id":"host:a","label":"lab","endpoints":["one","two"]}]"#)?
+    build_directory(mut w.sidebar, "b")
+    console_scroll(mut w, -1, 0)
+    assert w.sidebar.selected == 4
+    sidebar_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert w.sidebar.host == "lab"
+    assert w.sidebar.endpoints == ["https://one", "https://one:7297", "https://two", "https://two:7297"]
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"b","label":"different"}]"#)?
+    build_directory(mut w.sidebar, "b")
+    assert !w.sidebar.entries[1].current
+    sidebar_key(mut w, 'n', 0, terminal.KEY_PRESS)
+    sidebar_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert w.sidebar.target is .None && w.views[0].tx.len() == 0
+    sidebar_key(mut w, terminal.KEY_LEFT, 0, terminal.KEY_PRESS)
+    assert w.sidebar.open && w.sidebar.host.is_empty() && w.sidebar.host_id == "host:a"
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"one"},{"session_id":"b","label":"two"}]"#)?
+    build_directory(mut w.sidebar, "b")
+    mouse_input(mut w, terminal.MOUSE_PRESS, 0, 70, 2, 0, 0, 0)
+    assert w.sidebar.target == .Some("a")
+    toggle_sidebar(mut w)
+    toggle_sidebar(mut w)
+    mouse_input(mut w, terminal.MOUSE_PRESS, 0, 47, 2, 0, 0, 0)
+    assert !w.sidebar.open && w.views[0].tx.len() == 0
+}
+
+test "an empty host directory explains how to add one and the panel retains keyboard focus" {
+    let w = pair()
+    w.rex = true
+    for view in mut w.views { receive_bytes(mut view, b"\x1b[?1004h", 1) }
+    toggle_sidebar(mut w)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[O"
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"only","label":"home"}]"#)?
+    w.sidebar.hosts = std.json.Value.parse("[]")?
+    build_directory(mut w.sidebar, "only")
+    assert w.sidebar.entries[3].label == "No saved hosts"
+    assert w.sidebar.entries[4].kind is .AddHost
+    w.session_id = "only"
+    w.views[0].block_id = "test"
+    w.sidebar.selected = 4
+    sidebar_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert w.actions.menu.kind == .Argument && w.actions.menu.title == "Add Saved Host"
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !actions_open(w) && w.sidebar.open && w.sidebar.target is .None
+    w.sidebar.selected = 1
+    remove_view(mut w, 0)
+    assert w.sidebar.open && w.views[0].tx.is_empty()
+    sidebar_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert !w.sidebar.open && (w.views[0].tx.to_str() ?? "") == "\x1b[I"
+}
+
+test "a failed host refresh discards selection and hover before navigation resumes" {
+    let panel = Sidebar { open: true, host: "studio", selected: 3, first: 2, scrolled: true,
+        hover: .Some(3), action: .Refresh }
+    for i in 0..4u64 {
+        panel.entries.push(DirectoryEntry { kind: .Remote, id: "$i", label: "session $i" })
+    }
+    directory_error(mut panel, "Host unavailable")
+    assert panel.entries.len() == 1 && panel.entries[0].kind is .Note
+    assert panel.selected == 0 && panel.first == 0 && !panel.scrolled
+    assert panel.hover is .None && panel.action == .None
+    move_sidebar(mut panel, false, 1)
+    assert panel.selected == 0
+    panel.selected = 3
+    move_sidebar(mut panel, false, 1)
+    assert panel.selected == 0
+    panel.entries.clear()
+    move_sidebar(mut panel, true, 1)
+    assert panel.selected == 0
+}
+
+test "long directories keep the selection visible on small screens without wrapping" {
+    let w = Workspace { rex: true, cols: 16, rows: 7 }
+    add_view(mut w, 1)
+    toggle_sidebar(mut w)
+    for i in 0..30u64 {
+        w.sidebar.entries.push(DirectoryEntry { kind: .Session, id: "$i", label: "label-$i-long-title" })
+    }
+    sidebar_key(mut w, terminal.KEY_END, 0, terminal.KEY_PRESS)
+    assert w.sidebar.selected == 29 && sidebar_first(w) == 27
+    let out = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(7, 16)
+    paint(mut w, mut out, 1)
+    host.feed(out.view_of())
+    assert host.row_text(3).contains("> label-29") && host.row_text(3).ends_with("...")
+    sidebar_key(mut w, terminal.KEY_PAGE_UP, 0, terminal.KEY_PRESS)
+    assert w.sidebar.selected == 26
+    sidebar_key(mut w, terminal.KEY_HOME, 0, terminal.KEY_PRESS)
+    assert w.sidebar.selected == 0 && sidebar_first(w) == 0
+    sidebar_key(mut w, 'n', terminal.MOD_SHIFT, terminal.KEY_PRESS)
+    assert w.sidebar.target == .Some("")
+    assert w.views[0].tx.len() == 0
+}
+
+test "text menus preserve Unicode and clip wide session labels on cell boundaries without leaking terminal controls" {
+    let out = std.bytes.Bytes.new()
+    panel_line(mut out, 16, "東京 東京 東京 東京", "α")
+    let line = out.to_str() ?? ""
+    assert line.contains("東京") && line.contains("…") && line.ends_with(" α ")
+    assert std.text.str_width(line) == 16
+    out.clear()
+    panel_line(mut out, 18, "a\x1b[2J界\r\n", "é")
+    let safe = out.to_str() ?? ""
+    assert !safe.contains("\x1b") && !safe.contains("\n") && std.text.str_width(safe) == 18
+    let w = action_workspace()
+    w.session_label = "東京のターミナル"
+    assert open_palette(mut w)
+    handle_paste(mut w, "Rename Session")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    out.clear()
+    paint_actions(mut out, w)
+    assert (out.to_str() ?? "").contains(w.session_label)
+    handle_key(mut w, terminal.KEY_END, 0, terminal.KEY_PRESS, .None)
+    let field = menu_field(w.actions.menu, 16)
+    assert std.text.str_width(field.text) <= 9 && field.text.ends_with("|")
+}
+
+test "a launcher keeps its shortcut when the host list is empty" {
+    let panel = Sidebar { open: true, launchers: [Launcher { flavor: "files", title: "File browser" }] }
+    panel.sessions = std.json.Value.parse(r#"[{"session_id":"here","label":"Home"}]"#)?
+    panel.hosts = std.json.Value.parse("[]")?
+    build_directory(mut panel, "here")
+    move_sidebar(mut panel, true, 1)
+    assert panel.entries[panel.selected].kind is .Launcher
+    move_sidebar(mut panel, true, 1)
+    assert panel.entries[panel.selected].kind is .AddHost
+}
+
+test "a Unicode host stays visible during live notices and never hides an input warning" {
+    let c = Client.new(144, 51, 14, 29)
+    c.state.rex = true
+    c.state.sidebar.open = true
+    c.state.sidebar.hosts = std.json.Value.parse(r#"[{"id":"h","label":"工作室 α","endpoints":["https://studio"]}]"#)?
+    build_directory(mut c.state.sidebar, "")
+    activate_sidebar(mut c.state, true)
+    assert c.state.sidebar.host == "工作室 α"
+    c.state.remote.host = c.state.sidebar.host.clone()
+    c.state.sidebar = Sidebar { open: true }
+    action_notice(mut c.state, "Saved résumé")
+    assert c.window_caption() == "Live 工作室 α / Saved résumé"
+    let out = std.bytes.Bytes.new()
+    let _ = footer(mut out, c.state)
+    assert (out.to_str() ?? "").contains(c.window_caption())
+    c.state.remote.paused = true
+    c.state.notice = "Pane removed. Enter to resume input"
+    assert c.window_caption() == c.state.notice
+}

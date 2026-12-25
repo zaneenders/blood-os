@@ -1,0 +1,283 @@
+namespace blood_rex
+
+priv fn pane_fixture() -> Workspace fails { RexError } {
+    let w = embedded_grid(101, 35, 12, 23)
+    w.rex = true
+    discover_blocks(mut w, split_fixture()?)
+    w.active = 1
+    w
+}
+
+test "a window tab restores pane focus and preserves pending input and unread panes through a move" {
+    let w = pane_fixture()?
+    assert w.views.len() == 3 && last_tab(w) == 2
+    assert selected_slot(w) == 1 && lookup(w, 1) == .Some(1)
+    assert bar_tab(w, 2) == .Some((false, false))
+    assert bar_tab(w, 3) is .None
+    w.views[0].activity = .Working
+    assert window_activity(w, 1) == .Working
+    send_key(mut w, 'a', 0, .None)
+    focus_view(mut w, 0)
+    handle_paste(mut w, "edit")
+    choose(mut w, 2)
+    choose(mut w, 1)
+    assert w.active == 0 && w.views[w.active].block_id == "editor"
+    let layout = w.layout.clone()
+    layout.slots.insert("editor", 2)
+    layout.slots.insert("tests", 1)
+    layout.blocks = ["tests", "docs", "editor"]
+    let original = w.views[0].term.instance_id()
+    discover_blocks(mut w, layout)
+    assert w.views.len() == 3 && w.views[0].term.instance_id() == original
+    assert selected_slot(w) == 2 && window_activity(w, 2) == .Working
+    assert std.bytes.eq(w.views[0].tx.view_of(), b"edit")
+    assert std.bytes.eq(w.views[1].tx.view_of(), b"a")
+    assert w.views[2].tx.is_empty()
+    remove_view(mut w, 1)
+    assert w.active == 0 && w.views[w.active].block_id == "editor"
+}
+
+test "nested panes partition odd cell grids and share the same sidebar-adjusted dimensions" {
+    let w = pane_fixture()?
+    let frames = pane_grid(w, 1)
+    assert frames.len() == 1 && frames[0].panes.len() == 3 && frames[0].borders.len() == 2
+    assert pane_area(frames, "editor") == .Some(CellRect { y: 1, cols: 60, rows: 34 })
+    assert pane_area(frames, "docs") == .Some(CellRect { x: 61, y: 1, cols: 40, rows: 16 })
+    assert pane_area(frames, "gone") == .Some(CellRect { x: 61, y: 19, cols: 40, rows: 16 })
+    assert frames[0].borders[0].before == "editor" && frames[0].borders[0].after == "docs"
+    assert frames[0].borders[1].vertical && frames[0].borders[1].area.y == 17
+    assert pane_area(pane_grid(w, 2), "tests") == .Some(full_area(w))
+    w.sidebar.open = true
+    assert content_cols(w) == 78
+    assert pane_area(pane_grid(w, 1), "docs") == .Some(CellRect { x: 47, y: 1, cols: 31, rows: 16 })
+    w.sidebar.open = false
+    screen_size(mut w, 2, 1)
+    assert pane_area(pane_grid(w, 1), "docs") == .Some(CellRect { cols: 2, rows: 1 })
+}
+
+test "minimized layers disappear and a zoomed float covers the tiled zoom" {
+    let w = pane_fixture()?
+    w.layout.windows[0].tiled_zoomed = "editor"
+    assert pane_area(pane_grid(w, 1), "editor") == .Some(full_area(w))
+    w.layout.windows[0].layers[1].minimized = false
+    let layers = pane_grid(w, 1)
+    assert layers.len() == 2 && layers[0].panes[0].block == "editor"
+    assert layers[1].floating && layers[1].area.x == 20 && layers[1].area.y == 4
+    assert pane_area(layers, "web") == .Some(CellRect { x: 20, y: 5, cols: 51, rows: 20 })
+    w.layout.windows[0].zoomed = "web"
+    let zoomed = pane_grid(w, 1)
+    assert zoomed.len() == 1 && pane_area(zoomed, "web") == .Some(full_area(w))
+}
+
+priv fn fixture_sizes(mut w: Workspace) {
+    let areas = pane_areas(w)
+    for p in mut w.views {
+        if areas.get_cloned(p.block_id) is .Some(r) { resize_view(mut p, r.cols, r.rows, w.cell_width, w.cell_height) }
+    }
+}
+
+test "a pending drag loses its target when another client moves a split or floating layer" {
+    let w = pane_fixture()?
+    let layers = pane_grid(w, 1)
+    let move_border = PaneDrag.Split(layers[0].borders[0].clone())
+    assert drag_available(w, move_border)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 60, 9, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 74, 9, 0, 0, 0)
+    assert w.panes.released is .Some(_)
+    w.layout.windows[0].layers[0].nodes[0].ratio = 0.4
+    assert !drag_available(w, move_border)
+    w.layout.windows[0].layers[1].minimized = false
+    let visible = pane_grid(w, 1)
+    let drag = PaneDrag.Float { id: visible[1].id.clone(), bounds: visible[1].area, x: 1, y: 1, resize: false }
+    assert drag_available(w, drag)
+    w.layout.windows[0].layers[1].bounds.x = 0.1
+    assert !drag_available(w, drag)
+}
+
+test "an unavailable focused plugin pauses input until the user explicitly chooses the visible terminal" {
+    let w = pane_fixture()?
+    assert !guard_unavailable_focus(mut w)
+    w.layout.windows[0].focused = "gone"
+    w.layout.focused = ""
+    assert guard_unavailable_focus(mut w)
+    handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, "do not send")
+    file_notice(mut w, "Transferred")
+    assert !input_pending(w.views[w.active]) && w.notice.contains("Enter")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_REPEAT, .None)
+    assert !input_pending(w.views[w.active]) && !w.remote.paused
+    handle_key(mut w, 'y', 0, terminal.KEY_PRESS, .None)
+    assert std.bytes.eq(w.views[w.active].tx.view_of(), b"y")
+}
+
+test "keys queued during a focus change require either the exact command revision or the returned block" {
+    let w = pane_fixture()?
+    w.panes.target = "editor"
+    w.panes.window = "edit"
+    let nav = std.json.Value.parse(r#"{"revision":42}"#)?
+    let here = std.json.Value.parse(r#"{"revision":41,"block_ids":["docs"]}"#)?
+    let elsewhere = std.json.Value.parse(r#"{"revision":42,"block_id":"editor"}"#)?
+    assert input_destination(w, "pane.next", nav, 42)
+    assert !input_destination(w, "pane.focus.up", nav, 43)
+    assert !input_destination(w, "pane.previous", .Null, 0)
+    assert input_destination(w, "pane.split.right", here, 43)
+    assert !input_destination(w, "pane.split.down", nav, 42)
+    assert !input_destination(w, "pane.open.file", elsewhere, 42)
+    assert !input_destination(w, "pane.rename", nav, 42)
+    w.panes.target = "docs"
+    assert input_destination(w, "pane.resize.left", nav, 42)
+    w.remote.paused = true
+    assert !input_destination(w, "pane.split.right", here, 42)
+}
+
+test "overflow discards the entire deferred command including its trailing Enter" {
+    let w = pane_fixture()?
+    assert local_command(mut w, "pane.split.right", "")
+    handle_paste(mut w, "echo cannot run")
+    for i in 0..4096u64 { handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None) }
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.panes.deferred.overflow && w.panes.deferred.events.is_empty()
+    let batch = std.mem.replace(mut w.panes.deferred, DeferredInput {})
+    w.panes.command = ""
+    replay_deferred(mut w, move batch)
+    assert w.views[w.active].tx.is_empty() && w.notice.contains("cancelled")
+    let q = DeferredInput { bytes: 4_194_300 }
+    defer_input(mut q, .Paste("abcde"))
+    assert q.overflow && q.events.is_empty()
+}
+
+test "switching from search focuses the clicked pane without pressing a program button" {
+    let w = pane_fixture()?
+    w.sidebar = Sidebar { open: true, embedded: true }
+    fixture_sizes(mut w)
+    assert searching(w) && w.active == 1
+    receive_bytes(mut w.views[0], b"\x1b[?1000h\x1b[?1006h", 1)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 15, 5, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 15, 5, 0, 0, 0)
+    assert !sidebar_focused(w) && w.sidebar.open && w.active == 0
+    assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 63, 25, 0, 0, 0)
+    assert w.active == 0 && w.notice == "Pane unavailable"
+}
+
+test "unavailable windows retain their numbers and never create a shell" {
+    let w = pane_fixture()?
+    remove_view(mut w, 2)
+    w.layout.windows[1].label = "Unavailable plugin"
+    assert bar_tab(w, 2) == .Some((false, false))
+    assert new_slot(w) == 3
+    browse_slot(mut w, 2)
+    assert w.views.len() == 2 && w.active == 1 && selected_slot(w) == 1
+    assert w.notice.contains("no available terminals")
+    list_tabs(mut w, "one")
+    assert w.sidebar.tabs[1].name == "Unavailable plugin (unavailable)"
+}
+
+test "window placeholders yield to live captions and explicit names preserve Unicode" {
+    let data = std.json.Value.parse(r#"{"active_window_id":"window:00-1234abcd","windows":[
+        {"window_id":"window:00-1234abcd","label":"Window 1234abcd","focused_block_id":"a",
+        "layers":[{"blocks":[{"block_id":"a","creator_name":"com.superlogical.terminal","label":"Café α"}]}]},
+        {"window_id":"window:00-5678abcd","label":"東京\nβ","focused_block_id":"b",
+        "layers":[{"blocks":[{"block_id":"b","creator_name":"com.superlogical.terminal"}]}]}]}"#)?
+    let w = embedded_grid(100, 30, 10, 18)
+    w.rex = true
+    discover_blocks(mut w, rex_layout(data))
+    w.sidebar.open = true
+    w.views[0].caption = Caption { title: "Latest" }
+    let c = Client { state: move w }
+    assert c.window_caption() == "Café α" && pane_name(c.state.views[0]) == "Café α"
+    c.state.views[0].block_label = ""
+    assert c.window_caption() == "Latest"
+    c.select_tab(2)
+    assert c.window_caption() == "東京?β" && c.tab(1) == .Some((false, false))
+}
+
+test "split clicks use local cells and preserve mouse capture and independent history" {
+    let w = pane_fixture()?
+    fixture_sizes(mut w)
+    for n in 0..60u64 { w.views[0].term.feed_str("line $n\r\n") }
+    mouse_at(mut w, terminal.MOUSE_SCROLL_UP, 0, 2, 4, 0, 0, 0)
+    assert w.views[0].term.viewport_offset() == 3 && w.active == 1 && w.views[1].term.viewport_offset() == 0
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 4, 0, 0, 0, 0)
+    assert w.active == 0
+    handle_paste(mut w, "typed")
+    assert w.views[0].term.viewport_offset() == 0 && w.views[1].tx.is_empty()
+    receive_bytes(mut w.views[1], b"\x1b[?1002h\x1b[?1006h", 2)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 62, 3, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_DRAG, 0, 12, 10, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 11, 25, 0, 0, 0)
+    assert w.active == 1
+    assert (w.views[1].tx.to_str() ?? "") == "\x1b[<0;2;3M\x1b[<32;1;10M\x1b[<0;1;16m"
+    assert std.bytes.eq(w.views[0].tx.view_of(), b"typed")
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 60, 9, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_DRAG, 0, 74, 9, 0, 0, 0)
+    assert w.panes.guide == .Some(CellRect { x: 74, rows: 35 })
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 74, 9, 0, 0, 0)
+    assert w.panes.command == "pane.drag" && w.panes.guide is .None
+    let fields = w.panes.argument
+    let args = std.json.Value.parse("{$fields}")?
+    assert text_field(args, "before_block_id") == "editor" && text_field(args, "after_block_id") == "docs"
+    assert (field(args, "ratio").as_f64() ?? 0.0) == 0.74
+}
+
+test "clipped grids follow the cursor and overlap routes to the frontmost layer" {
+    let w = pane_fixture()?
+    let t = vt.Terminal.new(50, 120)
+    t.feed_str("\x1b[50;120H")
+    assert pane_source(t, CellRect { cols: 20, rows: 8 }) == CellRect { x: 100, y: 42, cols: 20, rows: 8 }
+    w.layout.windows[0].layers[1].minimized = false
+    w.layout.windows[0].layers[1].nodes[0].block = "float"
+    add_view(mut w, 1)
+    w.views[3].block_id = "float"
+    fixture_sizes(mut w)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 24, 11, 0, 0, 0)
+    assert w.active == 3
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 2, 11, 0, 0, 0)
+    assert w.active == 0
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 65, 8, 0, 0, 0)
+    assert w.active == 3
+}
+
+test "independent split terminals paint rows, status, focused cursor and background updates in text mode" {
+    let w = pane_fixture()?
+    w.embedded = false
+    fixture_sizes(mut w)
+    receive_bytes(mut w.views[0], b"left", 0)
+    receive_bytes(mut w.views[1], b"right", 0)
+    receive_bytes(mut w.views[2], b"hidden", 0)
+    let frame = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(w.rows, w.cols)
+    paint(mut w, mut frame, 1)
+    host.feed(frame.view_of())
+    assert host.row_text(1).starts_with("left") && host.row_text(1).contains("|right")
+    assert host.row_text(19).contains("No terminal")
+    assert !host.row_text(1).contains("hidden")
+    assert host.cursor().row == 1 && host.cursor().col == 66
+    paint(mut w, mut frame, 2)
+    assert frame.is_empty()
+    receive_bytes(mut w.views[0], b" pane", 3)
+    paint(mut w, mut frame, 4)
+    host.feed(frame.view_of())
+    assert host.row_text(1).starts_with("left pane") && host.row_text(1).contains("|right")
+    assert host.cursor().col == 66
+}
+
+test "native panes clip graphics, draw independent backgrounds and never paint over a sibling" {
+    provide { TestGlyphs } {
+        let w = pane_fixture()?
+        fixture_sizes(mut w)
+        w.views[0].term.feed_str("\x1b[?25l\x1b[48;2;10;20;30m \x1b[0m")
+        w.views[0].term.feed_str("\x1b_Ga=T,i=4,f=24,s=1,v=1,c=1,r=1,C=1;AAD/\x1b\\")
+        w.views[1].term.feed_str("\x1b[?25l\x1b[48;2;45;67;89m ")
+        let out = std.bytes.Bytes.new()
+        paint(mut w, mut out, 1)
+        render_embedded(mut w, mut out)
+        let c = w.graphics.canvas
+        let first = c.ch*c.width
+        assert c.pixels[first] == 0xff0a141eu32 && c.pixels[first + c.cw] == 0xff0000ffu32
+        assert c.pixels[first + 60*c.cw + c.cw/2] == RAIL_EDGE
+        assert c.pixels[first + 61*c.cw] == 0xff2d4359u32
+        assert c.pixels[0] != RAIL_ACTIVE && c.pixels[61*c.cw] == RAIL_ACTIVE
+    }
+}

@@ -1,0 +1,78 @@
+/// Exercise the post-authentication handoff in a private PTY. Only the VT
+/// path differs in this temporary build. No system login is invoked.
+namespace blood_login
+
+priv fn stop_private(move server: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+    let sent = try { server.signal(.Terminate)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline = std.perf.now_ns() + 2_000_000_000
+    while sent && server.try_wait() is .None && std.perf.now_ns() < deadline {
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+    let _ = pty.Pty.kill_and_close(move server)
+}
+
+test "session exec keeps the foreground PID and detaches from a private Rex socket" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        // Keep both Rex socket addresses under Linux's sun_path limit.
+        let temp = std.test.TempDir.new_in("/tmp", "bl")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let rex = std.sys.which("rex", .BinaryOnly) ?? fail std.sys.io(.NotFound, "rex")
+        let client = std.sys.Fs.resolve("bin/blood-rex")?
+        std.sys.Fs.make_dir_all("$home/.local/bin")?
+        std.sys.Fs.symlink(client, "$home/.local/bin/blood-rex")?
+        let desktop = std.sys.Fs.resolve("bin/blood-os")?
+        std.sys.Fs.symlink(desktop, "$home/.local/bin/blood-os")?
+        std.sys.Fs.make_dir_all("$home/rex")?
+        let socket = "$home/rex/server.sock"
+        let src = "$home/src"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text("$src/package.blood", "Package { name: \"blood_login\", src: \".\", entry: \"blood_login.main\", ffi: Ffi {} }\n")?
+        let _ = std.sys.Fs.copy_file("login/install.blood", "$src/install.blood")?
+        let code = std.sys.Fs.read_text("login/main.blood")?
+        let sim = code.replace(" != \"/dev/tty1\"", ".starts_with(\"/dev/pts/\") == false")
+        assert code != sim
+        std.sys.write_text("$src/main.blood", sim)?
+        let build = std.sys.command("blood")
+        build.args = ["build", "--dev", "blood_login.main", "-o", "$home/simulator"]
+        build.cwd = src.clone()
+        let result = std.sys.Process.run_status(build)?
+        if !(result.status is .Code { code: 0 }) { std.sys.Stdio.eprintln(result.stderr) }
+        assert result.status is .Code { code: 0 }
+        for name in [".bash_profile", ".bashrc"] { std.sys.write_text("$home/$name", "PS1='rex-login-ready> '\n")? }
+        let env: Vec<(str, str)> = [("HOME", home.clone()), ("PATH", "/usr/bin"), ("SHELL", "/bin/bash"),
+            ("TERM", "linux"), ("LANG", "C.UTF-8"), ("XDG_RUNTIME_DIR", home.clone())]
+        let settings = pty.SpawnOptions { cwd: home.clone(), env: .Clear(move env), size: pty.WinSize.new(24, 80) }
+        let server = pty.Pty.spawn(rex, ["server", "run", "--listen", "unix://$socket", "--state-dir", "$home/state",
+            "--restore=false", "--no-fs", "--log-level=error"], settings)?
+        defer stop_private(move server)
+        let job = pty.Pty.spawn("$home/simulator", ["--session"], settings)?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        let screen = vt.Terminal.new(24, 80)
+        collect_until(mut job, mut screen, "rex-login-ready>")?
+        let pid = job.process_id().raw()
+        assert std.sys.Fs.read_link("/proc/$pid/exe")? == std.sys.Fs.resolve(client)?
+        let args = std.sys.Fs.read_text("/proc/$pid/cmdline")?
+        if !std.sys.Fs.exists(socket)? {
+            let log = std.bytes.Bytes.new()
+            let _ = server.read_within(mut log, std.time.millis(100)) ?? 0
+            std.sys.Stdio.eprintln(std.text.from_utf8_lossy(log.view_of()))
+        }
+        assert !args.contains("--bare") && !args.contains("--standalone")
+        assert screen.row_text(23).contains("BLOOD-REX")
+        job.write_all(b"stty size\r")?
+        collect_until(mut job, mut screen, "23 80")?
+        job.write_all(b"\x1d")?
+        let deadline = std.perf.now_ns() + 4_000_000_000
+        while job.try_wait() is .None && std.perf.now_ns() < deadline { let _ = std.sys.SleepSys.usleep(5000) }
+        assert job.try_wait() is .Some(.Exited(0))
+        // The desktop embeds the client. Exercise the graphical handoff
+        // without any separate Blood Rex executable in this login.
+        std.sys.Fs.remove("$home/.local/bin/blood-rex")?
+        let native = pty.Pty.spawn("$home/simulator", ["--desktop"], settings)?
+        defer { let _ = pty.Pty.kill_and_close(move native) }
+        let console = vt.Terminal.new(24, 80)
+        collect_until(mut native, mut console, "Start blood-os from a foreground")?
+    }
+}

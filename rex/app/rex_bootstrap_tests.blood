@@ -1,0 +1,74 @@
+namespace blood_rex
+
+test "initial tickets are time-limited, single-use, scoped to one session and restricted to terminal streams" {
+    let startup = RexStartup { session: "A" }
+    let data = std.json.Value.parse(r#"{"data_tickets":[
+        {"session_id":"A","block_id":"a","data_ref_id":"terminal","subprotocol":"rex.data.terminal.v1","ticket":"one","expires_in_ms":20000},
+        {"session_id":"B","block_id":"b","data_ref_id":"terminal","subprotocol":"rex.data.terminal.v1","ticket":"two","expires_in_ms":20000},
+        {"session_id":"A","block_id":"c","data_ref_id":"file","subprotocol":"rex.data.terminal.v1","ticket":"three","expires_in_ms":20000},
+        {"session_id":"A","block_id":"d","data_ref_id":"terminal","subprotocol":"rex.data.bytes.v1","ticket":"four","expires_in_ms":20000},
+        {"session_id":"A","block_id":"e","data_ref_id":"terminal","subprotocol":"rex.data.terminal.v1","ticket":"five","expires_in_ms":20000}
+    ]}"#)?
+    initial_tickets(mut startup, data, 0)
+    assert startup.tickets.len() == 2
+    assert initial_ticket(mut startup, "B", "a", 1) is .None
+    assert initial_ticket(mut startup, "A", "a", 1) is .Some(_)
+    assert initial_ticket(mut startup, "A", "a", 1) is .None
+    assert initial_ticket(mut startup, "A", "e", 20_000_000_000) is .None
+    assert startup.tickets.is_empty()
+    assert stale_event(15, std.json.Value.parse(r#"{"seq":15}"#)?)
+    assert !stale_event(15, std.json.Value.parse(r#"{"seq":16}"#)?)
+    assert !stale_event(15, std.json.Value.parse("{}")?)
+}
+
+test "initial exact attachment opens both streams without further tickets and never falls back by name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "initial-rex")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let socket = "$home/rex.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let peer = connect_app(socket)?
+        defer close_control(move peer)
+        let panes = Vec.new_linear<RexStream>()
+        defer close_streams(move panes)
+        let screen = embedded_grid(120, 40, 12, 23)
+        try {
+            begin_session(mut peer, mut screen, RexOptions { create: true, selection: "Duplicate", cwd: home.clone() })?
+            sync_rex(mut peer, mut screen, mut panes, home)?
+            test_pane_command(mut peer, mut screen, mut panes, "pane.split.right", "")?
+            for modern in [true, false] {
+                let c = connect_app(socket)?
+                defer close_control(move c)
+                assert c.startup.available
+                c.startup.available = modern
+                let w = embedded_grid(120, 40, 12, 23)
+                w.sidebar = local_sidebar(true)
+                let layout = attach_rex(mut c, mut w, RexOptions { exact: true, selection: peer.session.clone() })?
+                assert layout.blocks.len() == 2 && c.seq == 1 && c.activity.watching == modern
+                if modern {
+                    assert c.startup.tickets.len() == 2 && c.startup.sessions.len() == 1
+                    assert c.startup.events.is_empty()
+                }
+                for id in layout.blocks {
+                    let stream = open_stream(mut c, id)?
+                    close_stream(move stream)
+                }
+                assert c.startup.tickets.is_empty()
+                assert c.seq == (if modern { 1u64 } else { 3u64 })
+            }
+            let next = connect_app(socket)?
+            defer close_control(move next)
+            let missing = Workspace {}
+            let ok = try {
+                let _ = attach_rex(mut next, mut missing, RexOptions { exact: true, selection: "session:00000000-0000-4000-8000-000000000001" })?
+                true
+            } catch { RexError { .. } => false }
+            assert !ok && missing.session_id.is_empty() && next.startup.tickets.is_empty() && next.disconnected
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}

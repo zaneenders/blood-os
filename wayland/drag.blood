@@ -1,0 +1,150 @@
+/// Pointer-driven drag and drop within the active window and its children.
+/// Like selection offers, drag data travels directly over the client's pipe.
+namespace wayland
+
+@derive(Copy)
+priv struct Drag {
+    priv device: u32 = 0, priv source: u32 = 0, priv icon: u32 = 0,
+    priv target: u32 = 0, priv offer: u32 = 0, priv actions: u32 = 0,
+}
+
+priv fn start_drag(mut c: Peer, req: Request, data: [u8]) fails { Invalid } {
+    exact(data, 4)?
+    let source = word(data, 0)?
+    let origin = word(data, 1)?
+    let icon = word(data, 2)?
+    let token = word(data, 3)?
+    let _ = index_of(c, origin)?
+    let actions = 1u32
+    if source != 0 {
+        let src = c.data.sources.remove(source) ?? fail bad("missing drag source")
+        if src.used { fail protocol_error(req.id, 1, "source already used") }
+        src.used = true
+        actions = src.actions ?? 1
+        c.data.sources.insert(source, move src)
+    }
+    if icon != 0 {
+        let i = index_of(c, icon)?
+        if (c.surfaces[i].kind != .Surface && c.surfaces[i].kind != .DragIcon) ||
+            c.surfaces[i].xdg != 0 { fail protocol_error(req.id, 0, "icon already has a role") }
+        c.surfaces[i].kind = .DragIcon
+    }
+    if token != c.click_serial || c.buttons == 0 || origin != c.pointer || c.drag.device != 0 {
+        if source != 0 { event(mut c.io, source, 2, []) }
+        return
+    }
+    c.drag = Drag { device: req.id, source, icon, actions }
+    let x = c.pointer_x
+    let y = c.pointer_y
+    pointer(mut c, 0, 0, 0, 0, false, 0)
+    drag_motion(mut c, origin, x, y, 0)
+}
+
+priv fn choose_action(actions: u32, preferred: u32) -> u32 {
+    if preferred != 0 && (preferred & actions) != 0 { return preferred }
+    if (actions & 1) != 0 { return 1 }
+    if (actions & 2) != 0 { return 2 }
+    0
+}
+
+priv fn drag_motion(mut c: Peer, target: u32, x: i64, y: i64, ms: u32) {
+    let d = c.drag
+    if d.target == target {
+        if target != 0 { event(mut c.io, d.device, 3, [ms, bits(x*256), bits(y*256)]) }
+        return
+    }
+    if d.target != 0 { event(mut c.io, d.device, 2, []) }
+    c.drag.target = target
+    c.drag.offer = 0
+    if target == 0 { return }
+    let serial_no = serial(mut c)
+    let obj = c.objects.get(d.device) ?? return
+    if d.source != 0 {
+        let .Some(src) = c.data.sources.get_view(d.source) else { return }
+        let types = src.types.clone()
+        let action = if obj.version < 3 { choose_action(d.actions, 1) } else { 0u32 }
+        let offer = Offer { epoch: 0, generation: 0, source: d.source, action }
+        let id = send_offer(mut c, d.device, obj.version, types, offer)
+        if id == 0 { return }
+        c.drag.offer = id
+        if obj.version >= 3 { event(mut c.io, id, 1, [d.actions]) }
+    }
+    event(mut c.io, d.device, 1, [serial_no, target, bits(x*256), bits(y*256), c.drag.offer])
+}
+
+priv fn end_drag(mut c: Peer, cancel: bool) {
+    let d = c.drag
+    if d.device == 0 { return }
+    if d.target != 0 { event(mut c.io, d.device, 2, []) }
+    if d.source != 0 && cancel { event(mut c.io, d.source, 2, []) }
+    c.drag = Drag {}
+    c.dirty = true
+}
+
+priv fn drop_drag(mut c: Peer) {
+    let d = c.drag
+    let cancel = true
+    if d.target != 0 && d.source == 0 {
+        event(mut c.io, d.device, 4, [])
+        cancel = false
+    } else if d.offer != 0 && c.data.offers.lookup(d.offer) is .Some(offer) {
+        let device = c.objects.get(d.device) ?? return
+        if device.version < 3 || (offer.accepted && offer.action != 0) {
+            event(mut c.io, d.device, 4, [])
+            let src = c.objects.get(d.source) ?? return
+            if src.version >= 3 { event(mut c.io, d.source, 3, []) }
+            let completed = offer
+            completed.dropped = true
+            c.data.offers.insert(d.offer, completed)
+            cancel = false
+        }
+    }
+    end_drag(mut c, cancel)
+}
+
+priv fn drag_offer(mut c: Peer, req: Request, obj: Object, data: [u8], offer: Offer)
+    needs { std.os.Libc } fails { Invalid }
+{
+    let src = c.objects.lookup(offer.source)
+    let active = !offer.stale && (c.drag.offer == req.id || offer.dropped) && src.is_some()
+    let updated = offer
+    if req.op == 0 {
+        let length = word(data, 1)?
+        if length == 0 { exact(data, 2)? }
+        else { let (_, end) = string_at(data, 4)?; if end != data.len { fail bad("invalid acceptance") } }
+        if active {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(data[4..data.len])
+            packet(mut c.io, offer.source, 0, b)
+            updated.accepted = length != 0
+        }
+    } else if req.op == 1 {
+        let (mime, end) = string_at(data, 0)?
+        if end != data.len { fail bad("invalid drag receive") }
+        let fd = c.io.rights.remove(0) ?? fail bad("missing drag descriptor")
+        if active && c.data.sources.get_view(offer.source) is .Some(source) && source.types.contains(mime) {
+            forward(mut c, offer.source, mime, fd)
+        } else { drop_fd(fd) }
+    } else if req.op == 3 && obj.version >= 3 {
+        exact(data, 0)?
+        if !offer.dropped || !offer.accepted { fail protocol_error(req.id, 0, "unfinished drag") }
+        if active && src is .Some(source) && source.version >= 3 { event(mut c.io, offer.source, 4, []) }
+        updated.dropped = false
+        updated.stale = true
+    } else if req.op == 4 && obj.version >= 3 {
+        exact(data, 2)?
+        let supported = word(data, 0)?
+        let preferred = word(data, 1)?
+        if supported > 7 { fail protocol_error(req.id, 1, "invalid actions") }
+        if (preferred != 0 && preferred != 1 && preferred != 2 && preferred != 4) ||
+            (preferred & supported) != preferred { fail protocol_error(req.id, 2, "invalid preferred action") }
+        if active {
+            let actions = if offer.dropped { offer.action } else { c.drag.actions }
+            let chosen = choose_action(actions & supported, preferred)
+            updated.action = chosen
+            event(mut c.io, req.id, 2, [chosen])
+            if src is .Some(source) && source.version >= 3 { event(mut c.io, offer.source, 5, [chosen]) }
+        }
+    } else { fail bad("invalid drag offer request") }
+    c.data.offers.insert(req.id, updated)
+}

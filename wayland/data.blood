@@ -1,0 +1,184 @@
+/// A selection belongs to a live source. Only the keyboard-focused client
+/// gets an offer. Receive forwards a descriptor to the owner. Desktop
+/// hosts can also request a bounded plain-text copy via Server.share_text.
+namespace wayland
+
+priv struct DataSource {
+    priv types: Vec<str> = [], priv used: bool = false,
+    priv actions: Option<u32> = .None,
+}
+
+@derive(Copy)
+priv struct Offer {
+    priv epoch: u64, priv generation: u64, priv source: u32 = 0,
+    priv stale: bool = false, priv accepted: bool = false, priv action: u32 = 0, priv dropped: bool = false,
+    priv local: bool = false,
+}
+
+priv struct Receive { priv token: u64, priv mime: str, priv fd: i32 }
+
+priv struct DataState {
+    priv sources: Map<u32, DataSource> = Map.new<u32, DataSource>(),
+    priv offers: Map<u32, Offer> = Map.new<u32, Offer>(),
+    priv next_id: u32 = 0xff000000, priv generation: u64 = 0,
+    priv token: u64 = 0, priv owner: u32 = 0,
+    priv epoch: u64 = 0, priv types: Vec<str> = [],
+    priv shared_revision: u64 = 0,
+    priv receives: Vec<Receive> = [],
+    priv paste: std.bytes.Bytes = std.bytes.Bytes.new(), priv writers: Vec<PasteWriter> = [],
+}
+
+priv fn send_offer(mut c: Peer, device: u32, version: u32, types: Vec<str>, offer: Offer) -> u32 {
+    if c.objects.len() >= 2048 { c.io.overflow = true; return 0 }
+    let id = c.data.next_id
+    while c.objects.contains(id) {
+        id = if id == 0xffffffff { 0xff000000 } else { id+1 }
+    }
+    c.data.next_id = if id == 0xffffffff { 0xff000000 } else { id+1 }
+    c.objects.insert(id, Object { kind: .Offer, version })
+    c.data.offers.insert(id, offer)
+    event(mut c.io, device, 0, [id])
+    for mime in types {
+        let b = std.bytes.Bytes.new()
+        put_text(mut b, mime)
+        packet(mut c.io, id, 0, b)
+    }
+    id
+}
+
+priv fn send_selection(mut c: Peer) {
+    c.data.shared_revision = 0
+    c.data.paste = std.bytes.Bytes.new()
+    c.data.generation += 1
+    let devices = Vec.new<u32>()
+    for id in c.objects.keys_view() {
+        if (c.objects.get(id) ?? continue).kind == .Device { devices.push(id) }
+    }
+    if devices.is_empty() { return }
+    let types = std.mem.take(mut c.data.types)
+    for id in devices {
+        let obj = c.objects.get(id) ?? continue
+        let offer = Offer { generation: c.data.generation, epoch: c.data.epoch }
+        let offer_id = if c.data.epoch == 0 { 0u32 } else { send_offer(mut c, id, obj.version, types, offer) }
+        event(mut c.io, id, 5, [offer_id])
+    }
+    c.data.types = move types
+}
+
+priv fn data_request(mut c: Peer, req: Request, obj: Object, data: [u8], mut sequence: u64)
+    needs { std.os.Libc } fails { Invalid }
+{
+    let version = obj.version
+    if obj.kind == .Manager {
+        let id = word(data, 0)?
+        if req.op == 0 {
+            exact(data, 1)?
+            create(mut c, id, Object { kind: .Source, version })?
+            c.data.sources.insert(id, DataSource {})
+        } else if req.op == 1 {
+            exact(data, 2)?
+            let _ = object(c, word(data, 1)?, .Seat)?
+            create(mut c, id, Object { kind: .Device, version })?
+            if c.focus != 0 { send_selection(mut c) }
+        } else { fail bad("invalid data manager request") }
+    } else if obj.kind == .Source {
+        let source = c.data.sources.remove(req.id) ?? fail bad("invalid data source")
+        if req.op == 0 {
+            let (mime, end) = string_at(data, 0)?
+            if end != data.len || mime.len() > 512 || source.types.len() >= 64 { fail bad("invalid MIME type") }
+            if !source.types.contains(mime) { source.types.push(move mime) }
+        } else if req.op == 2 && version >= 3 {
+            exact(data, 1)?
+            let actions = word(data, 0)?
+            if actions > 7 { fail protocol_error(req.id, 0, "invalid actions") }
+            if source.actions.is_some() || source.used { fail protocol_error(req.id, 1, "source already used") }
+            source.actions = .Some(actions)
+        } else { fail bad("invalid data source request") }
+        c.data.sources.insert(req.id, move source)
+    } else if obj.kind == .Device {
+        if req.op == 0 { start_drag(mut c, req, data)?; return }
+        if req.op != 1 { fail bad("invalid data device request") }
+        exact(data, 2)?
+        let id = word(data, 0)?
+        if id != 0 {
+            let source = c.data.sources.remove(id) ?? fail bad("invalid clipboard source")
+            if source.used { fail protocol_error(req.id, 1, "source already used") }
+            if source.actions.is_some() { fail protocol_error(id, 1, "drag source cannot be a selection") }
+            source.used = true
+            c.data.sources.insert(id, move source)
+        }
+        if c.focus == 0 {
+            if id != 0 { event(mut c.io, id, 2, []) }
+            return
+        }
+        if c.data.owner != 0 { event(mut c.io, c.data.owner, 2, []) }
+        sequence += 1
+        c.data.token = sequence
+        c.data.owner = id
+    } else {
+        let offer = c.data.offers.get(req.id) ?? fail bad("missing data offer")
+        if offer.source != 0 { drag_offer(mut c, req, obj, data, offer)?; return }
+        if req.op == 0 {
+            let n = word(data, 1)?
+            if n == 0 { exact(data, 2)? }
+            else { let (_, end) = string_at(data, 4)?; if end != data.len { fail bad("invalid accept") } }
+            return
+        }
+        if req.op != 1 { fail protocol_error(req.id, 3, "invalid selection offer request") }
+        let (mime, end) = string_at(data, 0)?
+        if end != data.len || c.data.receives.len() >= 64 { fail bad("invalid receive") }
+        let fd = c.io.rights.remove(0) ?? fail bad("missing receive descriptor")
+        if offer.local {
+            queue_paste(mut c, offer, fd, mime)
+        } else if c.focus != 0 && offer.generation == c.data.generation && offer.epoch == c.data.epoch && c.data.types.contains(mime) {
+            c.data.receives.push(Receive { token: offer.epoch, mime: move mime, fd })
+        } else { drop_fd(fd) }
+    }
+}
+
+priv fn forward(mut c: Peer, source: u32, mime: str, fd: i32) {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, mime)
+    enqueue_fd(mut c.io, fd)
+    packet(mut c.io, source, 1, b)
+}
+
+priv fn clipboard(mut peers: Vec<Peer>, mut latest: u64) needs { std.os.Libc } {
+    let owner = peers.len()
+    for i in 0..peers.len() {
+        let token = peers[i].data.token
+        if token >= latest && token != 0 { latest = token; owner = i }
+    }
+    let live = owner < peers.len() && peers[owner].data.owner != 0
+    let epoch = if live { latest } else { 0u64 }
+    let types = Vec.new<str>()
+    if live {
+        let id = peers[owner].data.owner
+        for c in peers {
+            if c.data.epoch != epoch {
+                if peers[owner].data.sources.get_view(id) is .Some(source) { types = source.types.clone() }
+                break
+            }
+        }
+    }
+    for i in 0..peers.len() {
+        if i != owner && peers[i].data.owner != 0 {
+            let id = peers[i].data.owner
+            event(mut peers[i].io, id, 2, [])
+            peers[i].data.owner = 0
+        }
+        if peers[i].data.epoch != epoch {
+            peers[i].data.epoch = epoch
+            peers[i].data.types = types.clone()
+            if peers[i].focus != 0 { send_selection(mut peers[i]) }
+        }
+        if peers[i].data.receives.is_empty() { continue }
+        let pending = std.mem.take(mut peers[i].data.receives)
+        for r in move pending {
+            if live && r.token == epoch {
+                let id = peers[owner].data.owner
+                forward(mut peers[owner], id, r.mime, r.fd)
+            } else { drop_fd(r.fd) }
+        }
+    }
+}

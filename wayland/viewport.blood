@@ -1,0 +1,80 @@
+/// Stable wp_viewporter v1. The source uses unsigned 24.8 units after
+/// applying the buffer transform and scale. Zero dimensions mean unset.
+namespace wayland
+
+@derive(Copy)
+priv struct Viewport {
+    priv x: u64 = 0, priv y: u64 = 0, priv w: u64 = 0, priv h: u64 = 0,
+    priv dw: u64 = 0, priv dh: u64 = 0,
+}
+
+// wp_single_pixel_buffer_manager_v1 uses the full unsigned 32-bit range
+// for each already premultiplied channel. Round once when packing ARGB.
+priv fn channel(v: u32) -> u32 { ((v.to_u64()*255 + 0x7fffffff)/0xffffffff).to_u32() }
+
+priv fn single_pixel(mut c: Peer, req: Request, data: [u8]) fails { Invalid } {
+    if req.op != 1 { fail bad("invalid single pixel request") }
+    exact(data, 5)?
+    let color = (channel(word(data, 4)?) << 24) | (channel(word(data, 1)?) << 16)
+        | (channel(word(data, 2)?) << 8) | channel(word(data, 3)?)
+    create(mut c, word(data, 0)?, Object { kind: .Buffer, buffer: Buffer { w: 1, h: 1, color } })?
+}
+
+priv fn viewport_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    if obj.kind == .Viewporter {
+        if req.op != 1 { fail bad("invalid viewporter request") }
+        exact(data, 2)?
+        let id = word(data, 0)?
+        let surface = word(data, 1)?
+        let i = index_of(c, surface)?
+        if c.surfaces[i].viewport != 0 { fail protocol_error(req.id, 0, "duplicate viewport") }
+        create(mut c, id, Object { kind: .Viewport, surface })?
+        c.surfaces[i].viewport = id
+        return
+    }
+    if obj.surface == 0 { fail protocol_error(req.id, 3, "viewport surface destroyed") }
+    let i = index_of(c, obj.surface)?
+    let v = c.surfaces[i].pending_view
+    if req.op == 1 {
+        exact(data, 4)?
+        let x = signed(data, 0)?
+        let y = signed(data, 1)?
+        let w = signed(data, 2)?
+        let h = signed(data, 3)?
+        if x == -256 && y == -256 && w == -256 && h == -256 {
+            v.x = 0; v.y = 0; v.w = 0; v.h = 0
+        } else {
+            if x < 0 || y < 0 || w <= 0 || h <= 0 { fail protocol_error(req.id, 0, "invalid viewport source") }
+            v.x = x.to_u64(); v.y = y.to_u64(); v.w = w.to_u64(); v.h = h.to_u64()
+        }
+    } else if req.op == 2 {
+        exact(data, 2)?
+        let w = signed(data, 0)?
+        let h = signed(data, 1)?
+        if w == -1 && h == -1 { v.dw = 0; v.dh = 0 }
+        else {
+            if w <= 0 || h <= 0 { fail protocol_error(req.id, 0, "invalid viewport destination") }
+            v.dw = w.to_u64()
+            v.dh = h.to_u64()
+        }
+    } else { fail bad("invalid viewport request") }
+    c.surfaces[i].pending_view = v
+}
+
+priv fn check_viewport(s: Surface) fails { Invalid } {
+    let v = s.view
+    if v.w == 0 { return }
+    if v.dw == 0 && (v.w%256 != 0 || v.h%256 != 0) {
+        fail protocol_error(s.viewport, 1, "fractional source needs a destination")
+    }
+    let (w, h) = buffer_size(s)
+    if w != 0 && (v.x + v.w > w*256 || v.y + v.h > h*256) {
+        fail protocol_error(s.viewport, 2, "viewport outside buffer")
+    }
+}
+
+// Sample the center of a destination pixel. All intermediates stay below
+// 2^54 for a validated 8192-pixel buffer and a signed 32-bit destination.
+priv fn source_pixel(index: u64, dest: u64, offset: u64, extent: u64, scale: u64) -> u64 {
+    (offset*scale + ((2*index+1)*(extent*scale))/(2*dest))/256
+}

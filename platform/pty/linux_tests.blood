@@ -1,0 +1,50 @@
+namespace pty
+
+test "PTY exec preserves an intentional descriptor and closes private descriptors" {
+    provide { PtySys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.os.Libc } {
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe2(mut pipe, std.os.O_CLOEXEC)?
+        defer std.os.close_quiet(std.os.from_raw(pipe.read))
+        defer std.os.close_quiet(std.os.from_raw(pipe.write))
+        let _ = std.os.Libc.fcntl(pipe.read, std.os.F_SETFD, 0)?
+        let child = Pty.spawn("/usr/bin/sleep", ["10"], SpawnOptions {})?
+        defer { let _ = Pty.kill_and_close(move child) }
+        let pid = child.process_id().raw()
+        let reader = pipe.read
+        let writer = pipe.write
+        let master = require_posix_fd(child)
+        let id = std.sys.Fs.read_link("/proc/self/fd/$reader")?
+        assert std.sys.Fs.read_link("/proc/$pid/fd/$reader")? == id
+        assert (std.sys.Fs.read_link("/proc/$pid/fd/$writer") ?? "") != id
+        assert (std.sys.Fs.read_link("/proc/$pid/fd/$master") ?? "") != std.sys.Fs.read_link("/proc/self/fd/$master")?
+    }
+}
+
+test "PTY resolves the child's relative PATH after chdir and owns a controlling tty" {
+    provide { PtySys, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "pty-child-path")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cwd = dir.path()
+        std.sys.Fs.make_dir_all("$cwd/commands")?
+        std.sys.Fs.symlink("/usr/bin/stty", "$cwd/commands/check-tty")?
+        let p = Pty.spawn("check-tty", ["-F", "/dev/tty", "size"], SpawnOptions {
+            cwd, env: .Clear([("PATH", "missing:commands")]), size: WinSize.new(37, 101),
+        })?
+        errdefer abort_quiet(move p)
+        let output = std.bytes.Bytes.new()
+        while p.read_within(mut output, std.time.seconds(3))? > 0 {}
+        assert output.to_str()?.trim() == "37 101"
+        assert Pty.close(move p) == .Exited(0)
+    }
+}
+
+test "graceful PTY close hangs up the child even while another master reference exists" {
+    provide { PtySys, std.sys.SystemEnv, std.os.Libc } {
+        let p = Pty.spawn("/usr/bin/sleep", ["10"], SpawnOptions {})?
+        errdefer abort_quiet(move p)
+        // Linux F_DUPFD_CLOEXEC keeps the kernel hangup from firing yet.
+        let copy = std.os.Libc.fcntl(require_posix_fd(p), 1030, 3)?
+        defer std.os.close_quiet(std.os.from_raw(copy))
+        assert Pty.close(move p) == .Signaled(std.os.SIGHUP.to_u32())
+    }
+}

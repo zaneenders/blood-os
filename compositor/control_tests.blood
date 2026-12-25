@@ -1,0 +1,318 @@
+namespace desktop
+
+test "radio probes can read NetworkManager, BlueZ and power_supply without making changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SleepSys } {
+        if std.sys.Env.var("BLOOD_TEST_RADIOS") != .Some("1") { return }
+        let w = sample()
+        w.native_desktop = true
+        let jobs = Vec.new_linear<RadioJob>()
+        defer close_radios(move jobs)
+        let until = std.perf.now_ns()+8_000_000_000
+        loop {
+            radio_turn(mut jobs, mut w, std.perf.now_ns())
+            if jobs.is_empty() && !w.status.radios.list { break }
+            assert std.perf.now_ns() < until
+            let _ = std.sys.SleepSys.usleep(5000)
+        }
+        assert w.status.radios.wifi.known && w.status.radios.blue.known
+        if w.status.radios.wifi.powered && w.status.radios.wifi.connectivity == "full" {
+            assert !w.status.radios.wifi.networks.is_empty() && w.status.radios.wifi.networks[0].active
+        }
+        assert system_battery("/sys/class/power_supply").is_some()
+    }
+}
+
+test "radio jobs send one password through stdin, handle failures and expire slow commands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "radio-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let mock = "$path/nmcli"
+        std.sys.write_text(mock, r#"#!/bin/sh
+test "$*" = "-c no --wait 25 --ask device wifi connect 02:00:00:00:00:02" || exit 3
+IFS= read -r key || exit 4
+test "$key" = "fixture password" || exit 5
+exit 0
+"#)?
+        let fd = std.os.open(mock, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o700)?
+        let jobs = Vec.new_linear<RadioJob>()
+        defer close_radios(move jobs)
+        let w = sample()
+        w.diagnostics.enabled = true
+        for password in ["fixture password", "wrong password"] {
+            w.status.radios.pending = .Some(RadioRequest { op: .Join, id: "02:00:00:00:00:02", password: password.clone() })
+            w.status.radios.busy = .Join
+            let until = std.perf.now_ns()+2_000_000_000
+            while w.status.radios.busy != .Idle {
+                radio_turn(mut jobs, mut w, std.perf.now_ns(), path, false)
+                assert std.perf.now_ns() < until
+                let _ = std.sys.SleepSys.usleep(1000)
+            }
+            assert jobs.is_empty() && (w.status.radios.notice.is_empty() == (password == "fixture password"))
+            assert !w.diagnostics.pending.is_empty()
+            for message in w.diagnostics.pending { assert !message.contains(password) && !message.contains("02:00:00") }
+        }
+        std.sys.write_text(mock, "#!/bin/sh\nexec sleep 10\n")?
+        assert start_radio(mut jobs, RadioRequest { op: .WifiStatus }, 10, path)
+        radio_turn(mut jobs, mut w, 20, path, false)
+        assert jobs.len() == 1
+        radio_turn(mut jobs, mut w, 5_000_000_011, path, false)
+        assert jobs.is_empty()
+    }
+}
+
+test "Bluetooth waits for the agent, confirms a specific device and detects a failed scan with status zero" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "blue-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let mock = "$path/bluetoothctl"
+        std.sys.write_text(mock, r#"#!/bin/sh
+if test "$*" = "--timeout 10 scan on"; then
+    printf 'Failed to start discovery: org.bluez.Error.Failed\n'
+    exit 0
+fi
+test "$*" = "--agent DisplayYesNo" || exit 3
+printf '\rAgent registered\n'
+IFS= read -r command || exit 4
+test "$command" = "pair 02:00:00:00:00:01" || exit 5
+printf '\rRequest confirmation\n\r\033[1;39m[agent] Confirm passkey 012345 (yes/no): \033[0m'
+IFS= read -r answer || exit 6
+printf '%s\n' "$answer" > "$0.reply"
+if test "$answer" = yes; then
+    printf '\rPairing successful\n'
+    IFS= read -r command && test "$command" = quit
+else
+    printf '\rFailed to pair: org.bluez.Error.Rejected\n'
+fi
+"#)?
+        let fd = std.os.open(mock, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o700)?
+        let jobs = Vec.new_linear<RadioJob>()
+        defer close_radios(move jobs)
+        let w = sample()
+        w.diagnostics.enabled = true
+        for accept in [true, false] {
+            w.status.radios.blue = demo_blue()
+            show_controls(mut w, .Bluetooth)
+            w.launcher.selected = 3
+            control_select(mut w)
+            assert w.launcher.confirm == .Pair && w.status.radios.pending.is_none()
+            control_select(mut w)
+            assert w.status.radios.busy == .Pair
+            let until = std.perf.now_ns()+3_000_000_000
+            let prompted = false
+            while w.status.radios.busy != .Idle {
+                w.status.radios.blue_due = until
+                radio_turn(mut jobs, mut w, std.perf.now_ns(), path, false)
+                if !w.status.radios.code.is_empty() {
+                    assert !prompted && w.status.radios.code == "012345"
+                    assert w.launcher.items[0].name == "Codes match" && w.launcher.items[1].action == .Cancel
+                    assert !std.sys.Fs.exists("$mock.reply")?
+                    let key = if accept { terminal.KEY_ENTER } else { terminal.KEY_ESCAPE }
+                    handle_key(mut w, key, 0, terminal.KEY_PRESS, .None)
+                    prompted = true
+                }
+                assert std.perf.now_ns() < until
+                let _ = std.sys.SleepSys.usleep(1000)
+            }
+            assert prompted && w.status.radios.code.is_empty() && w.status.radios.answer.is_none()
+            assert (w.status.radios.notice == "Device paired") == accept
+            assert std.sys.Fs.read_text("$mock.reply")? == (if accept { "yes\n" } else { "no\n" })
+            std.sys.Fs.rename("$mock.reply", "$mock.saved")?
+            for line in w.diagnostics.pending { assert !line.contains("012345") && !line.contains("02:00:00") }
+        }
+        w.status.radios.busy = .BlueScan
+        assert start_radio(mut jobs, RadioRequest { op: .BlueScan }, std.perf.now_ns(), path)
+        let until = std.perf.now_ns()+2_000_000_000
+        while !jobs.is_empty() {
+            radio_turn(mut jobs, mut w, std.perf.now_ns(), path, false)
+            assert std.perf.now_ns() < until
+            let _ = std.sys.SleepSys.usleep(1000)
+        }
+        assert w.status.radios.busy == .Idle && w.status.radios.notice.contains("Scan failed")
+    }
+}
+
+test "status menus fit narrow and wide displays and render masked password fields" {
+    provide { linuxvt.Native, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.Unsafe, std.mem.Arena } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let grid = [0u32; 4]
+                assert Display.open(mut grid, 1) == 1
+                defer Display.close()
+                let cw = grid[2].to_u64()
+                let ch = grid[3].to_u64()
+                for cols in [40u64, 52u64, 128u64] {
+                    let rows = if cols == 128 { 36u64 } else { 15u64 }
+                    let w = layout(cols*cw, rows*ch, cw, ch, true)
+                    w.native_desktop = true
+                    w.status.clock = "20:12"
+                    w.status.radios.wifi = demo_wifi()
+                    w.status.radios.blue = demo_blue()
+                    w.status.battery = .Some(Battery { percent: 81, charging: false, minutes: 94, capacity: 91,
+                        cycles: .Some(185), milliwatts: 7200 })
+                    w.home = true
+                    load_interface_font(mut w.client)
+                    let wall = canvas(w)
+                    wallpaper(mut wall)
+                    let frame = canvas(w)
+                    for kind in [Control.Wifi, Control.Bluetooth, Control.Battery, Control.Wifi] {
+                        let secured = w.launcher.control == .Battery
+                        show_controls(mut w, kind)
+                        if secured {
+                            w.launcher.selected = 2
+                            launch_selected(mut w)
+                            assert w.launcher.secured
+                            desktop_paste(mut w, "test-key")
+                        }
+                        let b = control_bounds(w)
+                        assert b.x+b.w <= w.width && b.y+b.h <= w.height
+                        compose(mut frame, wall, w)
+                        draw_launcher(mut frame, w)
+                        if secured {
+                            let before = frame.pixels.clone()
+                            w.launcher.password = "12345678"
+                            compose(mut frame, wall, w)
+                            draw_launcher(mut frame, w)
+                            assert before == frame.pixels
+                        }
+                        if std.sys.Env.var("BLOOD_TEST_STATUS_PREVIEW") is .Some(root) {
+                            let name = if secured { "join" } else { control_title(kind) }
+                            save(frame, "$root/$name-$cols.png")?
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn demo_wifi() -> Wifi {
+    let w = wifi_status("enabled:enabled:full\n")
+    w.networks = wifi_networks(r#"*:02\:00\:00\:00\:00\:01:Studio:77:WPA2 WPA3
+:02\:00\:00\:00\:00\:02:Workshop:85:WPA2
+:02\:00\:00\:00\:00\:03:Guest:51:
+:02\:00\:00\:00\:00\:04:Back\:room\\test:31:WPA2
+:02\:00\:00\:00\:00\:05:Workshop:55:WPA2
+:02\:00\:00\:00\:00\:06:Studio:98:WPA2 WPA3
+:02\:00\:00\:00\:00\:07::80:
+:bad:Ignore:90:WPA2
+"#)
+    w
+}
+
+priv fn demo_blue() -> Bluetooth {
+    blue_status(r#"{"data":[{
+        "/org/bluez/hci0":{"org.bluez.Adapter1":{"Powered":{"data":true},"Discovering":{"data":false}}},
+        "/one":{"org.bluez.Device1":{"Adapter":{"data":"/org/bluez/hci0"},"Address":{"data":"02:00:00:00:00:01"},"Alias":{"data":"Speaker"}}},
+        "/two":{"org.bluez.Device1":{"Adapter":{"data":"/org/bluez/hci0"},"Address":{"data":"02:00:00:00:00:02"},"Alias":{"data":"Keyboard"},"Paired":{"data":true}}},
+        "/three":{"org.bluez.Device1":{"Adapter":{"data":"/org/bluez/hci0"},"Address":{"data":"02:00:00:00:00:03"},"Alias":{"data":"Headphones"},"Paired":{"data":true},"Connected":{"data":true}},"org.bluez.Battery1":{"Percentage":{"data":78}}},
+        "/four":{"org.bluez.Device1":{"Adapter":{"data":"/org/bluez/hci1"},"Address":{"data":"02:00:00:00:00:04"}}}
+    }]}"#)
+}
+
+test "radio snapshots handle escaped fields, duplicated access points and device order" {
+    let wifi = demo_wifi()
+    assert wifi.known && wifi.powered && !wifi.blocked
+    assert wifi.networks.len() == 4
+    assert wifi.networks[0].name == "Studio" && wifi.networks[0].active && wifi.networks[0].signal == 77
+    assert wifi.networks[1].name == "Workshop" && wifi.networks[1].signal == 85
+    assert wifi.networks[2].security.is_empty() && wifi.networks[3].name == "Back:room\\test"
+    assert !wifi_status("unavailable").known && wifi_status("disabled:enabled:unknown").blocked
+    assert !blue_status("not json").known
+    let blue = demo_blue()
+    assert blue.powered && !blue.scanning && blue.devices.len() == 3
+    assert blue.devices[0].connected && blue.devices[0].battery == .Some(78)
+    assert blue.devices[1].paired && !blue.devices[2].paired
+    assert !radio_address("-----") && !radio_address("zz:00:00:00:00:00")
+    assert radio_args(.Join, "--ask", true).is_empty()
+    assert radio_args(.Pair, "Speaker", false).is_empty()
+    assert pair_code("[agent] Confirm passkey 012345 (yes/no): ") == "012345"
+    assert pair_code("[agent] Confirm passkey 123;45 (yes/no)").is_empty()
+    assert pair_code("[agent] Confirm passkey 0123456 (yes/no)").is_empty()
+    assert pair_code("Device name Confirm passkey 123456 (yes/no)").is_empty()
+    assert !pair_line("[NEW] Device 02:00:00:00:00:01 Pairing successful\n", "Pairing successful")
+}
+
+test "status controls handle pointer, launcher, Esc, confirmed actions and private password input" {
+    let w = sample()
+    w.status.clock = "12:34"
+    w.status.radios.wifi = demo_wifi()
+    w.status.radios.blue = demo_blue()
+    w.status.battery = .Some(Battery { percent: 81, charging: false, minutes: 94 })
+    w.way.enabled = true
+    show_way(mut w, true)
+    let wifi = tray_button(w, .Wifi)
+    let blue = tray_button(w, .Bluetooth)
+    let battery = tray_button(w, .Battery)
+    assert blue.x+blue.w == wifi.x && wifi.x+wifi.w == battery.x && capture_bar_button(w).x+blue.w == blue.x
+    click_at(mut w, wifi.x+1, 9)
+    assert w.launcher.control == .Wifi && w.launcher.items.len() == 6
+    let b = launch_bounds(w)
+    click_at(mut w, b.x+31, b.y+5*19)
+    assert w.launcher.confirm == .WifiOff && w.status.radios.pending.is_none()
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert w.launcher.control == .Wifi && w.launcher.confirm == .Idle
+    click_at(mut w, b.x+31, b.y+9*19)
+    assert w.launcher.secured && w.launcher.target == "02:00:00:00:00:02"
+    desktop_paste(mut w, "secret\n")
+    assert w.launcher.password.is_empty()
+    set_clipboard(mut w.status.clip, "demo key", 0)
+    handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.launcher.password == "demo key" && w.launcher.query.is_empty()
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.launcher.password.is_empty() && w.status.radios.busy == .Join
+    let .Some(req) = std.mem.replace(mut w.status.radios.pending, .None) else { assert false; return }
+    assert req.id == "02:00:00:00:00:02" && req.password == "demo key"
+    w.diagnostics.enabled = true
+    update_radio(mut w, .Join, "private", false, 100)
+    assert !w.status.radios.notice.is_empty()
+    for log in w.diagnostics.pending {
+        assert !log.contains("private") && !log.contains("demo key") && !log.contains(req.id) && !log.contains("Workshop")
+    }
+    click_at(mut w, blue.x+1, 9)
+    assert w.launcher.control == .Bluetooth
+    assert w.launcher.items[1].action == .Radio(.Disconnect)
+    assert w.launcher.items[2].action == .Radio(.Connect)
+    assert w.launcher.items[3].action == .Radio(.Pair)
+    click_at(mut w, battery.x+1, 9)
+    assert w.launcher.control == .Battery && control_detail(w).contains("1h 34m")
+    click_at(mut w, battery.x+1, 9)
+    assert !w.launcher.open && w.way.shown && w.client.take_input().is_empty()
+    for name in ["wifi", "bluetooth", "battery"] {
+        toggle_launcher(mut w)
+        desktop_paste(mut w, name)
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert w.launcher.control != .None
+        handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert !w.launcher.open
+    }
+}
+
+test "battery details use system units and avoid invalid estimates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("capacity")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        std.sys.write_text("$path/status", "Discharging\n")?
+        std.sys.write_text("$path/energy_now", "24000000\n")?
+        std.sys.write_text("$path/energy_full", "36000000\n")?
+        std.sys.write_text("$path/energy_full_design", "48000000\n")?
+        std.sys.write_text("$path/power_now", "8000000\n")?
+        std.sys.write_text("$path/cycle_count", "300\n")?
+        let b = power_details(path, 67, false)
+        assert b.capacity == 75 && b.minutes == 180 && b.cycles == .Some(300)
+        assert b.milliwatts == 8000 && battery_line(b).contains("3h left")
+        std.sys.write_text("$path/status", "Charging\n")?
+        assert power_details(path, 67, true).minutes == 90
+        std.sys.write_text("$path/time_to_full_now", "1200\n")?
+        assert power_details(path, 67, true).minutes == 20
+        std.sys.write_text("$path/power_now", "0")?
+        std.sys.write_text("$path/time_to_full_now", "4294967295")?
+        assert power_details(path, 67, true).minutes == 0
+    }
+}

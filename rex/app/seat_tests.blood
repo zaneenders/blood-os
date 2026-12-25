@@ -1,0 +1,23 @@
+namespace blood_rex
+
+test "libinput context can be created, dispatched, suspended and freed without borrowing devices" {
+    provide { std.os.Libc, Login, LibInput, std.Unsafe } {
+        let seat = PointerSeat {}
+        defer close_seat(mut seat)
+        assert input_context(mut seat)
+        assert LibInput.assign(seat.input, c"blood-rex-empty-test-seat".as_ptr()) == 0
+        assert LibInput.fd(seat.input) >= 0 && LibInput.dispatch(seat.input) == 0
+        assert LibInput.next(seat.input) == 0
+        assert open_device(c"/dev/null", std.os.O_NONBLOCK, seat.access) < 0
+        assert !foreground_vt(0)
+        LibInput.suspend(seat.input)
+        assert LibInput.resume(seat.input) == 0
+        assert !seat.controlled
+    }
+}
+
+test "Linux device numbers preserve VT and input minors" {
+    assert device_major(0x401) == 4 && device_minor(0x401) == 1
+    assert device_major(0xd44) == 13 && device_minor(0xd44) == 68
+    assert device_major(0x10_0d44) == 13 && device_minor(0x10_0d44) == 324
+}

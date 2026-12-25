@@ -1,0 +1,128 @@
+namespace desktop
+
+test "desktop diagnostics are bounded and slow frames exclude idle time" {
+    let d = Diagnostics {}
+    assert !diagnostic_slot(mut d, 1)
+    assert slow_frame(mut d, 0, 0, 90_000_000, 90_000_000, 91_000_000).is_none()
+    d.enabled = true
+    for i in 0..20u64 { assert diagnostic_slot(mut d, i) }
+    assert !diagnostic_slot(mut d, 21)
+    assert diagnostic_slot(mut d, 10_000_000_000)
+    assert slow_frame(mut d, 0, 1, 2, 3, 49_999_999).is_none()
+    let first = slow_frame(mut d, 0, 1_000_000, 43_000_000, 48_000_000, 50_000_000)
+    assert first is .Some(.Slow { total: 50, spaces: 1, rex: 42, wayland_ms: 5, display: 2, skipped: 0 })
+    assert slow_frame(mut d, 0, 1, 2, 3, 70_000_000).is_none()
+    let next = slow_frame(mut d, 31_000_000_000, 31_000_000_000, 31_000_000_000, 31_000_000_000, 31_080_000_000)
+    assert next is .Some(.Slow { total: 80, display: 80, skipped: 1, .. })
+    let w = sample()
+    diagnose(mut w, .BrowserFailed)
+    assert w.diagnostics.pending.is_empty()
+    w.diagnostics.enabled = true
+    w.diagnostics.source = .Preview
+    w.way.title = "Untrusted window title"
+    w.space = 3
+    diagnose(mut w, .BrowserStarted { pid: 40 })
+    diagnose(mut w, .BrowserExit { pid: 40, status: .Signal { number: 7 }, ms: 421 })
+    assert w.diagnostics.pending == ["space=3 preview Ladybird started pid=40",
+        "space=3 preview Ladybird exited pid=40 signal=7 runtime_ms=421"]
+    assert connection_description(.Directory { sessions: 0 }) == "Rex saved host sessions=0"
+    assert connection_description(.DirectoryFailed) == "Rex saved host directory unavailable"
+}
+
+test "the log reader uses desktop time and omits private or unrelated journal fields" {
+    provide { std.sys.SystemFs, WallClock } {
+        let zone = (try time.load_system("America/Denver")).ok()
+        if zone.is_none() { return }
+        let entry = std.json.Value.parse(r#"{"__REALTIME_TIMESTAMP":"1704067200000000","_PID":"52","BLOOD_OS_EVENT":"space=2 Rex connection restored","MESSAGE":"secret","_CMDLINE":"secret"}"#)?
+        assert log_line(entry, zone) == "2023-12-31 17:00:00  blood-os[52] space=2 Rex connection restored"
+        let crash = std.json.Value.parse(r#"{"__REALTIME_TIMESTAMP":"1719792000000000","COREDUMP_COMM":"AppRun","COREDUMP_EXE":"/private/usr/bin/ladybird","COREDUMP_SIGNAL":"7","COREDUMP_PID":"41","COREDUMP_CMDLINE":"secret"}"#)?
+        assert log_line(crash, zone) == "2024-06-30 18:00:00  Ladybird[41] crashed SIGBUS"
+        let other = std.json.Value.parse(r#"{"__REALTIME_TIMESTAMP":"1704067200000000","COREDUMP_COMM":"AppRun","COREDUMP_EXE":"/bin/other","COREDUMP_SIGNAL":"7","COREDUMP_PID":"42"}"#)?
+        assert log_line(other, zone).is_empty()
+        for value in ["space=1 https://example.org", "space=1 bad\nline", "space=2 \x1b[2J"] {
+            let encoded = std.json.encode(value)
+            let data = std.json.Value.parse("{\"__REALTIME_TIMESTAMP\":\"1704067200000000\",\"_PID\":\"3\",\"BLOOD_OS_EVENT\":$encoded}")?
+            assert log_line(data, zone).is_empty()
+        }
+    }
+}
+
+test "sustained desktop work below the slow frame threshold is visible without idle reports" {
+    let busy = FrameTimes {}
+    let idle = FrameTimes {}
+    let reports = 0u64
+    for i in 0..1201u64 {
+        let start = i*100_000_000
+        let ms = 1_000_000u64
+        let result = account_frame(mut busy, start, start+ms, start+7*ms, start+20*ms, start+25*ms, true)
+        if result is .Some(period) {
+            assert i == 600 || i == 1200
+            assert period.updates == period.over16 && period.over16 >= 600 && period.slow == 0
+            assert period.peak == 25*ms && work_ns(period) == period.updates*25*ms
+            assert period.rex == period.updates*6*ms && period.wayland_ns == period.updates*13*ms
+            assert period.spaces == period.updates*ms && period.display == period.updates*5*ms
+            assert work_summary(period).contains("peak_ms=25")
+            reports += 1
+        }
+        assert account_frame(mut idle, start, start, start, start, start+ms, false).is_none()
+    }
+    assert reports == 2
+    let last = recent_work(busy)
+    assert last.updates == 300 && last.peak == 25_000_000
+    let quiet = recent_work(idle)
+    assert quiet.updates == 0 && quiet.over16 == 0 && work_ns(quiet) == 300_000_000
+}
+
+test "marking an issue preserves the focused browser, a recording and private data" {
+    let w = sample()
+    assert launch_items(w, false, "mark issue").is_empty()
+    mark_issue(mut w)
+    assert w.diagnostics.marker.is_empty()
+    w.diagnostics.enabled = true
+    w.space = 4
+    w.way.shown = true
+    w.way.browser = true
+    w.way.title = "secret title"
+    w.capture = .Recording
+    let _ = account_frame(mut w.diagnostics.frames, 1, 1, 1, 20_000_001, 70_000_001, true)
+    for i in 0..20u64 { diagnose(mut w, .RexFrameFailed) }
+    handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    desktop_paste(mut w, "mark issue")
+    assert w.launcher.items.len() == 1 && w.launcher.items[0].action == .Mark
+    let queued = w.way.events.len()
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.launcher.open && w.way.shown && w.way.events.len() == queued
+    assert w.client.take_input().is_empty() && w.capture == .Recording
+    assert w.diagnostics.pending.len() == 20
+    let note = w.diagnostics.marker
+    assert note.starts_with("space=4 Issue marked view=Ladybird recording=true window_ms=70 updates=1")
+    assert note.contains("peak_ms=70 over16=1 slow=1") && note.contains("wayland_ms=20 display_ms=50")
+    assert !note.contains("secret") && !note.contains("mark issue") && note.len() <= 256
+}
+
+test "recent events cannot displace earlier crashes and markers in the desktop log reader" {
+    provide { WallClock } {
+        let desktop_args = journal_args(44, .Desktop)
+        let crash_args = journal_args(44, .Crashes)
+        let mark_args = journal_args(44, .Marks)
+        assert desktop_args.contains("_UID=44") && desktop_args.contains("100")
+        assert crash_args.contains("COREDUMP_UID=44") && crash_args.contains("30")
+        assert !crash_args.contains("_UID=44") && !crash_args.contains("BLOOD_OS_MARK=1")
+        assert mark_args.contains("_UID=44") && mark_args.contains("BLOOD_OS_MARK=1") && mark_args.contains("10")
+        let history = History {}
+        let rows = ""
+        for i in 0..100u64 {
+            rows.push("{\"__REALTIME_TIMESTAMP\":\"1704067201${100000+i}\",\"__CURSOR\":\"r$i\",\"_PID\":\"9\",\"BLOOD_OS_EVENT\":\"space=4 Slow frame total_ms=60\"}\n")
+        }
+        collect_logs(mut history, rows, .None)
+        let crash = r#"{"__REALTIME_TIMESTAMP":"1704067200123000","__CURSOR":"c","COREDUMP_COMM":"ladybird-hub","COREDUMP_SIGNAL":"7","COREDUMP_PID":"27"}"#
+        let marker = r#"{"__REALTIME_TIMESTAMP":"1704067200123001","__CURSOR":"m","_PID":"9","BLOOD_OS_EVENT":"space=4 Issue marked view=Rex"}"#
+        collect_logs(mut history, marker, .None)
+        collect_logs(mut history, crash, .None)
+        collect_logs(mut history, marker, .None)
+        assert history.entries.len() == 102
+        assert history.entries[0].line.ends_with("ladybird-hub[27] crashed SIGBUS")
+        assert history.entries[1].line.ends_with("space=4 Issue marked view=Rex")
+        assert history.entries[2].line.ends_with("Slow frame total_ms=60")
+    }
+}

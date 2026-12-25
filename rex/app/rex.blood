@@ -1,0 +1,436 @@
+/// Views and streams share dense indices. Slots follow the server's window
+/// order, while a block's ID keeps its VT and pending writes together.
+namespace blood_rex
+
+priv fn block_index(w: Workspace, id: str) -> Option<u64> {
+    for i in 0..w.views.len() {
+        if w.views[i].block_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn discover_blocks(mut w: Workspace, layout: RexLayout) {
+    w.layout = layout.clone()
+    for n in 0..layout.blocks.len() {
+        let id = layout.blocks[n]
+        let slot = layout.slots.get_cloned(id) ?? n + 1
+        let idx = match block_index(w, id) {
+            .Some(existing) => existing,
+            .None => { add_view(mut w, slot); w.views.len() - 1 },
+        }
+        w.views[idx].slot = slot
+        w.views[idx].block_id = id.clone()
+        w.views[idx].creator = layout.creators.get_cloned(id) ?? "com.superlogical.terminal"
+        w.views[idx].block_label = layout.labels.get_cloned(id) ?? ""
+    }
+    w.redraw = true
+    w.resize = true
+}
+
+// A non-terminal plugin or an unavailable pane may own server focus.
+// Preserve that focus until the user explicitly resumes on a visible VT.
+priv fn guard_unavailable_focus(mut w: Workspace) -> bool {
+    if !w.layout.focused.is_empty() || w.layout.active.is_empty() || w.views.is_empty() { return false }
+    for win in w.layout.windows {
+        if win.id != w.layout.active || win.focused.is_empty() { continue }
+        if w.layout.creators.contains(win.focused) { return false }
+        w.remote.paused = true
+        w.notice = "Focused pane unavailable. Enter to use this terminal"
+        w.redraw = true
+        return true
+    }
+    false
+}
+
+priv fn read_control_events(mut c: RexControl) needs { std.os.Libc, std.sys.Random } fails { RexError } {
+    for i in 0..64u64 {
+        let .Some((msg, bytes)) = control_message(mut c.socket, 0)? else { break }
+        control_event(mut c, msg, bytes)?
+    }
+}
+
+priv fn refresh_rex(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    read_control_events(mut c)?
+    if c.ended { w.done = true; return }
+    // An unsent tab selection has a view but no stream yet. Sync it first so
+    // both vectors can be updated by the same swap-remove.
+    if !c.changed || streams.len() != w.views.len() { return }
+    c.changed = false
+    let sid = quoted(c.session)
+    let data = rpc(mut c, "session.view", "{\"session_id\":$sid}")?
+    c.revision = number_field(data, "revision")
+    w.session_label = session_label(text_field(data, "label"), true)
+    w.status_dirty = true
+    let layout = rex_layout(data)
+    // Honor another client's focus change unless a local selection is
+    // awaiting sync. Already encoded input stays on its original block.
+    let follow = w.remote.paused || w.views.is_empty() || w.views[w.active].block_id == c.focused ||
+        !layout.blocks.contains(w.views[w.active].block_id)
+    let lost_input = false
+    let i = 0u64
+    while i < streams.len() {
+        let block = w.views[i].block_id
+        if layout.slots.contains(block) && layout.creators.contains(block) { i += 1; continue }
+        if i == w.active && input_pending(w.views[i]) { lost_input = true }
+        let ended = streams.swap_remove(i) ?? fail rex_error("Missing Rex terminal stream.")
+        close_stream(move ended)
+        remove_view(mut w, i)
+    }
+    discover_blocks(mut w, layout)
+    w.done = w.views.is_empty()
+    if lost_input && !w.done {
+        w.remote.paused = true
+        w.notice = "Pane gone. Input cancelled. Enter to resume"
+    }
+    if follow && !w.done {
+        if block_index(w, layout.focused) is .Some(index) {
+            focus_view(mut w, index)
+            c.focused = layout.focused.clone()
+        } else if guard_unavailable_focus(mut w) { c.focused = "" }
+    }
+}
+
+priv fn sync_rex(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>, cwd: str)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let i = streams.len()
+    while i < w.views.len() {
+        if w.views[i].block_id.is_empty() {
+            let block = try { new_rex_window(mut c, w, cwd)? } catch {
+                RexError { rejected: true, message, .. } => {
+                    if streams.is_empty() { fail pane_error(message) }
+                    // This placeholder has no matching stream. Its input
+                    // belongs only to the shell Rex declined to create.
+                    let selected = i == w.active
+                    let cancelled = input_pending(w.views[i]) || (selected && has_deferred(w.panes.deferred))
+                    remove_view(mut w, i)
+                    if selected {
+                        w.panes = PaneState { undo_until: w.panes.undo_until }
+                        if cancelled { w.remote.paused = true }
+                    }
+                    w.notice = if selected && cancelled { "Window failed. Input cancelled. Enter to resume" }
+                        else { "Could not create window" }
+                    w.redraw = true
+                    continue
+                },
+                _ => ?,
+            }
+            w.views[i].block_id = block.clone()
+            c.changed = true
+        }
+        i += 1
+    }
+    sync_sizes(mut c, mut w, streams.len())?
+    while streams.len() < w.views.len() {
+        let i = streams.len()
+        let id = w.views[i].block_id
+        let stream = open_stream(mut c, id)?
+        streams.push_linear(move stream)
+        read_snapshot(mut streams[i], mut w.views[i])?
+    }
+    c.startup.tickets.clear()
+    let current = w.views[w.active].block_id
+    if current != c.focused && !w.remote.paused {
+        let sid = quoted(c.session)
+        let id = quoted(current)
+        let _ = rpc(mut c, "session.focus_block", "{\"session_id\":$sid,\"block_id\":$id}")?
+        c.focused = current.clone()
+    }
+}
+
+priv fn service_rex(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let pending = false
+    let i = 0u64
+    while i < streams.len() {
+        let running = w.views[i].exit_code is .None
+        let changed = try {
+            pump_rex(mut streams[i], mut w.views[i], now, w.local_images)?
+        } catch {
+            RexError { closed, message, .. } => {
+                if !closed { fail rex_error(message) }
+                // A close frame can also mean a lost data connection. Check
+                // the authoritative layout before falling back to a sibling.
+                let lost = w.views[i].block_id.clone()
+                c.changed = true
+                refresh_rex(mut c, mut w, mut streams)?
+                if w.done { return false }
+                if block_index(w, lost) is .Some(_) { fail rex_error("Rex terminal stream interrupted.") }
+                pending = true
+                continue
+            },
+        }
+        if running && w.views[i].exit_code is .Some(_) {
+            // Rex keeps quick failures and --keep-open output available.
+            // Only session.view can remove a pane. Reopening the same
+            // stream here would replay child_exited on every snapshot.
+            let cancelled = i == w.active && input_pending(w.views[i])
+            discard_input(mut w.views[i])
+            c.changed = true
+            w.status_dirty = true
+            if cancelled {
+                w.remote.paused = true
+                w.notice = "Pane exited. Input cancelled. Enter to resume"
+                w.redraw = true
+            }
+            pending = true
+        }
+        if changed && w.views[i].slot != w.views[w.active].slot && !w.views[i].unread {
+            w.views[i].unread = true
+            w.status_dirty = true
+        }
+        try { write_rex(mut c, mut w.views[i])? } catch {
+            RexError { rejected: true, .. } => {
+                // The target may disappear between refresh and write. A
+                // rejected batch must never move to another terminal.
+                discard_input(mut w.views[i])
+                c.changed = true
+                pending = true
+                if i == w.active {
+                    w.remote.paused = true
+                    w.notice = "Input rejected. Enter to resume"
+                    w.redraw = true
+                }
+            },
+            _ => ?,
+        }
+        if input_pending(w.views[i]) || (changed && streams[i].socket.rx.len() > 0) { pending = true }
+        i += 1
+    }
+    pending
+}
+
+priv fn begin_session(mut c: RexControl, mut w: Workspace, opts: RexOptions)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let layout = attach_rex(mut c, mut w, opts)?
+    discover_blocks(mut w, layout)
+    if w.views.is_empty() { add_view(mut w, 1) }
+    w.active = block_index(w, layout.focused) ?? 0
+    c.focused = layout.focused.clone()
+    let _ = guard_unavailable_focus(mut w)
+    load_actions(mut c, mut w)?
+}
+
+priv fn drain_rex(mut c: RexControl, mut w: Workspace, count: u64)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    for i in 0..count {
+        release_mouse(mut w.views[i])
+        while input_pending(w.views[i]) { write_rex(mut c, mut w.views[i])? }
+    }
+}
+
+/// Keep the old attachment alive until the selected session has a usable
+/// screen. A disappearing session must not strand the user outside the client.
+priv fn switch_session(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>, opts: RexOptions)
+    needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
+{
+    let .Some(selection) = std.mem.replace(mut w.sidebar.target, .None) else { return }
+    let block = std.mem.take(mut w.sidebar.target_block)
+    drain_rex(mut c, mut w, streams.len())?
+    // Directory rows carry full IDs. A stale row must never resolve to another session's label.
+    let create = selection.is_empty()
+    let name = if create { w.sidebar.query.trim() } else { selection.clone() }
+    let target = RexOptions { path: opts.path.clone(), exact: !create, create, selection: name,
+        inside: opts.inside.clone(), cwd: opts.cwd.clone() }
+    let next = connect_app(opts.path)?
+    defer close_control(move next)
+    let data = Vec.new_linear<RexStream>()
+    defer close_streams(move data)
+    let screen = Workspace {
+        rex: true, shell: w.shell.clone(), display_env: w.display_env.clone(),
+        embedded: w.embedded, sidebar: Sidebar { open: w.sidebar.keep_open },
+        rows: w.rows, cols: w.cols, cell_width: w.cell_width, cell_height: w.cell_height, bar: w.bar,
+    }
+    begin_session(mut next, mut screen, target)?
+    if !create && !block.is_empty() {
+        let .Some(index) = block_index(screen, block) else { fail rex_error("Terminal no longer available") }
+        focus_view(mut screen, index)
+    }
+    sync_rex(mut next, mut screen, mut data, opts.cwd)?
+    std.mem.swap(mut c, mut next)
+    std.mem.swap(mut streams, mut data)
+    commit_session(mut w, mut screen)
+    if !w.sidebar.keep_open {
+        if w.sidebar.open { toggle_sidebar(mut w) }
+        return
+    }
+    // Keep the directory beside the new shell. The first keystroke after
+    // a successful mouse switch belongs to the newly attached session.
+    w.sidebar.message = ""
+    w.sidebar.next_titles = 0
+    if create {
+        w.sidebar.activity_view = false
+        clear_directory(mut w.sidebar)
+        w.sidebar.query = ""
+        w.sidebar.host_id = ""
+        w.sidebar.next_update = 0
+    } else {
+        let active = active_block(w)
+        w.sidebar.active_block = active
+        build_directory(mut w.sidebar, c.session)
+    }
+    w.sidebar.typing = docked(w)
+    focus_event(mut w.views[w.active], !sidebar_focused(w))
+    w.redraw = true
+    w.status_dirty = true
+}
+
+priv fn commit_session(mut w: Workspace, mut screen: Workspace) {
+    std.mem.swap(mut w.layout, mut screen.layout)
+    std.mem.swap(mut w.panes, mut screen.panes)
+    std.mem.swap(mut w.actions, mut screen.actions)
+    if w.embedded {
+        // The display stays put across a switch. Preserve the paste cache
+        // and any copy made in the same input batch, never a file transfer.
+        screen.files.clipboard = std.mem.take(mut w.files.clipboard)
+        screen.files.clipboard_revision = w.files.clipboard_revision
+        screen.files.published = w.files.published
+    }
+    std.mem.swap(mut w.files, mut screen.files)
+    std.mem.swap(mut w.remote, mut screen.remote)
+    std.mem.swap(mut w.views, mut screen.views)
+    w.active = screen.active
+    w.last_slot = screen.last_slot
+    w.session_label = screen.session_label.clone()
+    w.session_id = screen.session_id.clone()
+    w.notice = screen.notice.clone()
+    w.resize = false
+    w.redraw = true
+    w.status_dirty = true
+}
+
+/// Drive one turn for either the desktop compositor or the full-screen client.
+priv fn rex_connected_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>, mut jobs: Vec<DirectoryJob>,
+    opts: RexOptions, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
+{
+    if w.panes.empty {
+        // Keep draining the control socket while waiting to undo. Normal
+        // reconciliation would either detach or create a replacement shell.
+        if !jobs.is_empty() { cancel_query(mut jobs) }
+        try {
+            read_control_events(mut c)?
+            service_requests(mut c, mut w)?
+        } catch {
+            RexError { .. } => { w.done = true; return false },
+        }
+        let more = service_panes(mut c, mut w, mut streams, opts.cwd, now)?
+        return more || !c.commands.events.is_empty()
+    }
+    refresh_rex(mut c, mut w, mut streams)?
+    if w.done { return false }
+    sync_rex(mut c, mut w, mut streams, opts.cwd)?
+    let pending = service_rex(mut c, mut w, mut streams, now)?
+    if w.done { return false }
+    if service_actions(mut c, mut w)? { pending = true }
+    if service_hosts(mut c, mut w)? { pending = true }
+    if w.actions.menu.complete_path { service_paths(mut c, mut w)? }
+    if service_panes(mut c, mut w, mut streams, opts.cwd, now)? { pending = true }
+    if w.done || w.panes.empty { return false }
+    if files_turn(mut w, mut c)? { pending = true }
+    let size = preview_size(w)
+    service_context(mut c, mut w, opts.cwd)?
+    if w.sidebar.rename.submit { save_rename(mut c, mut w)? }
+    let queued = std.mem.replace(mut w.sidebar.after_selection, DeferredInput {})
+    if update_directory(mut w.sidebar, mut jobs, mut c, opts.include_home, size, now)? {
+        w.sidebar.first = sidebar_first(w)
+        w.status_dirty = true
+        let keys_ready = std.mem.take(mut w.sidebar.deferred)
+        for code in keys_ready {
+            if !w.sidebar.open { break }
+            if searching(w) { search_key(mut w, code, 0, terminal.KEY_PRESS, .None) }
+            else { sidebar_key(mut w, code, 0, terminal.KEY_PRESS) }
+        }
+    }
+    w.sidebar.busy = !jobs.is_empty()
+    if w.sidebar.busy && jobs[0].draining { pending = true }
+    if !w.sidebar.launch.is_empty() {
+        let flavor = std.mem.take(mut w.sidebar.launch)
+        try { launch_block(mut c, mut w, flavor, opts.cwd)? } catch {
+            RexError { message, .. } => {
+                w.sidebar.message = status_label(message)
+                w.status_dirty = true
+            },
+        }
+    }
+    if w.sidebar.target is .Some(_) {
+        try { switch_target(mut c, mut w, mut streams, opts)? } catch {
+            RexError { .. } => {
+                if w.embedded && !w.sidebar.open {
+                    focus_search(mut w)
+                    w.sidebar.live_host = w.remote.host.clone()
+                }
+                w.sidebar.message = "Cannot open session"
+                w.sidebar.next_update = 0
+                w.status_dirty = true
+                queued = DeferredInput {}
+            },
+        }
+    }
+    if has_deferred(queued) {
+        replay_deferred(mut w, move queued)
+        return true
+    }
+    if w.embedded || w.bar || w.sidebar.open || c.activity.watching || pane_mode(w) {
+        if update_activity(mut c, mut w, now)? { pending = true }
+    }
+    pending
+}
+
+// PollBatch has sixteen entries. Reserve keyboard, control and pointer
+// slots. All streams are still serviced every turn, with a bounded wait
+// when not every descriptor fits.
+priv const REX_POLL_STREAMS: u64 = 13
+
+priv fn rex_poll(c: RexControl, streams: Vec<RexStream>, mut fds: std.os.PollBatch, active: u64) -> u64 {
+    if c.disconnected { return 1 }
+    fds.items[1] = std.os.PollFd { fd: rex_fd(c.socket), events: rex_events(c.socket), revents: 0 }
+    let start = 2u64
+    if c.transfer is .Some(job) {
+        let events = if job.pending.is_empty() { rex_events(job.socket) } else { std.os.POLLOUT }
+        fds.items[start] = std.os.PollFd { fd: rex_fd(job.socket), events, revents: 0 }
+        start += 1
+    }
+    let count = std.num.min(streams.len(), REX_POLL_STREAMS + 2 - start)
+    for i in 0..count {
+        // Keep the focused pane in the batch even on a later window.
+        let index = if i+1 == count && active >= count && active < streams.len() { active } else { i }
+        let socket = streams[index].socket
+        fds.items[i + start] = std.os.PollFd { fd: rex_fd(socket), events: rex_events(socket), revents: 0 }
+    }
+    count + start
+}
+
+priv fn run_rex(mut host: terminal.Host, mut w: Workspace, mut keys: ConsoleKeys, opts: RexOptions) -> u8
+    needs { std.os.Libc, std.sys.Random, std.sys.Process, terminal.HostSys,
+        std.os.ExitCleanup, ConsoleSys, PointerSys, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    let c = connect_app(opts.path)?
+    defer close_control(move c)
+    let streams = Vec.new_linear<RexStream>()
+    defer close_streams(move streams)
+    let jobs = Vec.new_linear<DirectoryJob>()
+    defer stop_directory(move jobs)
+    begin_session(mut c, mut w, opts)?
+    let state = Interface {}
+    while host.is_tty() && !w.done {
+        let pending = rex_turn(mut c, mut w, mut streams, mut jobs, opts, host.now())
+        if w.done { break }
+        let fds = std.os.poll_batch(0, std.os.POLLIN)
+        let count = rex_poll(c, streams, mut fds, w.active)
+        if !host_turn(mut host, mut w, mut keys, mut state, mut fds, count, pending) { return 1 }
+    }
+    // A single read can open a tab, type into it and detach. Create pending
+    // tabs before draining their queues, but never create one on host failure.
+    if c.disconnected || w.panes.empty { return 0 }
+    if w.detach_requested && streams.len() < w.views.len() {
+        sync_rex(mut c, mut w, mut streams, opts.cwd)?
+    }
+    drain_rex(mut c, mut w, streams.len())?
+    0
+}

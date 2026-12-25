@@ -1,0 +1,53 @@
+namespace blood_rex
+
+test "host screen round trip isolates drawing, status and cursor from background output" {
+    let w = pair()
+    receive_bytes(mut w.views[0], b"\x1b[1;32mCODE\x1b[0m\x1b]2;hidden\x07\x1b[4;7H", 0)
+    receive_bytes(mut w.views[1], b"only in shell", 0)
+    let frame = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(24, 80)
+    paint(mut w, mut frame, 1)
+    host.feed(frame.view_of())
+    assert host.row_text(0) == "CODE"
+    assert host.row_text(23).contains("1  2")
+    assert host.cursor().row == 3 && host.cursor().col == 6
+    assert host.style_at(0, 0).has_attr(vt.ATTR_BOLD)
+    assert host.style_at(0, 1).fg() == vt.Color.Indexed(2)
+    assert host.title() == ""
+    paint(mut w, mut frame, 2)
+    assert frame.len() == 0
+    choose(mut w, 2)
+    paint(mut w, mut frame, 3)
+    host.feed(frame.view_of())
+    assert host.row_text(0) == "only in shell"
+}
+
+test "Unicode, hidden attributes, truecolor and erasure survive a frame" {
+    let w = pair()
+    let frame = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(24, 80)
+    w.views[0].term.feed_str("界e\u{301}.\x1b[8mSECRET\x1b[0;38;2;29;88;255m!")
+    paint(mut w, mut frame, 1)
+    host.feed(frame.view_of())
+    assert host.row_text(0) == "界e\u{301}.      !"
+    assert host.style_at(0, 10).fg() == vt.Color.Rgb { r: 29, g: 88, b: 255 }
+    receive_bytes(mut w.views[0], b"\x1b[0m\rshort\x1b[K", 2)
+    paint(mut w, mut frame, 2)
+    host.feed(frame.view_of())
+    assert host.row_text(0) == "short"
+}
+
+test "synchronized output is held for a complete update with a bounded timeout" {
+    let w = pair()
+    let out = std.bytes.Bytes.new()
+    paint(mut w, mut out, 1)
+    receive_bytes(mut w.views[0], b"\x1b[?2026hA", 10)
+    paint(mut w, mut out, 11)
+    assert out.len() == 0
+    receive_bytes(mut w.views[0], b"B\x1b[?2026l", 20)
+    paint(mut w, mut out, 21)
+    assert (out.to_str() ?? "").contains("AB")
+    receive_bytes(mut w.views[0], b"\x1b[?2026hC", 30)
+    paint(mut w, mut out, 1_000_000_031)
+    assert (out.to_str() ?? "").contains("ABC")
+}

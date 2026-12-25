@@ -1,0 +1,135 @@
+/// Two isolated Rex servers let the client exercise host browsing without
+/// touching the user's server, home directory or network.
+namespace blood_rex_pty
+
+priv fn register_test_host(socket: str, label: str, endpoints: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let put = std.sys.command("rex")
+    put.args = ["--autostart=false", "--server=unix://$socket", "api", "call", "hosts.put",
+        "{\"host\":{\"label\":\"$label\",\"endpoints\":$endpoints}}"]
+    checked(put)?
+}
+
+test "Rex sidebar switches local shells, creates fresh sessions and browses a second server" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.os.Libc, pty.PtySys,
+    } {
+        with_home(|home: str| {
+            let root = std.sys.Fs.resolve(".")?
+            let _ = std.sys.Fs.copy_file("$root/bin/blood-rex-probe", "$home/probe")?
+            std.sys.Fs.make_dir_all("$home/peer")?
+            std.sys.Fs.make_dir_all("$home/project")?
+            std.sys.write_text("$home/location", "AT_HOME\n")?
+            std.sys.write_text("$home/project/location", "IN_PROJECT\n")?
+            with_server(home, |socket: str| {
+                with_server("$home/peer", |peer: str| {
+                    let local = Options { socket: socket.clone(), term: "xterm-256color", launch_dir: "$home/project" }
+                    {
+                        let d = start(home, ["--new", "-s", "peer-demo"], Options { socket: peer.clone() })?
+                        defer stop(move d)
+                        d.expect("REX_READY>")?
+                        d.send(b"printf 'remote-%d\\n' 71\r")?
+                        d.expect("remote-71")?
+                        d.send(b"\x1b[50;9u")?
+                        d.expect("REX_READY>")?
+                        d.send(b"printf 'remote-%d\\n' 72\r")?
+                        d.expect("remote-72")?
+                        d.send(b"\x1d")?
+                        d.finish(.Exited(0))?
+                    }
+                    register_test_host(socket, "studio", "[\"unix://$home/missing.sock\",\"unix://$peer\"]")?
+                    register_test_host(socket, "unavailable", "[\"unix://$home/missing.sock\"]")?
+                    {
+                        let d = start(home, ["--new", "-s", "alpha", "."], local)?
+                        defer stop(move d)
+                        d.expect("REX_READY>")?
+                        d.send(b"cat location\r")?
+                        d.expect("IN_PROJECT")?
+                        d.send(b"printf 'initial-%d\\n' 123\r")?
+                        d.expect("initial-123")?
+                        d.send(b"\x1d")?
+                        d.finish(.Exited(0))?
+                    }
+                    {
+                        let d = start(home, [], local)?
+                        defer stop(move d)
+                        d.expect("REX_READY>")?
+                        assert !d.has(b"initial-123")
+                        d.send(b"cat location\r")?
+                        d.expect("AT_HOME")?
+                        d.send(b"\x1b[47;9u")?
+                        d.expect("\x1b[1;55H")?
+                        d.expect("SESSIONS")?
+                        d.expect("here")?
+                        d.expect("HOSTS")?
+                        d.expect("studio")?
+                        // Click a different local session, the current row and
+                        // then the original session without reopening the panel.
+                        d.send(b"\x1b[<0;70;3M\x1b[<0;70;3m")?
+                        d.expect("initial-123")?
+                        d.expect("> alpha")?
+                        d.expect("here")?
+                        d.expect("HOSTS")?
+                        d.send(b"\x1b[<0;70;3M\x1b[<0;70;3m")?
+                        d.expect("> alpha")?
+                        d.send(b"\x1b[<0;70;4M\x1b[<0;70;4m")?
+                        d.expect("AT_HOME")?
+                        d.expect("SESSIONS")?
+                        d.expect("HOSTS")?
+                        d.send(b"\x1b[F\r")?
+                        d.expect("Host unavailable")?
+                        d.send(b"\x1b")?
+                        d.expect("> unavailable")?
+                        d.send(b"\x1b[A\r")?
+                        d.expect("peer-demo")?
+                        d.expect("Read only")?
+                        d.send(b"\x1b[<0;70;3M\x1b[<0;70;3m")?
+                        d.expect("remote-72")?
+                        d.expect("studio / peer-demo")?
+                        d.expect("SESSIONS")?
+                        d.expect("Read only")?
+                        d.send(b"\x1b[<0;13;24M\x1b[<0;13;24m")?
+                        d.expect("remote-71")?
+                        d.expect("SESSIONS")?
+                        d.send(b"r")?
+                        d.expect("remote-71")?
+                        d.send(b"\x1b[50;9u")?
+                        d.expect("remote-72")?
+                        d.send(b"n\x1b")?
+                        d.expect("> studio")?
+                        d.expect("AT_HOME")?
+                        d.send(b"\x1b[H\r")?
+                        d.expect("initial-123")?
+                        d.send(b"cat location\r")?
+                        d.expect("IN_PROJECT")?
+                        d.send(b"stty size\r")?
+                        d.expect("23 90")?
+                        d.send(b"\x1b[47;9uncat location\r")?
+                        d.expect("REX_READY>")?
+                        assert !d.has(b"initial-123")
+                        d.expect("AT_HOME")?
+                        d.send(b"BLOOD_REX_TEST_PROBE=1 ./probe rex-switch\r")?
+                        d.expect("WAIT_SWITCH")?
+                        // The old shell gets the click, x and release. The new
+                        // shell gets the command following the selection.
+                        d.send(b"\x1b[<0;1;1Mx\x1b[47;9u\x1b[H\rprintf 'after-%d\\n' \x1b[200~73\x1b[201~\r")?
+                        wait_file("$home/switch-drained")?
+                        d.expect("initial-123")?
+                        d.expect("after-73")?
+                        d.send(b"\x1d")?
+                        d.finish(.Exited(0))?
+                    }
+                    {
+                        let d = start(home, ["--list"], local)?
+                        defer stop(move d)
+                        d.finish(.Exited(0))?
+                        let lines = std.text.split(d.out.to_str() ?? "", "session:")
+                        assert lines.len() == 4 && !d.has(b"peer-demo")
+                    }
+                })?
+            })?
+        })?
+    }
+}

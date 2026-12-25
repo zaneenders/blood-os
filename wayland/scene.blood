@@ -1,0 +1,267 @@
+/// Back-to-front placement, hit testing and premultiplied ARGB composition
+/// share the same clipped coordinate system. The host owns the final canvas.
+namespace wayland
+
+@derive(Copy)
+priv struct Layer { priv index: u64, priv x: i64, priv y: i64, priv order: u64 }
+
+priv fn buffer_size(s: Surface) -> (u64, u64) {
+    let w = s.front.w/s.scale
+    let h = s.front.h/s.scale
+    if (s.transform & 1) == 0 { (w, h) } else { (h, w) }
+}
+
+priv fn logical_size(s: Surface) -> (u64, u64) {
+    if s.front.w == 0 { return (0,0) }
+    if s.view.dw != 0 { return (s.view.dw, s.view.dh) }
+    if s.view.w != 0 { return (s.view.w/256, s.view.h/256) }
+    buffer_size(s)
+}
+
+// The default xdg geometry follows mapped subsurfaces, including those
+// outside the parent buffer. A popup is a separate window, never part of it.
+priv fn bounds(c: Peer, s: Surface, depth: u64) -> Rect {
+    let (w, h) = logical_size(s)
+    let left = 0i64
+    let top = 0i64
+    let right = w.to_i64()
+    let bottom = h.to_i64()
+    if w > 0 && depth < c.surfaces.len() {
+        for p in s.stack {
+            if p.id == 0 { continue }
+            let i = index_of(c, p.id) ?? continue
+            let child = c.surfaces[i]
+            if child.kind != .Subsurface || child.parent != s.id || child.pixels.is_empty() { continue }
+            let r = bounds(c, child, depth+1)
+            left = std.num.min(left, p.x+r.x)
+            top = std.num.min(top, p.y+r.y)
+            right = std.num.max(right, p.x+r.x+r.w)
+            bottom = std.num.max(bottom, p.y+r.y+r.h)
+        }
+    }
+    Rect { x: left, y: top, w: right-left, h: bottom-top }
+}
+
+priv fn window_rect(c: Peer, s: Surface) -> Rect {
+    s.geometry ?? bounds(c, s, 0)
+}
+
+priv fn window_origin(c: Peer, s: Surface, r: Rect) -> (i64, i64) {
+    if s.maximized || s.fullscreen { return (s.x, s.y) }
+    (s.x + (c.width.to_i64()-r.w)/2, s.y + (c.height.to_i64()-r.h)/2)
+}
+
+priv fn tree(c: Peer, i: u64, x: i64, y: i64, depth: u64, mut stack: Vec<Layer>) {
+    if depth >= c.surfaces.len() || c.surfaces[i].pixels.is_empty() { return }
+    let s = c.surfaces[i]
+    for p in s.stack {
+        if p.id == 0 { stack.push(Layer { index: i, x, y, order: s.order }); continue }
+        let child = index_of(c, p.id) ?? continue
+        if c.surfaces[child].parent != s.id || c.surfaces[child].kind != .Subsurface { continue }
+        tree(c, child, x + p.x, y + p.y, depth + 1, mut stack)
+    }
+    // Popups are positioned relative to their parent's window geometry.
+    if s.kind != .Top && s.kind != .Popup { return }
+    let last = 0u64
+    loop {
+        let next = c.surfaces.len()
+        for j in 0..c.surfaces.len() {
+            let p = c.surfaces[j]
+            if p.kind == .Popup && !p.dismissed && p.parent == s.id && p.order > last &&
+                (next == c.surfaces.len() || p.order < c.surfaces[next].order) { next = j }
+        }
+        if next == c.surfaces.len() { break }
+        let popup = c.surfaces[next]
+        let parent_rect = window_rect(c, s)
+        let child_rect = window_rect(c, popup)
+        tree(c, next, x+parent_rect.x+popup.x-child_rect.x, y+parent_rect.y+popup.y-child_rect.y, depth+1, mut stack)
+        last = popup.order
+    }
+}
+
+priv fn layers(c: Peer, active: u64) -> Vec<Layer> {
+    let result = Vec.new<Layer>()
+    if active == 0 { return result }
+    for i in 0..c.surfaces.len() {
+        let s = c.surfaces[i]
+        if s.kind == .Top && s.order == active {
+            let r = window_rect(c, s)
+            let (x, y) = window_origin(c, s, r)
+            tree(c, i, x-r.x, y-r.y, 0, mut result)
+            break
+        }
+    }
+    result
+}
+
+priv fn over(src: u32, dst: u32) -> u32 {
+    let inv = 255 - (src >> 24)
+    if inv == 0 { return src }
+    if inv == 255 { return dst }
+    let result = 0xff000000u32
+    for shift in [0u32, 8u32, 16u32] {
+        let n = ((src >> shift) & 255) + (((dst >> shift) & 255) * inv + 127)/255
+        result = result | (std.num.min(n, 255u32) << shift)
+    }
+    result
+}
+
+// The buffer contains the transformed image. Sample at the forward
+// transform of each output point to undo the client transform.
+priv fn pixel_at(s: Surface, column: u64, row: u64) -> u64 {
+    let (w, h) = buffer_size(s)
+    let v = s.view
+    let x = column*s.scale
+    let y = row*s.scale
+    if v.w != 0 || v.dw != 0 {
+        let (dw, dh) = logical_size(s)
+        x = source_pixel(column, dw, v.x, if v.w == 0 { w*256 } else { v.w }, s.scale)
+        y = source_pixel(row, dh, v.y, if v.h == 0 { h*256 } else { v.h }, s.scale)
+    }
+    if (s.transform & 4) != 0 { x = w*s.scale-1-x }
+    let stride = s.front.w
+    match s.transform & 3 {
+        1 => (s.front.h-1-x)*stride + y,
+        2 => (s.front.h-1-y)*stride + stride-1-x,
+        3 => x*stride + stride-1-y,
+        _ => y*stride + x,
+    }
+}
+
+priv fn blit(mut pixels: Vec<u32>, w: u64, h: u64, s: Surface, layer: Layer) {
+    let x0 = std.num.max(0i64, layer.x)
+    let y0 = std.num.max(0i64, layer.y)
+    let (width, height) = logical_size(s)
+    let x1 = std.num.min(w.to_i64(), layer.x + width.to_i64())
+    let y1 = std.num.min(h.to_i64(), layer.y + height.to_i64())
+    if x1 <= x0 || y1 <= y0 { return }
+    let solid = s.front.w == 1 && s.front.h == 1
+    let direct = s.transform == 0 && s.view.w == 0 && s.view.dw == 0
+    for y in y0..y1 {
+        let src = ((y-layer.y).to_u64()*s.front.w + (x0-layer.x).to_u64()) * s.scale
+        let dst = y.to_u64()*w + x0.to_u64()
+        for j in 0..(x1-x0).to_u64() {
+            let at = if solid { 0u64 } else if direct { src+j*s.scale }
+                else { pixel_at(s, (x0-layer.x).to_u64()+j, (y-layer.y).to_u64()) }
+            let color = s.pixels[at]
+            pixels[dst+j] = if s.front.opaque { color | 0xff000000 } else { over(color, pixels[dst+j]) }
+        }
+    }
+}
+
+pub fn Server.paint(s: Server, mut pixels: Vec<u32>) {
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    if pixels.len() != w*h { pixels = Vec.filled<u32>(w*h, 0xff171924) }
+    else { for p in mut pixels { p = 0xff171924 } }
+    for c in s.peers {
+        for layer in layers(c, s.active) { blit(mut pixels, w, h, c.surfaces[layer.index], layer) }
+    }
+}
+
+priv fn hit(c: Peer, active: u64, x: i64, y: i64) -> (u32, i64, i64) {
+    let stack = layers(c, active)
+    for n in 0..stack.len() {
+        let layer = stack[stack.len()-1-n]
+        let s = c.surfaces[layer.index]
+        let dx = x-layer.x
+        let dy = y-layer.y
+        let (width, height) = logical_size(s)
+        if dx >= 0 && dy >= 0 && dx < width.to_i64() && dy < height.to_i64() && includes(s.input, dx, dy) {
+            return (s.id, dx, dy)
+        }
+    }
+    (0,0,0)
+}
+
+// A newly mapped window or popup can change what is under a stationary
+// pointer. Recalculate the local coordinates without inventing device input.
+priv fn rehit(mut c: Peer, order: u64, x: i64, y: i64, ms: u32) {
+    if c.focus == 0 || c.drag.device != 0 || c.buttons != 0 { return }
+    let (target, dx, dy) = hit(c, order, x, y)
+    if c.pointer != target { pointer(mut c, target, dx, dy, 0, false, ms); return }
+    if target == 0 || (dx == c.pointer_x && dy == c.pointer_y) { return }
+    c.pointer_x = dx
+    c.pointer_y = dy
+    for id in c.objects.keys_view() {
+        let obj = c.objects.get(id) ?? continue
+        if obj.kind != .Pointer { continue }
+        if obj.version >= 11 { event(mut c.io, id, 11, [bits(dx*256), bits(dy*256)]) }
+        else { event(mut c.io, id, 2, [ms, bits(dx*256), bits(dy*256)]) }
+        if obj.version >= 5 { event(mut c.io, id, 5, []) }
+    }
+}
+
+priv fn mouse_event(mut c: Peer, order: u64, x: i64, y: i64, button: u32, down: bool, ms: u32) {
+    if c.focus == 0 { return }
+    let (id, dx, dy) = hit(c, order, x, y)
+    if c.drag.device != 0 {
+        drag_motion(mut c, id, dx, dy, ms)
+        if button != 0 && !down {
+            drop_drag(mut c)
+            pointer(mut c, id, dx, dy, 0, false, ms)
+        }
+        return
+    }
+    if c.buttons != 0 && c.pointer != 0 {
+        for layer in layers(c, order) {
+            if c.surfaces[layer.index].id == c.pointer {
+                id = c.pointer
+                dx = x-layer.x
+                dy = y-layer.y
+                break
+            }
+        }
+    }
+    if button >= 0x110 && button < 0x130 {
+        let mask = 1u32 << (button-0x110)
+        if down {
+            let keep = inside_popup(c, id)
+            if dismiss_popups(mut c, keep) {
+                update_focus(mut c, order, ms)
+                if keep == 0 { return }
+            }
+            if id == 0 || (c.buttons & mask) != 0 { return }
+            c.buttons = c.buttons | mask
+        } else {
+            if (c.buttons & mask) == 0 { return }
+            c.buttons -= mask
+        }
+    }
+    pointer(mut c, id, dx, dy, button, down, ms)
+    if button != 0 && !down && c.buttons == 0 {
+        let (new_id, new_x, new_y) = hit(c, order, x, y)
+        if new_id != id { pointer(mut c, new_id, new_x, new_y, 0, false, ms) }
+    }
+}
+
+pub fn Server.mouse(mut s: Server, x: i64, y: i64, button: u32, down: bool) {
+    if !s.visible || s.active == 0 { return }
+    let px = std.num.clamp(x,-1i64,8192i64)
+    let py = std.num.clamp(y,-1i64,8192i64)
+    s.location = .Some((px, py))
+    for c in mut s.peers {
+        mouse_event(mut c, s.active, px, py, button, down, s.ms)
+    }
+}
+
+pub fn Server.cycle(mut s: Server) {
+    let oldest = 0u64
+    for c in s.peers {
+        for surf in c.surfaces {
+            if surf.kind == .Top && surf.role != 0 && !surf.pixels.is_empty() && (oldest == 0 || surf.order < oldest) { oldest = surf.order }
+        }
+    }
+    raise_window(mut s, oldest)
+}
+
+priv fn raise_window(mut s: Server, oldest: u64) {
+    if oldest == 0 || oldest == s.active { return }
+    s.sequence += 1
+    for i in 0..s.peers.len() {
+        for j in 0..s.peers[i].surfaces.len() {
+            if s.peers[i].surfaces[j].order == oldest { s.peers[i].surfaces[j].order = s.sequence }
+        }
+    }
+    select_front(mut s)
+}

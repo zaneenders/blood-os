@@ -1,0 +1,341 @@
+namespace desktop
+
+test "a stale keyboard include directory from a previous login needs a fresh root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "keymap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert !needs_xkb_root(root)
+        assert needs_xkb_root("$root/retired")
+        std.sys.write_text("$root/file", "")?
+        assert needs_xkb_root("$root/file")
+    }
+}
+
+test "Ladybird uses stable space profiles, automatic painting and readable high resolution controls" {
+    assert browser_profile(1) == "blood-os-1" && browser_profile(2) == "blood-os-2"
+    assert browser_args(browser_profile(2), false, "") == ["--profile", "blood-os-2"]
+    assert browser_args("", false, "file:///test") == ["--temporary-profile", "file:///test"]
+    assert browser_args("blood-os-1", true, "https://example.org") ==
+        ["--profile", "blood-os-1", "--force-cpu-painting", "https://example.org"]
+    assert browser_scale(2560, 1600) == "1.75"
+    assert browser_scale(1280, 800).is_empty() && browser_scale(1920, 1080).is_empty()
+}
+
+test "Ladybird can show a link preview repeatedly without losing its Wayland connection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, wayland.Linux } {
+        if std.sys.Env.var("BLOOD_TEST_LADYBIRD") != .Some("1") { return }
+        let dir = std.test.TempDir.new_in("/tmp", "ladybird-link")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hover.html"
+        std.sys.write_text(path, """
+            <!doctype html><meta charset="utf-8"><title>Hover test</title>
+            <a style="position:fixed;inset:0 50% 0 0" href="#login"
+               onmouseenter="document.title='Over link'" onmouseleave="document.title='Off link'">Sign in</a>
+            """)?
+        let w = sample()
+        w.diagnostics.enabled = true
+        let h = open_way(w)?
+        defer close_way(move h)
+        h.profile = ""
+        launch_way_client(mut h, "file://$path", [], true)?
+        w.way.enabled = true
+        let until = std.perf.now_ns()+20_000_000_000
+        while !w.way.title.contains("Hover test") {
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert !h.clients.is_empty() && std.perf.now_ns() < until
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        let window = w.way.front
+        let pid = h.clients[0].pid()
+        assert pid > 0 && w.diagnostics.pending.contains("space=1 Ladybird started pid=$pid")
+        for over in [true, false, true, false, true, false] {
+            h.servers[0].mouse(if over { 300 } else { 940 }, 430, 0, false)
+            let title = if over { "Over link" } else { "Off link" }
+            while !w.way.title.contains(title) || h.servers[0].popup_open(true) != over {
+                way_turn(mut h, mut w, std.perf.now_ns())
+                assert !h.clients.is_empty() && w.way.front == window && std.perf.now_ns() < until
+                let _ = std.sys.SleepSys.usleep(10000)
+            }
+        }
+        w.way.dedicated = true
+        h.servers[0].request_close()
+        while !h.clients.is_empty() && std.perf.now_ns() < until {
+            way_turn(mut h, mut w, std.perf.now_ns())
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        assert h.clients.is_empty() && w.way.failure.is_empty()
+        let last = w.diagnostics.pending[w.diagnostics.pending.len()-1]
+        assert last.starts_with("space=1 Ladybird exited pid=$pid code=0 runtime_ms=")
+    }
+}
+
+test "Ladybird exchanges desktop text both ways with Command C and V" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, wayland.Linux } {
+        if std.sys.Env.var("BLOOD_TEST_LADYBIRD") != .Some("1") { return }
+        let dir = std.test.TempDir.new_in("/tmp", "ladybird-copy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/copy.html"
+        std.sys.write_text(path, """
+            <!doctype html><meta charset="utf-8"><title>Loading</title>
+            <textarea id="box" oninput="document.title=this.value">Browser λ</textarea>
+            <script>
+            window.onload = () => {
+              const b = document.getElementById('box')
+              b.focus()
+              b.select()
+              document.title = 'Ready to copy'
+            }
+            </script>
+            """)?
+        let w = sample()
+        let h = open_way(w)?
+        defer close_way(move h)
+        h.profile = ""
+        launch_way_client(mut h, "file://$path", [], true)?
+        w.way.enabled = true
+        let until = std.perf.now_ns()+16_000_000_000
+        let copied = false
+        let pasted = false
+        while !w.way.title.contains("From Rex") {
+            let now = std.perf.now_ns()
+            way_turn(mut h, mut w, now)
+            share_selection(mut w.status.clip, mut h, w.space, now)
+            assert !h.clients.is_empty()
+            if !copied && w.way.title.contains("Ready to copy") {
+                handle_key(mut w, 'c', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                copied = true
+            } else if copied && !pasted && w.status.clip.text == "Browser λ" {
+                set_clipboard(mut w.status.clip, "From Rex", 0)
+                share_selection(mut w.status.clip, mut h, w.space, now)
+                handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                pasted = true
+            }
+            if now >= until { break }
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        assert copied
+        assert pasted
+        assert w.way.title.contains("From Rex") && w.status.clip.text == "From Rex"
+    }
+}
+
+test "native Caps Lock acts as Left Ctrl without changing the console lock state" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let w = sample()
+                let k = ConsoleKeys { caps_as_ctrl: true, leds: 4 }
+                k.layout[46] = 0x0b63
+                k.layout[174] = 'C'
+                desktop_console_input(mut k, mut w, b"\x3a\x3a\x2e\xae\xba\x2e\xae")
+                assert (w.client.take_input().to_str() ?? "") == "\x03c"
+                assert k.leds == 4 && console_mods(k) == 0
+                w.way.enabled = true
+                w.way.shown = true
+                // Hold both Ctrl sources, release Caps first, then Left Ctrl.
+                desktop_console_input(mut k, mut w, b"\x3a\x3a\x1d\xba")
+                assert console_mods(k) == terminal.MOD_CTRL
+                desktop_console_input(mut k, mut w, b"\x2e\xae\x9d")
+                assert w.way.events.len() == 4
+                assert w.way.events[0] is .Physical { evdev: 29, down: true, mods: 4, locked: 0 }
+                assert w.way.events[1] is .Physical { evdev: 46, down: true, mods: 4, locked: 0 }
+                assert w.way.events[2] is .Physical { evdev: 46, down: false, mods: 4, locked: 0 }
+                assert w.way.events[3] is .Physical { evdev: 29, down: false, mods: 0, locked: 0 }
+                assert k.leds == 4 && console_mods(k) == 0
+                let greeter = ConsoleKeys {}
+                assert console_event(mut greeter, 58) is .Leds(4)
+                assert console_mods(greeter) == 0
+            }
+        }
+    }
+}
+
+test "returning to the desktop drops stale Ctrl presses and keeps the Caps mapping" {
+    let w = sample()
+    w.way.enabled = true
+    let k = ConsoleKeys { caps_as_ctrl: true, leds: 2 }
+    let _ = console_event(mut k, 29)
+    let _ = console_event(mut k, 58)
+    let _ = console_event(mut k, 157)
+    assert console_mods(k) == terminal.MOD_CTRL
+    resume_keyboard(mut k, mut w)
+    assert console_mods(k) == 0 && k.leds == 2
+    assert w.way.events.len() == 1 && w.way.events[0] is .ReleaseKeys
+    assert console_event(mut k, 58) is .None
+    assert console_mods(k) == terminal.MOD_CTRL
+}
+
+test "an idle Wayland display leaves Alt+B with the shell" {
+    let w = sample()
+    w.way.enabled = true
+    assert !owns_shortcut(w, 'b', terminal.MOD_ALT)
+    handle_key(mut w, 'b', terminal.MOD_ALT, terminal.KEY_PRESS, .None)
+    assert !w.way.launch && (w.client.take_input().to_str() ?? "") == "\x1bb"
+    w.way.front = 1
+    assert owns_shortcut(w, 'b', terminal.MOD_ALT)
+    w.native_desktop = true
+    assert !owns_shortcut(w, 'b', terminal.MOD_ALT)
+    assert owns_shortcut(w, 'b', terminal.MOD_SUPER)
+}
+
+test "Wayland shortcuts and browser events stay out of the embedded shell" {
+    let w = sample()
+    w.way.enabled = true
+    handle_key(mut w, 'b', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.way.launch && !w.way.shown
+    w.way.front = 1
+    show_way(mut w, true)
+    handle_key(mut w, 'l', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'l', 0, terminal.KEY_RELEASE, .None)
+    desktop_paste(mut w, "A:? café")
+    pointer_report(mut w, .Motion { x: 53.0, y: 70.0, absolute: true }, 0)
+    pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+    wheel(mut w, -1.0, 0)
+    pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
+    handle_key(mut w, terminal.KEY_TAB, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.way.events.len() == 7
+    assert w.way.events[0] is .Key { evdev: 38, mods: 4 }
+    assert w.way.events[1] is .Paste("A:? café")
+    assert w.way.events[2] is .Mouse { x: 53, y: 32, .. }
+    assert w.way.events[3] is .Mouse { button: 0x110, down: true, .. }
+    assert w.way.events[4] is .Scroll { source: 0, value: -3840, steps: -120, .. }
+    assert w.way.events[6] is .Next
+    handle_key(mut w, 'b', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert !w.way.shown && !w.way.held && w.client.take_input().is_empty()
+    handle_key(mut w, 'z', 0, terminal.KEY_PRESS, .None)
+    assert (w.client.take_input().to_str() ?? "") == "z"
+}
+
+test "VT modifier release and key repeat cannot leak a browser shortcut to Rex" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let w = sample()
+                let k = ConsoleKeys {}
+                w.way.enabled = true
+                w.way.front = 1
+                k.layout[48] = 'b'
+                k.layout[30] = 'a'
+                desktop_console_input(mut k, mut w, b"\x7d\x30\x30\xfd\x30\xb0")
+                assert w.way.shown && w.way.events.len() == 1
+                assert w.way.events[0] is .Physical { evdev: 125, down: false, .. }
+                w.way.events.clear()
+                desktop_console_input(mut k, mut w, b"\x2a\x1e\x9e\xaa")
+                assert w.way.events.len() == 4
+                assert w.way.events[0] is .Physical { evdev: 42, mods: 1, down: true, .. }
+                assert w.way.events[1] is .Physical { evdev: 30, mods: 1, down: true, .. }
+                assert w.way.events[2] is .Physical { evdev: 30, mods: 1, down: false, .. }
+                assert w.way.events[3] is .Physical { evdev: 42, mods: 0, down: false, .. }
+                desktop_console_input(mut k, mut w, b"\x7d\x30\xfd\x30\xb0")
+                assert !w.way.shown && w.client.take_input().is_empty()
+                desktop_console_input(mut k, mut w, b"\x1d\x38\x01")
+                assert w.done
+            }
+        }
+    }
+}
+
+test "dedicated nested browser keeps its only view and reserves F12 for exit" {
+    let w = sample()
+    let edge = Nested {}
+    w.way.enabled = true
+    w.way.dedicated = true
+    w.way.front = 1
+    show_way(mut w, true)
+    handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.way.shown
+    nested_input(mut edge, mut w, b"\x0c", false, 1)
+    assert w.way.events[0] is .Key { evdev: 38, mods: 4 }
+    nested_input(mut edge, mut w, b"\x1b[24~", false, 2)
+    assert w.done && w.client.take_input().is_empty()
+}
+
+test "a newly created Rex shell inherits only its own desktop display settings" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        pty.PtySys } {
+        let temp = std.test.TempDir.new_in("/tmp", "wl-rex")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let socket = "$home/rex.sock"
+        let server = private_server(home, socket)?
+        defer stop_server(move server)
+        let t = blood_rex.Transport.new(socket, home)
+        defer blood_rex.Transport.close(move t)
+        let w = sample()
+        t.wayland_display("$home/my-display", "$home/keys")
+        t.attach(mut w.client, "wayland-env", .Create)?
+        expect(mut w, mut t, "blood-os >")?
+        desktop_paste(mut w, "printenv WAYLAND_DISPLAY XDG_SESSION_TYPE XKB_CONFIG_ROOT > display-report")
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        let until = std.perf.now_ns()+5_000_000_000
+        while !std.sys.Fs.exists("$home/display-report")? {
+            assert std.perf.now_ns() < until
+            t.step(mut w.client, std.perf.now_ns())?
+            t.wait(w.client, -1, false)
+        }
+        expect(mut w, mut t, "blood-os >")?
+        assert std.sys.Fs.read_text("$home/display-report")? == "$home/my-display\nwayland\n$home/keys\n"
+    }
+}
+
+/// Optional real-client check. The VT fixture redirects scanout to frame.rgb
+/// so starting the browser never takes over the caller's console.
+priv fn wait_way_color(home: str, state: str, pixel: u32, present: bool)
+    needs { std.sys.Fs, std.sys.SleepSys } fails { std.sys.IoError }
+{
+    let deadline = std.perf.now_ns()+12_000_000_000
+    let seen = 0u32
+    loop {
+        let bytes = std.sys.Fs.read("$home/frame.rgb")?
+        let cw = std.bytes.load_u32_le(bytes.view_of(), 0).to_u64()
+        let ch = std.bytes.load_u32_le(bytes.view_of(), 4).to_u64()
+        let offset = 8 + (18*ch*80*cw + 20*cw)*4
+        seen = std.bytes.load_u32_le(bytes.view_of(), offset)
+        if (seen == pixel) == present { return }
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "$state (received $seen)") }
+        let _ = std.sys.SleepSys.usleep(20000)
+    }
+}
+
+priv fn exercise_wayland_console(home: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let user = std.sys.Env.var("HOME") ?? ""
+    // The installed launcher locates its AppImage under HOME. Keep browser
+    // data in a temporary profile and isolate the other writable XDG paths.
+    let env: Vec<(str, str)> = [("HOME", user.clone()), ("TERM", "linux"), ("LANG", "C.UTF-8"),
+        ("BLOOD_LADYBIRD_TEMPORARY", "1"),
+        ("XDG_CONFIG_HOME", "$home/config"), ("XDG_STATE_HOME", "$home/state"), ("XDG_CACHE_HOME", "$home/cache"),
+        ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("XDG_RUNTIME_DIR", home.clone()),
+        ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+        ("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null")]
+    let html = "<!doctype html><title>Native VT</title><body style=\"background:rgb(13,61,117)\"><script>document.onkeydown = e => { if(e.key === 'x') document.body.style.background='rgb(25,181,127)' }</script>"
+    std.sys.write_text("$home/wayland.html", html)?
+    let job = pty.Pty.spawn("$home/simulator", ["--ladybird", "file://$home/wayland.html", "--standalone"],
+        pty.SpawnOptions { env: .Clear(move env), cwd: home.clone() })?
+    defer { let _ = pty.Pty.kill_and_close(move job) }
+    wait_way_color(home, "Ladybird map", 0xff0d3d75, true)?
+    job.write_all(b"\x2d\xad")?
+    wait_way_color(home, "VT key", 0xff19b57f, true)?
+    job.write_all(b"\x7d\x30\xb0\xfd")?
+    wait_way_color(home, "hide", 0xff19b57f, false)?
+    job.write_all(b"\x7d\x30\xb0\xfd")?
+    wait_way_color(home, "restore", 0xff19b57f, true)?
+    // Ctrl+L, Enter navigates to the selected local URL again. The original
+    // background only returns once the browser has loaded a fresh document.
+    job.write_all(b"\x1d\x26\xa6\x9d\x1c\x9c")?
+    wait_way_color(home, "address bar navigation", 0xff0d3d75, true)?
+    job.write_all(b"\x1d\x10\x90\x9d")?
+    wait_way_color(home, "close", 0xff0d3d75, false)?
+    job.write_all(b"\x1d\x38\x01")?
+    let deadline = std.perf.now_ns() + 6_000_000_000
+    while job.try_wait() is .None {
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "wayland console exit") }
+        let _ = std.sys.SleepSys.usleep(5000)
+    }
+    assert job.try_wait() == .Some(pty.ExitStatus.Exited(0))
+    assert std.sys.Fs.read("$home/mode")?[0] == 3
+}

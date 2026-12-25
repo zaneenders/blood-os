@@ -1,0 +1,133 @@
+namespace blood_rex
+
+test "the built-in keyboard must match bus, vendor, product and exact name" {
+    let id = std.os.SockValue { bytes: [0; 128] }
+    let name = std.os.SockValue { bytes: [0; 128] }
+    id.put_u32_le(0, 0x05ac001c)
+    id.put_u32_le(4, 0x09350281)
+    for i in 0u64..18u64 { name.bytes[i] = "Apple SPI Keyboard".byte(i) }
+    assert apple_spi_keyboard(id, name)
+    name.bytes[18] = 32
+    assert !apple_spi_keyboard(id, name)
+    name.bytes[18] = 0
+    id.put_u32_le(4, 0x0282)
+    assert !apple_spi_keyboard(id, name)
+    id.put_u32_le(4, 0x0281)
+    assert apple_spi_keyboard(id, name)
+    id.put_u32_le(0, 0x05ac0003)
+    assert !apple_spi_keyboard(id, name)
+    id.put_u32_le(0, 0x1234001c)
+    assert !apple_spi_keyboard(id, name)
+}
+
+test "evdev pair contains Caps Lock scan code followed by requested keycode" {
+    let pair = caps_mapping(KEY_LEFTCTRL)
+    assert pair.load_u32_le(0) == 0x70039
+    assert pair.load_u32_le(4) == 29
+    assert caps_mapping(KEY_CAPSLOCK).load_u32_le(4) == 58
+    assert caps_mapping(0).load_u32_le(4) == 0
+}
+
+test "only Caps Lock and Left Control may be overwritten" {
+    assert supported_caps_code(58) && supported_caps_code(29)
+    assert !supported_caps_code(0) && !supported_caps_code(97) && !supported_caps_code(1)
+}
+
+@derive(Copy)
+priv struct TestKeymap {
+    priv code: u32 = 58,
+    priv flags: i32 = -1,
+    priv reads: u32 = 0,
+    priv writes: u32 = 0,
+    priv wrong_device: bool = false,
+    priv ignore_write: bool = false,
+}
+
+// Use a real, disposable descriptor for the close path. No input device is opened.
+priv layer TestKeyboard(state: std.sync.Shared<std.sync.Mutex<TestKeymap>>): RemapSys needs { std.os.Libc } {
+    fn open(flags: i32) -> std.os.Fd fails { std.os.Errno } {
+        state.with_mutex(|mut s: TestKeymap| { s.flags = flags })
+        std.os.open("/dev/null", flags, 0u32)?
+    }
+    fn ioctl(_fd: i32, request: u64, mut data: std.os.SockValue) fails { std.os.Errno } {
+        if request == EVIOCGID {
+            data.put_u32_le(0, 0x05ac001c)
+            data.put_u32_le(4, 0x0281)
+        } else if request == EVIOCGNAME {
+            if !state.with_mutex(|mut s: TestKeymap| -> bool { s.wrong_device }) {
+                for i in 0u64..18u64 { data.bytes[i] = "Apple SPI Keyboard".byte(i) }
+            }
+        } else if data.load_u32_le(0) != 0x70039 { fail std.os.Errno { code: std.os.EINVAL } }
+        else if request == EVIOCGKEYCODE {
+            let code = state.with_mutex(|mut s: TestKeymap| -> u32 { s.reads += 1; s.code })
+            data.put_u32_le(4, code)
+        } else if request == EVIOCSKEYCODE {
+            let code = data.load_u32_le(4)
+            state.with_mutex(|mut s: TestKeymap| {
+                s.writes += 1
+                if !s.ignore_write { s.code = code }
+            })
+        } else { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+}
+
+priv fn test_remap(args: [str], initial: TestKeymap, expected: u8) -> TestKeymap
+    needs { std.test.Asserts, std.os.Libc }
+{
+    let state = std.sync.Shared.new_mutex<TestKeymap>(initial)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { TestKeyboard(state), std.sys.Stdio.Null } {
+        assert remap(args) == expected
+    }
+    state.with_mutex(|mut s: TestKeymap| -> TestKeymap { s })
+}
+
+test "remap help and invalid arguments never open the keyboard" {
+    provide { std.os.Libc } {
+        assert test_remap(["--help"], TestKeymap {}, 0).flags == -1
+        assert test_remap(["-h"], TestKeymap {}, 0).flags == -1
+        assert test_remap(["--status", "--undo"], TestKeymap {}, 2).flags == -1
+        assert test_remap(["--unknown"], TestKeymap {}, 2).flags == -1
+    }
+}
+
+test "only a leading remap command selects the keyboard utility" {
+    let state = std.sync.Shared.new_mutex<TestKeymap>(TestKeymap {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.os.Libc, TestKeyboard(state), std.sys.Stdio.Capture } {
+        assert command([]) is .None
+        assert command(["./remap"]) is .None
+        assert command(["--bare", "remap"]) is .None
+        assert command(["remap", "--help"]) is .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Restore Caps Lock.")
+        assert command(["remap", "--status", "--undo"]) is .Some(2)
+        assert state.with_mutex(|mut s: TestKeymap| -> i32 { s.flags }) == -1
+        assert command(["remap"]) is .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Left Control (keycode 29)")
+        assert command(["remap", "--undo"]) is .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Caps Lock (keycode 58)")
+    }
+}
+
+test "remap status is read only and changes are verified and idempotent" {
+    provide { std.os.Libc } {
+        let status = test_remap(["--status"], TestKeymap {}, 0)
+        assert status.flags == std.os.O_RDONLY && status.reads == 1 && status.writes == 0
+        let applied = test_remap([], TestKeymap {}, 0)
+        assert applied.flags == std.os.O_RDWR && applied.code == 29 && applied.writes == 1 && applied.reads == 2
+        assert test_remap([], TestKeymap { code: 29 }, 0).writes == 0
+        let undone = test_remap(["--undo"], TestKeymap { code: 29 }, 0)
+        assert undone.code == 58 && undone.writes == 1 && undone.reads == 2
+        assert test_remap(["--undo"], TestKeymap {}, 0).writes == 0
+    }
+}
+
+test "remap rejects a mismatched keyboard, a custom mapping and a failed write" {
+    provide { std.os.Libc } {
+        let other = test_remap([], TestKeymap { wrong_device: true }, 1)
+        assert other.reads == 0 && other.writes == 0
+        assert test_remap(["--undo"], TestKeymap { code: 97 }, 1).writes == 0
+        let ignored = test_remap([], TestKeymap { ignore_write: true }, 1)
+        assert ignored.writes == 1 && ignored.reads == 2 && ignored.code == 58
+    }
+}

@@ -1,0 +1,96 @@
+/// Paths share a 24 x 24 grid. Stroke coverage is measured at the display's
+/// actual resolution, independently of the terminal font.
+namespace blood_rex
+
+@derive(Copy)
+priv enum RailIcon { Computer, Globe, Terminal, Plus, Panel, Next, Down, Search, Clear, Pencil }
+
+priv fn rail_stroke(mut c: Canvas, x: u64, y: u64, side: u64, points: [u8], ink: u32) {
+    icon_stroke(mut c.pixels.view_of_mut(), c.width, x, y, side, points, ink)
+}
+
+priv fn icon_stroke(mut pixels: [u32], stride: u64, x: u64, y: u64, side: u64, points: [u8], ink: u32) {
+    scaled_stroke(mut pixels, stride, x, y, side, points, ink, 24)
+}
+
+priv fn scaled_stroke(mut pixels: [u32], stride: u64, x: u64, y: u64, side: u64, points: [u8], ink: u32, grid: u64) {
+    if stride == 0 { return }
+    let height = pixels.len / stride
+    let scale = side.to_f64() / grid.to_f64()
+    let radius = 0.5 + 0.76 * side.to_f64() / 24.0
+    for k in 1..points.len / 2 {
+        let ax = points[2*k - 2].to_f64() * scale
+        let ay = points[2*k - 1].to_f64() * scale
+        let dx = points[2*k].to_f64() * scale - ax
+        let dy = points[2*k + 1].to_f64() * scale - ay
+        let length = dx*dx + dy*dy
+        if length == 0.0 { continue }
+        let left = std.num.max(0.0, std.num.min(ax, ax+dx)-radius).to_u64()
+        let right = std.num.min(side, (std.num.max(ax, ax+dx)+radius).to_u64()+1)
+        let top = std.num.max(0.0, std.num.min(ay, ay+dy)-radius).to_u64()
+        let bottom = std.num.min(side, (std.num.max(ay, ay+dy)+radius).to_u64()+1)
+        for row in top..bottom {
+            if y + row >= height { break }
+            let v = row.to_f64() + 0.5 - ay
+            for col in left..right {
+                if x + col >= stride { break }
+                let u = col.to_f64() + 0.5 - ax
+                let t = std.num.clamp((u*dx + v*dy) / length, 0.0, 1.0)
+                let a = u - t*dx
+                let b = v - t*dy
+                let coverage = radius - std.f64.sqrt(a*a + b*b)
+                if coverage <= 0.0 { continue }
+                let at = (y + row) * stride + x + col
+                pixels[at] = composite(ink, pixels[at], (std.num.min(1.0f64, coverage) * 255.0).to_u32())
+            }
+        }
+    }
+}
+
+priv fn rail_icon(mut c: Canvas, icon: RailIcon, cx: u64, cy: u64, ink: u32) {
+    let size = if c.height < 32*c.ch { std.num.min(2*c.cw, c.ch) }
+        else { std.num.min(c.cw * 5 / 2, c.ch * 6 / 5) }
+    let s = std.num.min(2 * std.num.min(cx, cy), size)
+    let x = cx - s / 2
+    let y = cy - s / 2
+    match icon {
+        .Pencil => {
+            rail_stroke(mut c, x, y, s, [4,20, 5,15, 17,3, 21,7, 9,19, 4,20], ink)
+            rail_stroke(mut c, x, y, s, [14,6, 18,10], ink)
+        },
+        .Search => {
+            rail_stroke(mut c, x, y, s, [10,4, 13,5, 15,7, 16,10, 15,13, 13,15, 10,16,
+                7,15, 5,13, 4,10, 5,7, 7,5, 10,4], ink)
+            rail_stroke(mut c, x, y, s, [15,15, 21,21], ink)
+        },
+        .Clear => {
+            rail_stroke(mut c, x, y, s, [7,7, 17,17], ink)
+            rail_stroke(mut c, x, y, s, [7,17, 17,7], ink)
+        },
+        .Down => rail_stroke(mut c, x, y, s, [6,9, 12,15, 18,9], ink),
+        .Next => rail_stroke(mut c, x, y, s, [9,6, 15,12, 9,18], ink),
+        .Plus => {
+            rail_stroke(mut c, x, y, s, [5,12, 19,12], ink)
+            rail_stroke(mut c, x, y, s, [12,5, 12,19], ink)
+        },
+        .Panel => {
+            rail_stroke(mut c, x, y, s, [4,4, 20,4, 22,6, 22,18, 20,20, 4,20, 2,18, 2,6, 4,4], ink)
+            rail_stroke(mut c, x, y, s, [15,4, 15,20], ink)
+        },
+        .Computer => {
+            rail_stroke(mut c, x, y, s, [4,18, 4,6, 5,5, 19,5, 20,6, 20,18], ink)
+            rail_stroke(mut c, x, y, s, [2,18, 22,18], ink)
+        },
+        .Globe => {
+            rail_stroke(mut c, x, y, s, [12,3, 16,4, 19,6, 21,10, 21,14, 19,18, 16,20, 12,21,
+                8,20, 5,18, 3,14, 3,10, 5,6, 8,4, 12,3], ink)
+            rail_stroke(mut c, x, y, s, [12,3, 9,7, 8,12, 9,17, 12,21, 15,17, 16,12, 15,7, 12,3], ink)
+            rail_stroke(mut c, x, y, s, [3,12, 21,12], ink)
+        },
+        .Terminal => {
+            rail_stroke(mut c, x, y, s, [5,4, 19,4, 21,6, 21,18, 19,20, 5,20, 3,18, 3,6, 5,4], ink)
+            rail_stroke(mut c, x, y, s, [7,9, 10,12, 7,15], ink)
+            rail_stroke(mut c, x, y, s, [12,15, 16,15], ink)
+        },
+    }
+}

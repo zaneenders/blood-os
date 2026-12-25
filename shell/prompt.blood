@@ -1,0 +1,129 @@
+namespace blood_shell
+
+/// Use the standard raw-mode guard and resize wakeup without taking over the
+/// screen. An interactive shell must leave typeahead available to its children.
+priv layer PromptTty: std.os.TermExitBridge, std.os.TermWaitBridge needs { std.os.Libc } {
+    fn enter_raw(input: i32, output: i32) -> i32 { std.os.term_exit_enter_raw(input, output) }
+    fn abort_enter() -> i32 { std.os.term_exit_abort_enter() }
+    fn write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) { std.os.term_exit_write_owned_once(fd, buf) }
+    fn read_owned_once(fd: i32, mut buf: [u8]) -> (i64, i32) { std.os.term_exit_read_owned_once(fd, mut buf) }
+    fn take_resumed() -> i32 { std.os.term_exit_take_resumed() }
+    fn resume_err_for(fd: i32) -> i32 { std.os.term_exit_resume_err_for(fd) }
+    fn resume_err_for_wait(fd: i32, extra: i32) -> i32 { std.os.term_exit_resume_err_for_wait(fd, extra) }
+    fn wait_watch_tty(fd: i32, extra: i32, input: i32, output: i32) -> i32 {
+        std.os.term_exit_wait_watch_tty(fd, extra, input, output)
+    }
+}
+
+priv fn read_prompt(mut sh: Shell, out: i32, label: str) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs, std.os.TermExitBridge, std.os.TermWaitBridge } fails { std.os.Errno }
+{
+    let e = Editor { at: sh.history.len(), color: color_enabled(sh.env), failed: sh.status != 0 }
+    let showing = false
+    let stream = terminal.input_stream()
+    let buf = std.bytes.Bytes.new()
+    let redraw = true
+    loop {
+        let event = terminal.decode(mut stream, buf.view_of(), std.perf.now_ns())
+        match event {
+            .Key { code, mods, kind, .. } => {
+                if showing && code != terminal.KEY_TAB && kind != terminal.KEY_RELEASE {
+                    std.os.write_raw_all(out, "\x1b[1B\x1b[2K\x1b[1A")?
+                    showing = false
+                }
+                match edit(mut e, sh.history, tui.KeyEvent { code, mods, kind }) {
+                    .Submit => {
+                        let line = e.line.text()
+                        let shown = if e.color { paint(label, line, 0, line.len(), e.failed) } else { "$label$line" }
+                        std.os.write_raw_all(out, "\r\x1b[K$shown\r\n")?
+                        remember(mut sh.history, line)
+                        return .Some(move line)
+                    },
+                    .End => { std.os.write_raw_all(out, "\r\n")?; return .None },
+                    .Interrupt => {
+                        std.os.write_raw_all(out, "^C\r\n")?
+                        sh.status = 130
+                        return .Some("")
+                    },
+                    .ClearScreen => std.os.write_raw_all(out, "\x1b[2J\x1b[H")?,
+                    .Complete => complete(mut e, sh.env, sh.status, mods == terminal.MOD_SHIFT),
+                    .Continue => (),
+                }
+                redraw = true
+            },
+            .Paste { span } => {
+                let text = std.text.from_utf8_slice(buf.view_span(span)) ?? ""
+                paste(mut e, sh.history, text)
+                redraw = true
+            },
+            .None => {
+                terminal.compact_input(mut stream, mut buf)
+                // Drain queued input before repainting. A fast paste or
+                // typeahead should not redraw an entire line for every byte.
+                if redraw && std.os.term_poll(0, std.os.POLLIN, 0) <= 0 {
+                    let size = std.os.term_winsize(0)?
+                    let cols = if size.cols == 0 { 80u64 } else { size.cols.to_u64() }
+                    let row = menu_row(e.menu, cols, e.color)
+                    if size.rows > 1 && (showing || !row.is_empty()) {
+                        std.os.write_raw_all(out, "\r\n$row\x1b[K\x1b[1A")?
+                    }
+                    showing = size.rows > 1 && !row.is_empty()
+                    std.os.write_raw_all(out, frame(e, sh.history, label, cols))?
+                    redraw = false
+                }
+                let now = std.perf.now_ns()
+                let due = stream.deadline
+                let ns = if due == 0 { -1i64 } else if due <= now { 0i64 } else { (due - now).to_i64() }
+                let ready = std.os.term_wait_for(0, 0, out, ns)
+                if ready == -std.os.EINTR { continue }
+                if ready < 0 { fail std.os.Errno { code: -ready } }
+                if (ready & 2) != 0 { redraw = true }
+                if (ready & 1) == 0 { continue }
+                // Consuming a chunk here could steal the first line of a
+                // foreground program's stdin. The decoder buffers split keys.
+                let byte = [0u8; 1]
+                let n = std.os.term_read_once(0, mut byte)
+                if n == 0 { return .None }
+                if n == -std.os.EINTR.to_i64() || n == -std.os.EAGAIN.to_i64() { continue }
+                if n < 0 { fail std.os.Errno { code: -n.to_i32() } }
+                buf.push_byte(byte[0])
+            },
+            _ => (),
+        }
+    }
+}
+
+// Restore the shell title after a foreground command exits. Keep the
+// interactive prompt intact and never embed raw directory control bytes.
+priv fn rex_title(env: std.sys.EnvMap, cwd: str) -> str {
+    if (env.get("REX_BLOCK") ?? "").is_empty() { return "" }
+    let home = env.get("HOME") ?? ""
+    let path = if !home.is_empty() && cwd == home { "~" }
+        else if home.starts_with("/") && cwd.starts_with("$home/") { "~${cwd[home.len()..cwd.len()]}" }
+        else { cwd.clone() }
+    "\x1b]2;bsh ${terminal.sanitize_visible(path)}\x07"
+}
+
+priv fn read_line(mut sh: Shell, out: i32) -> Option<str>
+    needs { std.os.Libc, std.sys.FsSys, std.sys.Fs } fails { std.os.Errno }
+{
+    // Show literal escapes for terminal controls embedded in directory names.
+    let raw = std.sys.cwd() ?? "?"
+    let cwd = terminal.sanitize_visible(raw)
+    let mark = if sh.status == 0 { "" } else { "[${sh.status}] " }
+    provide { PromptTty } {
+        let result = std.os.term_enter(0, out)
+        if result != 0 { fail std.os.Errno { code: -result } }
+        // A negative input releases the resize watcher without tcflush.
+        defer { let _ = std.os.term_leave(-1) }
+        errdefer { let _ = std.os.term_exit_finish_for(out, 1) }
+        let enabled = std.os.term_exit_step_for(out, 1, b"\x1b[?2004h", b"\x1b[?2004l")
+        if enabled != 0 { fail std.os.Errno { code: enabled } }
+        let title = rex_title(sh.env, raw)
+        if !title.is_empty() { std.os.write_raw_all(out, title)? }
+        let line = read_prompt(mut sh, out, "$mark$cwd bsh> ")?
+        let restored = std.os.term_exit_finish_for(out, 1)
+        if restored != 0 { fail std.os.Errno { code: restored } }
+        move line
+    }
+}

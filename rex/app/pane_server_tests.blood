@@ -1,0 +1,344 @@
+namespace blood_rex
+
+priv fn test_pane_command(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>, cmd: str, arg: str)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    assert local_command(mut w, cmd, arg)
+    if !w.panes.confirm.is_empty() { handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None) }
+    let _ = service_panes(mut c, mut w, mut streams, "", std.perf.now_ns())?
+    if !w.notice.is_empty() && !w.notice.starts_with("Closed") && w.notice != "Reopened" {
+        fail pane_error(w.notice)
+    }
+}
+
+test "server files and directories open in an adjacent viewer and browser without replacing the shell" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-open")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let socket = "$home/rex.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let c = connect_app(socket)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(110, 35, 10, 18)
+        let path = "$home/example α.txt"
+        std.sys.write_text(path, "test viewer\n")?
+        try {
+            begin_session(mut c, mut w, RexOptions { create: true, selection: "Files", cwd: home.clone() })?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let shell = active_block(w)
+            assert local_command(mut w, "pane.open.file", "relative.txt")
+            handle_paste(mut w, "not shell input")
+            let _ = service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.notice.contains("absolute") && w.views.len() == 1 && w.views[0].tx.is_empty()
+            test_pane_command(mut c, mut w, mut streams, "pane.open.file", path)?
+            assert w.views.len() == 2 && last_tab(w) == 1
+            assert w.views[w.active].creator == "com.superlogical.viewer"
+            test_pane_command(mut c, mut w, mut streams, "pane.close", "")?
+            assert active_block(w) == shell
+            test_pane_command(mut c, mut w, mut streams, "pane.open.directory", home)?
+            assert w.views.len() == 2 && last_tab(w) == 1
+            assert w.views[w.active].creator == "com.superlogical.fs"
+            assert block_index(w, shell) is .Some(_)
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}
+
+test "window order and running pane identities survive moves, swaps, transfer and close undo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-views")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(101, 35, 12, 23)
+        let opts = RexOptions { path: path.clone(), selection: "One", create: true, cwd: home.clone() }
+        try {
+            begin_session(mut c, mut w, opts)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let first = active_block(w)
+            test_pane_command(mut c, mut w, mut streams, "pane.rename", "Original")?
+            test_pane_command(mut c, mut w, mut streams, "pane.split.right", "")?
+            let second = active_block(w)
+            let index = block_index(w, second) ?? fail pane_error("Missing second terminal")
+            let instance = w.views[index].term.instance_id()
+            let second_window = new_rex_window(mut c, w, home)?
+            c.changed = true
+            refresh_rex(mut c, mut w, mut streams)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            assert active_block(w) == second_window && selected_slot(w) == 2
+            test_pane_command(mut c, mut w, mut streams, "client.tab.left", "")?
+            assert selected_slot(w) == 1 && active_block(w) == second_window
+            test_pane_command(mut c, mut w, mut streams, "client.tab.right", "")?
+            assert selected_slot(w) == 2 && active_block(w) == second_window
+            test_pane_command(mut c, mut w, mut streams, "pane.swap", "Original")?
+            assert w.layout.slots.get_cloned(first) == .Some(2) && w.layout.slots.get_cloned(second_window) == .Some(1)
+            focus_view(mut w, index)
+            sync_rex(mut c, mut w, mut streams, home)?
+            test_pane_command(mut c, mut w, mut streams, "pane.move", "2")?
+            assert w.views[index].term.instance_id() == instance && w.views[index].slot == 2
+            choose(mut w, 1)
+            sync_rex(mut c, mut w, mut streams, home)?
+            let destination = connect_app(path)?
+            defer close_control(move destination)
+            let other = Workspace {}
+            let _ = attach_rex(mut destination, mut other, RexOptions { create: true, selection: "Two", cwd: home.clone() })?
+            test_pane_command(mut c, mut w, mut streams, "client.tab.transfer", "Two")?
+            assert observed_layout(mut destination)?.blocks.contains(second_window)
+            assert last_tab(w) == 1 && streams.len() == 2
+            test_pane_command(mut c, mut w, mut streams, "client.tab.close", "")?
+            assert w.panes.empty && streams.is_empty()
+            test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?
+            assert !w.done && !w.panes.empty && streams.len() == 2
+            assert block_index(w, first) is .Some(_) && block_index(w, second) is .Some(_)
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}
+
+priv fn session_activity_for_test(mut c: RexControl, session: str) -> str
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    watch_activity(mut c, true, std.perf.now_ns())?
+    let budget = 10u64
+    let _ = session_activity(mut c, session, mut budget)?
+    let ids = c.activity.sessions.get_cloned(session) ?? []
+    if ids.is_empty() { return "" }
+    ids[0].clone()
+}
+
+test "Rex grants a queued client size on handoff and view-only browsing keeps the owner and grid" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-views")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(101, 35, 12, 23)
+        let opts = RexOptions { path: path.clone(), selection: "One", create: true, cwd: home.clone() }
+        try {
+            begin_session(mut c, mut w, opts)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let first = active_block(w)
+            let other = connect_app(path)?
+            defer close_control(move other)
+            let incoming = Vec.new_linear<RexStream>()
+            defer close_streams(move incoming)
+            let screen = embedded_grid(77, 25, 10, 18)
+            let target = RexOptions { path: path.clone(), selection: c.session.clone(), exact: true }
+            let snapshot = session_activity_for_test(mut other, c.session)?
+            assert snapshot == first
+            let original = terminal_rpc(mut c, first, "size", "{}")?
+            assert text_field(original, "owner") == c.client_id && field(original, "desired").len() == 1
+            begin_session(mut other, mut screen, target)?
+            sync_rex(mut other, mut screen, mut incoming, home)?
+            let held = terminal_rpc(mut c, first, "size", "{}")?
+            assert text_field(held, "owner") == c.client_id && number_field(held, "columns") == 101
+            assert field(held, "desired").len() == 2 && screen.views[0].term.cols() == 101
+            screen_size(mut screen, 79, 27)
+            sync_rex(mut other, mut screen, mut incoming, home)?
+            assert number_field(terminal_rpc(mut c, first, "size", "{}")?, "columns") == 101
+            assert local_command(mut w, "pane.size.release", "")
+            let _ = service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.views[0].follow_size && w.notice == "Following shared size"
+            let handed = terminal_rpc(mut other, first, "size", "{}")?
+            assert text_field(handed, "owner") == other.client_id && number_field(handed, "columns") == 79
+            refresh_rex(mut other, mut screen, mut incoming)?
+            sync_rex(mut other, mut screen, mut incoming, home)?
+            assert screen.views[0].term.cols() == 79 && screen.views[0].term.rows() == 27
+            refresh_rex(mut c, mut w, mut streams)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            assert w.views[0].term.cols() == 79 && w.views[0].term.rows() == 27
+            screen_size(mut w, 118, 43)
+            sync_rex(mut c, mut w, mut streams, home)?
+            let follows = terminal_rpc(mut other, first, "size", "{}")?
+            assert text_field(follows, "owner") == other.client_id && number_field(follows, "columns") == 79
+            assert local_command(mut w, "pane.size.take", "")
+            let _ = service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            let taken = terminal_rpc(mut other, first, "size", "{}")?
+            assert text_field(taken, "owner") == c.client_id && number_field(taken, "columns") == 118
+            assert !w.views[0].follow_size && w.views[0].term.rows() == 43
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}
+
+test "floating layers move, resize, minimize, restore, lower and raise through Rex" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-views")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(101, 35, 12, 23)
+        let opts = RexOptions { path: path.clone(), selection: "One", create: true, cwd: home.clone() }
+        try {
+            begin_session(mut c, mut w, opts)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let first = active_block(w)
+            test_pane_command(mut c, mut w, mut streams, "layer.new", "")?
+            let upper = active_block(w)
+            assert upper != first && w.layout.windows[0].layers.len() == 2
+            let area = pane_grid(w, 1)[1].area
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, area.x + 2, area.y, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_DRAG, 0, area.x + 6, area.y + 2, 0, 0, 0)
+            assert w.panes.guide is .Some(_)
+            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, area.x + 6, area.y + 2, 0, 0, 0)
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            let moved = pane_grid(w, 1)[1].area
+            assert moved.x == area.x + 4 && moved.y == area.y + 2
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, moved.x + moved.cols - 1, moved.y + moved.rows - 1, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, moved.x + 34, moved.y + 12, 0, 0, 0)
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            let sized = pane_grid(w, 1)[1].area
+            assert sized.cols == 35 && sized.rows == 13
+            assert number_field(terminal_rpc(mut c, upper, "size", "{}")?, "rows") == 12
+            test_pane_command(mut c, mut w, mut streams, "layer.minimize", "")?
+            assert active_block(w) == first && pane_grid(w, 1).len() == 1 && streams.len() == 2
+            test_pane_command(mut c, mut w, mut streams, "layer.restore", "")?
+            assert active_block(w) == upper && pane_grid(w, 1).len() == 2
+            test_pane_command(mut c, mut w, mut streams, "layer.new", "")?
+            let third = active_block(w)
+            assert third != first && third != upper
+            test_pane_command(mut c, mut w, mut streams, "layer.lower", "")?
+            assert pane_grid(w, 1)[1].panes[0].block == third
+            test_pane_command(mut c, mut w, mut streams, "layer.raise", "")?
+            assert pane_grid(w, 1)[2].panes[0].block == third
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}
+
+priv fn observed_layout(mut c: RexControl) -> RexLayout needs { std.os.Libc, std.sys.Random } fails { RexError } {
+    let sid = quoted(c.session)
+    rex_layout(rpc(mut c, "session.view", "{\"session_id\":$sid}")?)
+}
+
+test "private Rex nested split, pane focus, zoom, labels and close undo agree with a second client" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-panes")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(101, 35, 12, 23)
+        let opts = RexOptions { path: path.clone(), selection: "Panes", create: true, cwd: home.clone() }
+        try {
+            begin_session(mut c, mut w, opts)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let left = active_block(w)
+            let observer = connect_control(path)?
+            defer close_control(move observer)
+            let other = Workspace {}
+            let _ = attach_rex(mut observer, mut other, RexOptions { exact: true, selection: c.session.clone() })?
+            assert !c.client_id.is_empty()
+            let size = terminal_rpc(mut observer, left, "size", "{}")?
+            assert text_field(size, "owner") == c.client_id && number_field(size, "columns") == 101
+            assert local_command(mut w, "pane.split.right", "")
+            handle_paste(mut w, "RIGHT_ONLY")
+            assert w.views[0].tx.is_empty()
+            let _ = service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            if !w.notice.is_empty() { fail pane_error(w.notice) }
+            let right = active_block(w)
+            assert left != right && streams.len() == 2 && last_tab(w) == 1
+            assert w.views[0].tx.is_empty() && std.bytes.eq(w.views[1].tx.view_of(), b"RIGHT_ONLY")
+            let layout = observed_layout(mut observer)?
+            assert layout.focused == right && layout.windows[0].layers[0].nodes.len() == 3
+            assert number_field(terminal_rpc(mut observer, left, "size", "{}")?, "columns") == 50
+            assert number_field(terminal_rpc(mut observer, right, "size", "{}")?, "rows") == 34
+            test_pane_command(mut c, mut w, mut streams, "pane.split.down", "")?
+            let bottom = active_block(w)
+            assert bottom != right && w.views.len() == 3 && last_tab(w) == 1
+            test_pane_command(mut c, mut w, mut streams, "pane.next", "")?
+            assert active_block(w) == left
+            test_pane_command(mut c, mut w, mut streams, "pane.previous", "")?
+            assert active_block(w) == bottom
+            test_pane_command(mut c, mut w, mut streams, "pane.focus.up", "")?
+            assert active_block(w) == right
+            test_pane_command(mut c, mut w, mut streams, "pane.resize.left", "")?
+            assert number_field(terminal_rpc(mut observer, left, "size", "{}")?, "columns") == 49
+            test_pane_command(mut c, mut w, mut streams, "pane.zoom", "")?
+            assert observed_layout(mut observer)?.windows[0].zoomed == right
+            assert number_field(terminal_rpc(mut observer, right, "size", "{}")?, "columns") == 101
+            test_pane_command(mut c, mut w, mut streams, "pane.zoom", "")?
+            test_pane_command(mut c, mut w, mut streams, "client.tab.rename", "Editor")?
+            test_pane_command(mut c, mut w, mut streams, "pane.rename", "Docs")?
+            assert w.session_label == "Panes" && w.layout.windows[0].label == "Editor"
+            assert w.views[w.active].block_label == "Docs"
+            test_pane_command(mut c, mut w, mut streams, "pane.close", "")?
+            assert block_index(w, right) is .None && streams.len() == 2
+            test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?
+            assert block_index(w, right) is .Some(_) && streams.len() == 3
+            let observed = observed_layout(mut observer)?
+            assert observed.blocks.len() == 3 && observed.labels.get_cloned(right) == .Some("Docs")
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}
+
+test "closing the last pane waits on the same connection for undo without creating a substitute" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-undo")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(90, 28, 12, 23)
+        try {
+            begin_session(mut c, mut w, RexOptions { path: path.clone(), selection: "Last", create: true, cwd: home.clone() })?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let id = active_block(w)
+            assert local_command(mut w, "pane.close", "")
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert !pane_pending(w) && active_block(w) == id && w.views[w.active].tx.is_empty()
+            test_pane_command(mut c, mut w, mut streams, "pane.close", "")?
+            assert w.panes.empty && !w.done && streams.is_empty()
+            handle_paste(mut w, "NEVER_SEND")
+            assert w.views[w.active].tx.is_empty()
+            test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?
+            assert active_block(w) == id && !w.panes.empty && !w.done && streams.len() == 1
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}

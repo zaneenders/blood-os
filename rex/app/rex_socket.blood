@@ -1,0 +1,336 @@
+/// Control, terminal and byte streams share a WebSocket transport. Local and
+/// SSH-forwarded sockets require the same Unix user. A network endpoint is
+/// only prepared after explicit interactive attachment to a saved host.
+namespace blood_rex
+
+priv const REX_LIMIT: u64 = 8_388_608
+priv const REX_WAIT_NS: u64 = 5_000_000_000
+
+pub struct RexError {
+    pub message: str,
+    pub closed: bool = false,
+    pub close_code: u16 = 0,
+    pub rejected: bool = false,
+}
+
+priv fn rex_error(message: str) -> RexError { RexError { message: message.clone() } }
+
+priv struct RexSocket {
+    priv fd: std.os.Fd,
+    priv secure: Vec<tls.Session> = Vec.new_linear<tls.Session>(),
+    priv ciphertext: std.bytes.Bytes = std.bytes.Bytes.new(),
+    // At most one encoded WebSocket or TLS control response. Never queue
+    // application input here or carry these bytes into a new connection.
+    priv reply: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv reply_deadline: u64 = 0,
+    priv binary: bool,
+    priv send_close: bool = false,
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv fragmented: bool = false,
+    priv partial: Vec<u8> = [],
+}
+
+priv fn rex_fd(s: RexSocket) -> i32 { s.fd.borrow().raw_fd() }
+
+priv fn rex_events(s: RexSocket) -> i16 {
+    if s.reply.is_empty() { std.os.POLLIN } else { std.os.POLLOUT }
+}
+
+priv fn close_socket(move s: RexSocket) needs { std.os.Libc, std.sys.Random } {
+    // A detach or switch ends the WebSocket normally. The descriptor is
+    // nonblocking, so a stalled server cannot delay console restoration.
+    let frame = if s.send_close && s.reply.is_empty() { client_frame(8, b"\x03\xe8") ?? std.bytes.Bytes.new() }
+        else { std.bytes.Bytes.new() }
+    let RexSocket { fd, secure, .. } = move s
+    for session in move secure {
+        if frame.is_empty() { session.abort(); continue }
+        let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(frame.len()))
+        let _ = session.seal(frame.view_of(), mut tx)
+        session.close_notify(mut tx)
+        frame = move tx
+    }
+    if !frame.is_empty() { let _ = std.os.send(fd, frame.view_of()) ?? 0 }
+    std.os.close_quiet(move fd)
+}
+
+priv fn rex_path(override_path: str) -> str needs { std.sys.Env } {
+    if !override_path.is_empty() { return override_path.clone() }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !dir.is_empty() { return "$dir/rex/server.sock" }
+    let uid = std.os.current_euid() ?? 0u32
+    "/run/user/$uid/rex/server.sock"
+}
+
+priv fn wait_socket(fd: i32, events: i16, deadline: u64) needs { std.os.Libc } fails { RexError } {
+    let batch = std.os.poll_batch(fd, events)
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { fail rex_error("Rex timed out.") }
+        let ms = ((deadline - now + 999_999) / 1_000_000).to_i32()
+        let rc = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail rex_error("Could not poll the Rex socket.")
+            },
+        }
+        if rc > 0 { return }
+    }
+}
+
+/// A zero deadline reports partial progress immediately. A positive deadline
+/// covers the entire write, including interrupted calls and short writes.
+priv fn write_socket(fd: std.os.Fd, bytes: [u8], deadline: u64) -> u64 needs { std.os.Libc } fails { RexError } {
+    let pos = 0u64
+    while pos < bytes.len {
+        if deadline != 0 && std.perf.now_ns() >= deadline { fail rex_error("Rex write timed out.") }
+        let n = try { std.os.send(fd, bytes[pos..bytes.len])? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN {
+                    if deadline == 0 { return pos }
+                    wait_socket(fd.borrow().raw_fd(), std.os.POLLOUT, deadline)?
+                    continue
+                }
+                fail rex_error("Could not write to Rex.")
+            },
+        }
+        if n == 0 { fail rex_error("Rex disconnected during a write.") }
+        pos += n
+    }
+    pos
+}
+
+priv fn flush_reply(mut s: RexSocket, deadline: u64) -> bool needs { std.os.Libc } fails { RexError } {
+    if s.reply.is_empty() { return true }
+    let now = std.perf.now_ns()
+    if s.reply_deadline == 0 { s.reply_deadline = now + REX_WAIT_NS }
+    if now >= s.reply_deadline { fail rex_error("Rex control reply timed out.") }
+    let sent = write_socket(s.fd, s.reply.view_of(), std.num.min(deadline, s.reply_deadline))?
+    s.reply.consume(sent)
+    if !s.reply.is_empty() { return false }
+    s.reply_deadline = 0
+    true
+}
+
+priv fn read_wire(fd: i32, mut output: std.bytes.Bytes, deadline: u64) -> bool needs { std.os.Libc } fails { RexError } {
+    let buf = [0u8; 16384]
+    loop {
+        if deadline != 0 && std.perf.now_ns() >= deadline { fail rex_error("Rex read timed out.") }
+        let n = try { std.os.Libc.read(fd, mut buf)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN {
+                    if deadline == 0 { return false }
+                    wait_socket(fd, std.os.POLLIN, deadline)?
+                    continue
+                }
+                fail rex_error("Could not read from Rex.")
+            },
+        }
+        if n == 0 { fail rex_error("Rex disconnected.") }
+        output.push_bytes(buf[0..n.to_u64()])
+        return true
+    }
+}
+
+priv fn read_socket(mut s: RexSocket, deadline: u64) -> bool needs { std.os.Libc } fails { RexError } {
+    let fd = rex_fd(s)
+    if s.secure.is_empty() { return read_wire(fd, mut s.rx, deadline)? }
+    let handled = 0u64
+    loop {
+        if deadline == 0 && handled >= 64 { return false }
+        let step = s.secure[0].open(mut s.ciphertext, mut s.rx, mut s.reply) ?? fail rex_error("Rex TLS read failed.")
+        if !flush_reply(mut s, deadline)? { return false }
+        match step {
+            .Data => return true,
+            .Handled => { handled += 1 },
+            .PeerClosed => fail rex_error("Rex TLS connection closed."),
+            .NeedMore => if !read_wire(fd, mut s.ciphertext, deadline)? { return false },
+        }
+    }
+}
+
+priv fn write_message(mut s: RexSocket, data: [u8], deadline: u64) needs { std.os.Libc } fails { RexError } {
+    // A partially written frame cannot be followed by another data or close
+    // frame. Preserve control reply order before advancing the TLS sequence.
+    errdefer { s.send_close = false }
+    if deadline == 0 || !flush_reply(mut s, deadline)? { fail rex_error("Incomplete Rex control reply.") }
+    if s.secure.is_empty() { let _ = write_socket(s.fd, data, deadline)?; return }
+    let tx = std.bytes.Bytes.new()
+    append_wire(mut s, data, mut tx)?
+    let _ = write_socket(s.fd, tx.view_of(), deadline)?
+}
+
+priv fn append_wire(mut s: RexSocket, data: [u8], mut pending: std.bytes.Bytes) fails { RexError } {
+    if s.secure.is_empty() { pending.push_bytes(data); return }
+    pending.reserve(tls.sealed_len(data.len))
+    if s.secure[0].seal(data, mut pending) is .Err(_) { fail rex_error("Rex TLS write failed.") }
+}
+
+priv fn upgrade_ok(header: str, accept: str, protocol: str) -> bool {
+    let lines = std.text.split(header, "\r\n")
+    if lines.is_empty() || !lines[0].starts_with("HTTP/1.1 101 ") { return false }
+    let accepted = false
+    let selected = false
+    let ws = false
+    let upgrade = false
+    for line in lines {
+        let i = std.text.find_byte_in(line, 0, line.len, ':')
+        if i == line.len { continue }
+        let name = std.text.ascii_lower_str(line[0..i].clone())
+        let value = std.text.trim(line[i + 1..line.len].clone())
+        if name == "sec-websocket-accept" { accepted = value == accept }
+        else if name == "sec-websocket-protocol" { selected = value == protocol }
+        else if name == "upgrade" { ws = std.text.ascii_lower_str(value) == "websocket" }
+        else if name == "connection" {
+            for word in std.text.split(value, ",") {
+                if std.text.ascii_lower_str(std.text.trim(word)) == "upgrade" { upgrade = true }
+            }
+        }
+    }
+    accepted && selected && ws && upgrade
+}
+
+priv fn unix_rex_socket(path: str) -> std.os.Fd
+    needs { std.os.Libc } fails { RexError }
+{
+    // A full local or SSH-forwarded listen queue can block connect itself.
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch {
+        std.os.Errno { code } => {
+            let reason = std.os.Errno { code }.message()
+            // Put the OS error first so narrow desktop notifications show the cause.
+            fail rex_error("$reason. Could not connect to the local Rex server at $path.")
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let peer = std.os.unix_peer(fd) ?? fail rex_error("Could not identify the local Rex server.")
+    if std.os.current_euid() != .Some(peer.uid()) { fail rex_error("The Rex socket belongs to a different user.") }
+    move fd
+}
+
+priv fn open_socket(path: RexEndpoint, binary: bool) -> RexSocket
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let proto = if binary { "rex.data.terminal.v1" } else { "rex.control.v1" }
+    open_channel(path, binary, proto)?
+}
+
+priv fn open_bytes_socket(c: RexControl) -> RexSocket
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    open_channel(c.path, true, "rex.data.bytes.v1")?
+}
+
+priv fn open_channel(path: RexEndpoint, binary: bool, proto: str) -> RexSocket
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    // Use a single budget for dialing, TLS, and the WebSocket upgrade.
+    let deadline = std.perf.now_ns() + REX_WAIT_NS
+    let fd = if path.address is .Some(addr) {
+        std.os.tcp_connect_addr(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 })) ?? fail rex_error("Rex host unavailable.")
+    } else { unix_rex_socket(path.socket)? }
+    let s = RexSocket { fd: move fd, binary }
+    errdefer close_socket(move s)
+    std.os.fcntl_nonblocking(rex_fd(s), true) ?? fail rex_error("Could not configure the Rex socket.")
+    if path.roots is .Some(_) { start_tls(mut s, path, deadline)? }
+    let path_part = if binary { "data" } else { "control" }
+    let random = std.sys.Random.bytes(16) ?? fail rex_error("Could not create a WebSocket nonce.")
+    let key = std.enc.base64_str(random.view_of(), .Standard)
+    let host = path.authority
+    let request = "GET /api/$path_part HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Protocol: $proto\r\n\r\n"
+    write_message(mut s, request, deadline)?
+    loop {
+        let end = std.bytes.find(s.rx.view_of(), 0, s.rx.len(), b"\r\n\r\n")
+        if end >= 16384 { fail rex_error("Rex sent an oversized handshake.") }
+        if end < s.rx.len() {
+            let head = std.text.from_utf8_slice(s.rx.view_of()[0..end]) ?? fail rex_error("Invalid Rex response.")
+            if !upgrade_ok(head, http.websocket_accept_key(key), proto) {
+                fail rex_error("The Rex server declined the $proto WebSocket upgrade.")
+            }
+            s.rx.consume(end + 4)
+            s.send_close = true
+            break
+        }
+        let _ = read_socket(mut s, deadline)?
+    }
+    move s
+}
+
+priv fn client_frame(opcode: u8, data: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Random } fails { RexError }
+{
+    if data.len > REX_LIMIT { fail rex_error("Rex message too large.") }
+    let mask = std.sys.Random.bytes(4) ?? fail rex_error("Could not create a WebSocket mask.")
+    http.ws_encode_frame(true, opcode, data, .Some([mask[0], mask[1], mask[2], mask[3]]))
+}
+
+priv fn send_frame(mut s: RexSocket, opcode: u8, data: [u8])
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let frame = client_frame(opcode, data)?
+    write_message(mut s, frame.view_of(), std.perf.now_ns() + REX_WAIT_NS)?
+}
+
+// For transfers a frame may take many turns to flush. Mask and seal once
+// and retain the unsent suffix verbatim until the socket becomes writable.
+priv fn queue_frame(mut s: RexSocket, opcode: u8, data: [u8], mut pending: std.bytes.Bytes)
+    needs { std.sys.Random } fails { RexError }
+{
+    let frame = client_frame(opcode, data)?
+    append_wire(mut s, frame.view_of(), mut pending)?
+}
+
+priv fn socket_reply(mut s: RexSocket, opcode: u8, data: [u8], deadline: u64) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let reply = std.bytes.Bytes.new()
+    queue_frame(mut s, opcode, data, mut reply)?
+    s.reply = move reply
+    flush_reply(mut s, deadline)?
+}
+
+/// A zero deadline polls once. Keep fragments across calls and answer keepalives
+/// independently of message boundaries.
+priv fn read_message(mut s: RexSocket, deadline: u64) -> Option<Vec<u8>>
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !flush_reply(mut s, deadline)? { return .None }
+    let polls = 0u64
+    loop {
+        if deadline != 0 && std.perf.now_ns() >= deadline { fail rex_error("Rex timed out.") }
+        if deadline == 0 && polls >= 64 { return .None }
+        polls += 1
+        match http.ws_decode_frame(s.rx.view_of(), REX_LIMIT) {
+            .Incomplete => { if !read_socket(mut s, deadline)? { return .None } },
+            .TooLarge { .. } | .Malformed => fail rex_error("Invalid WebSocket frame from Rex."),
+            .Frame { frame, consumed } => {
+                s.rx.consume(consumed)
+                if frame.masked { fail rex_error("Unexpected masked frame from Rex.") }
+                if frame.opcode == 8 {
+                    s.send_close = false
+                    let code = if frame.payload.len() < 2 { 0u16 } else { std.bytes.load_u16_be(frame.payload.view_of(), 0) }
+                    let closed = code == 4000 || code == 1000
+                    // The peer may have closed its write side already. Preserve
+                    // its close status even if the best-effort echo fails.
+                    try { let _ = socket_reply(mut s, 8, frame.payload.view_of(), 0)? } catch {
+                        RexError { message, .. } => fail RexError { message: "Rex closed the connection ($code). $message", closed, close_code: code },
+                    }
+                    fail RexError { message: "Rex closed the connection ($code).", closed, close_code: code }
+                }
+                if frame.opcode == 9 {
+                    if !socket_reply(mut s, 10, frame.payload.view_of(), deadline)? { return .None }
+                    continue
+                }
+                if frame.opcode == 10 { continue }
+                let expected = if s.fragmented { 0u8 } else if s.binary { 2u8 } else { 1u8 }
+                if frame.opcode != expected || s.partial.len() + frame.payload.len() > REX_LIMIT {
+                    fail rex_error("Unexpected Rex message type or size.")
+                }
+                if !s.fragmented && frame.fin { return .Some(frame.payload) }
+                s.partial.push_bytes(frame.payload.view_of())
+                s.fragmented = !frame.fin
+                if frame.fin { return .Some(std.mem.take(mut s.partial)) }
+            },
+        }
+    }
+}

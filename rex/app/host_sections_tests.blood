@@ -1,0 +1,120 @@
+namespace blood_rex
+
+priv fn click_host_row(mut client: Client, name: str, plus: bool = false) fails { RexError } {
+    let x = client.cols() - (if plus { 6u64 } else { 12u64 })
+    for y in 0..client.rows() {
+        let index = sidebar_hit(client.state, x, y) ?? continue
+        if client.state.sidebar.entries[index].label != name { continue }
+        let px = x*client.state.cell_width
+        let py = y*client.state.cell_height+client.state.cell_height/2
+        client.mouse(terminal.MOUSE_MOVE, 0, px, py, 0)
+        client.mouse(terminal.MOUSE_PRESS, 0, px, py, 0)
+        client.mouse(terminal.MOUSE_RELEASE, 0, px, py, 0)
+        return
+    }
+    fail rex_error("Missing visible row $name")
+}
+
+priv fn wait_sections(mut t: Transport, mut client: Client)
+    needs { std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env, pty.PtySys,
+        std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    let until = std.perf.now_ns()+8_000_000_000
+    while std.perf.now_ns() < until {
+        remote_step(mut t, mut client)?
+        let ready = true
+        for group in client.state.sidebar.expanded {
+            if !group.failed && group.sessions.is_null() { ready = false }
+        }
+        if ready && !client.state.sidebar.expanded.is_empty() { return }
+        t.wait(client, -1, false)
+    }
+    fail rex_error("Timed out waiting for host groups")
+}
+
+test "inline host groups expand independently, preview, create on a validated peer and return" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "inline-host")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/local.sock"
+        let peer = "$home/peer/peer.sock"
+        std.sys.Fs.make_dir_all("$home/peer")?
+        let local = test_server(home, socket)?
+        defer stop_test_server(move local)
+        let other = test_server("$home/peer", peer)?
+        defer stop_test_server(move other)
+        let owner = Transport.new(peer, "$home/peer")
+        defer Transport.close(move owner)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(120, 36, 8, 16)
+        t.attach(mut client, "here", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let here = client.session()
+        let block = active_block(client.state)
+        let _ = rpc(mut t.links[0].control, "hosts.put",
+            "{\"host\":{\"label\":\"Studio\",\"endpoints\":[\"unix://$home/missing\",\"unix://$peer\"]}}")?
+        let _ = rpc(mut t.links[0].control, "hosts.put",
+            "{\"host\":{\"label\":\"Offline\",\"endpoints\":[\"unix://$home/offline\"]}}")?
+        toggle_sidebar(mut client.state)
+        remote_step(mut t, mut client)?
+        click_host_row(mut client, "Studio")?
+        click_host_row(mut client, "Offline")?
+        wait_sections(mut t, mut client)?
+        assert client.state.sidebar.host.is_empty() && client.state.sidebar.expanded.len() == 2
+        assert client.state.sidebar.expanded[0].endpoint == 1 && client.state.sidebar.expanded[0].sessions.is_array()
+        assert client.state.sidebar.expanded[1].failed
+        assert client.state.sidebar.typing && client.session() == here && owner.sessions()?.is_empty()
+        click_host_row(mut client, "Studio")?
+        assert client.state.sidebar.expanded.len() == 1 && client.state.sidebar.expanded[0].label == "Offline"
+        click_host_row(mut client, "Studio")?
+        wait_sections(mut t, mut client)?
+        click_host_row(mut client, "New session")?
+        assert client.state.sidebar.create_remote && client.state.sidebar.connect
+        client.paste("wrong input")
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert client.state.remote.address == "unix://$peer" && owner.sessions()?.len() == 1
+        assert !input_pending(client.state.views[client.state.active])
+        let opened = client.session()
+        client.key('l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        wait_sections(mut t, mut client)?
+        assert client.session() == here && active_block(client.state) == block
+        let label = for e in client.state.sidebar.entries {
+            if e.kind is .Remote && e.remote_session == opened { break e.label.clone() }
+        } else { "" }
+        assert !label.is_empty()
+        click_host_row(mut client, label)?
+        wait_remote(mut t, mut client, "")?
+        assert client.previewing_remote() && client.session() == here
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        wait_sections(mut t, mut client)?
+        click_host_row(mut client, "Offline", true)?
+        assert client.state.sidebar.new_after_list && !client.state.sidebar.connect
+        let until = std.perf.now_ns()+5_000_000_000
+        while client.state.sidebar.new_after_list {
+            assert std.perf.now_ns() < until
+            remote_step(mut t, mut client)?
+            t.wait(client, -1, false)
+        }
+        assert client.session() == here && !client.state.sidebar.connect && t.sessions()?.len() == 1
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        wait_sections(mut t, mut client)?
+        click_host_row(mut client, "Studio", true)?
+        assert client.state.sidebar.new_after_list
+        // Leaving before the list arrives must never create a session.
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        wait_sections(mut t, mut client)?
+        assert owner.sessions()?.len() == 1 && client.session() == here
+        click_host_row(mut client, "Studio", true)?
+        let end = std.perf.now_ns()+6_000_000_000
+        while client.state.remote.host.is_empty() {
+            assert std.perf.now_ns() < end
+            remote_step(mut t, mut client)?
+            t.wait(client, -1, false)
+        }
+        assert client.state.remote.host == "Studio" && owner.sessions()?.len() == 2 && t.sessions()?.len() == 1
+    }
+}

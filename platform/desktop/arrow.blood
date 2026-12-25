@@ -1,0 +1,52 @@
+/// Rasterize a small arrow once per font size. Keep the terminal canvas
+/// clean between presentations, including while an app holds synchronized output.
+namespace desktop
+
+@derive(Copy)
+priv struct ArrowPixel {
+    priv x: u64,
+    priv y: u64,
+    priv alpha: u32,
+    priv fill: u32,
+}
+
+priv struct PointerSprite {
+    priv height: u64 = 0,
+    priv mask: Vec<ArrowPixel> = [],
+    priv under: Vec<(u64, u32)> = [],
+}
+
+// The two sloping edges of the arrow head meet a diagonally cut stem.
+// The inset path leaves a continuous dark rim on light backgrounds.
+priv fn in_arrow(x: f64, y: f64, inset: f64) -> bool {
+    if x < inset || y < 0.9 * x + 1.35 * inset { return false }
+    if y <= 13.5 - inset || y <= 18.5 - 0.93 * x - 1.36 * inset { return true }
+    let cross = x - 0.45 * (y - 13.5)
+    cross >= 4.7 + 1.1 * inset && cross <= 9.0 - 1.1 * inset &&
+        y + 0.45 * (x - 8.5) <= 22.0 - 1.1 * inset
+}
+
+priv fn arrow_mask(mut sprite: PointerSprite, height: u64) {
+    if sprite.height == height { return }
+    sprite.mask.clear()
+    sprite.height = height
+    let unit = 24.0 / (height * 4).to_f64()
+    for y in 0..height {
+        for x in 0..(height * 3 / 4) {
+            let edge = 0u32
+            let fill = 0u32
+            for sy in 0..4u64 {
+                for sx in 0..4u64 {
+                    let px = ((x * 4 + sx).to_f64() + 0.5) * unit
+                    let py = ((y * 4 + sy).to_f64() + 0.5) * unit
+                    if in_arrow(px, py, 0.0) {
+                        edge += 4
+                        if in_arrow(px, py, 1.05) { fill += 4 }
+                    } else if in_arrow(px - 0.6, py - 1.2, 0.0) { edge += 1 }
+                }
+            }
+            if edge == 0 { continue }
+            sprite.mask.push(ArrowPixel { x, y, alpha: (edge * 255 + 32) / 64, fill: fill * 255 / edge })
+        }
+    }
+}

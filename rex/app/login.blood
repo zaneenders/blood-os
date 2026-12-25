@@ -1,0 +1,134 @@
+/// Linux VT access. Only borrow a mouse or touchpad from the active login
+/// session. Never open an input node directly or take control from another client.
+namespace blood_rex
+
+priv extern service Login {
+    fn session(pid: i32, mut name: u64) -> i32 = "sd_pid_get_session";
+    fn vt(session: u64, mut number: u32) -> i32 = "sd_session_get_vt";
+    fn seat(session: u64, mut name: u64) -> i32 = "sd_session_get_seat";
+    fn active(session: u64) -> i32 = "sd_session_is_active";
+    fn connect(mut bus: u64) -> i32 = "sd_bus_open_system";
+    fn timeout(bus: u64, usecs: u64) -> i32 = "sd_bus_set_method_call_timeout";
+    fn call(bus: u64, dest: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr,
+        member: std.ffi.CStr, err: u64, mut reply: u64, types: std.ffi.CStr,
+        ...a: u32, b: u32) -> i32 = "sd_bus_call_method";
+    fn device_reply(msg: u64, types: std.ffi.CStr, ...mut fd: i32, mut paused: i32) -> i32 = "sd_bus_message_read";
+    fn pause_reply(msg: u64, types: std.ffi.CStr, ...mut major: u32, mut minor: u32, mut reason: u64) -> i32 = "sd_bus_message_read";
+    fn signal(msg: u64, iface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_is_signal";
+    fn process(bus: u64, mut msg: u64) -> i32 = "sd_bus_process";
+    fn unref(msg: u64) -> u64 = "sd_bus_message_unref";
+    fn disconnect(bus: u64) -> u64 = "sd_bus_flush_close_unref";
+    fn udev() -> u64 = "udev_new";
+    fn drop_udev(udev: u64) -> u64 = "udev_unref";
+    fn device(udev: u64, kind: u8, number: u64) -> u64 = "udev_device_new_from_devnum";
+    fn drop_device(device: u64) -> u64 = "udev_device_unref";
+    fn property(device: u64, name: std.ffi.CStr) -> u64 = "udev_device_get_property_value";
+    fn stat(path: std.ffi.CStr, mut data: std.sys.CStat) -> i32 = "stat";
+    fn pgrp() -> i32 = "getpgrp";
+    fn foreground(fd: i32) -> i32 = "tcgetpgrp";
+    fn mode(fd: i32, request: u64, ...value: u64) -> i32 = "ioctl";
+    fn same(a: u64, b: std.ffi.CStr) -> i32 = "strcmp";
+    fn alloc(count: u64, size: u64) -> u64 = "calloc";
+    fn free(ptr: u64) = "free";
+    @c_symbol("blood_rex_console_open_device") fn opener() -> std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>;
+    @c_symbol("blood_rex_console_close_device") fn closer() -> std.ffi.CFn<fn(i32, u64) -> ()>;
+}
+
+// The first two fields are libinput_interface. The callbacks share the
+// remaining fields through libinput's user_data pointer until unref returns.
+@derive(Copy)
+@repr(C)
+priv struct DeviceAccess {
+    priv open: std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>,
+    priv close: std.ffi.CFn<fn(i32, u64) -> ()>,
+    priv bus: u64,
+    priv udev: u64,
+    priv vt: u32,
+}
+
+priv fn foreground_vt(number: u32) -> bool needs { Login, std.os.Libc } {
+    if number == 0 || Login.foreground(0) != Login.pgrp() { return false }
+    let state = std.os.SockValue { bytes: [0; 128] }
+    if (std.os.Libc.ioctl(0, 0x5603, mut state) ?? -1) < 0 { return false } // VT_GETSTATE
+    std.bytes.load_u16_le(state.bytes, 0).to_u32() == number
+}
+
+priv fn device_major(n: u64) -> u32 { (((n >> 8) & 0xfff) | ((n >> 32) & 0xfffff000)).to_u32() }
+priv fn device_minor(n: u64) -> u32 { ((n & 255) | ((n >> 12) & 0xffffff00)).to_u32() }
+
+priv fn login_call(bus: u64, member: std.ffi.CStr, types: std.ffi.CStr, a: u32, b: u32) -> u64 needs { Login } {
+    let reply = 0u64
+    let rc = Login.call(bus, c"org.freedesktop.login1", c"/org/freedesktop/login1/session/self",
+        c"org.freedesktop.login1.Session", member, 0, mut reply, types, a, b)
+    if rc < 0 { return 0 }
+    reply
+}
+
+priv fn login_notify(bus: u64, member: std.ffi.CStr, types: std.ffi.CStr, a: u32, b: u32) -> bool needs { Login } {
+    let reply = login_call(bus, member, types, a, b)
+    if reply == 0 { return false }
+    let _ = Login.unref(reply)
+    true
+}
+
+priv fn has_input_property(device: u64, name: std.ffi.CStr) -> bool needs { Login } {
+    let value = Login.property(device, name)
+    value != 0 && Login.same(value, c"1") == 0
+}
+
+priv fn pointer_device(udev: u64, number: u64) -> bool needs { Login } {
+    let device = Login.device(udev, 'c', number)
+    if device == 0 { return false }
+    let allowed = !has_input_property(device, c"ID_INPUT_KEYBOARD") &&
+        (has_input_property(device, c"ID_INPUT_TOUCHPAD") || has_input_property(device, c"ID_INPUT_MOUSE"))
+    let _ = Login.drop_device(device)
+    allowed
+}
+
+priv fn release_device(bus: u64, number: u64) needs { Login } {
+    let _ = login_notify(bus, c"ReleaseDevice", c"uu", device_major(number), device_minor(number))
+}
+
+priv fn borrow_device(access: DeviceAccess, path: std.ffi.CStr, flags: i32) -> i32 needs { Login, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if Login.stat(path, mut st) != 0 || (std.sys.stat_mode(st) & 0xf000) != 0x2000 { return -19 }
+    let number = std.sys.stat_rdev(st)
+    if !pointer_device(access.udev, number) || !foreground_vt(access.vt) { return -std.os.EACCES }
+    let reply = login_call(access.bus, c"TakeDevice", c"uu", device_major(number), device_minor(number))
+    if reply == 0 { return -std.os.EACCES }
+    let raw = -1i32
+    let paused = 1i32
+    let fd = -1i32
+    if Login.device_reply(reply, c"hb", mut raw, mut paused) > 0 && paused == 0 {
+        // TakeDevice's fd belongs to the reply. Duplicate it with F_DUPFD_CLOEXEC.
+        fd = std.os.Libc.fcntl(raw, 1030, 3) ?? -1
+        if fd >= 0 && (std.os.Libc.fcntl(fd, std.os.F_SETFL, flags & std.os.O_NONBLOCK) ?? -1) < 0 {
+            std.os.close_quiet(std.os.from_raw(fd))
+            fd = -1
+        }
+    }
+    let _ = Login.unref(reply)
+    if fd < 0 { release_device(access.bus, number); return -std.os.EACCES }
+    fd
+}
+
+@export("blood_rex_console_open_device")
+pub fn open_device(path: std.ffi.CStr, flags: i32, data: u64) -> i32 {
+    if data == 0 { return -std.os.EACCES }
+    provide { Login, std.os.Libc, std.Unsafe } {
+        let access = std.ffi.Ptr.from_raw<DeviceAccess>(data).read()
+        borrow_device(access, path, flags)
+    }
+}
+
+@export("blood_rex_console_close_device")
+pub fn close_device(fd: i32, data: u64) {
+    provide { Login, std.os.Libc, std.Unsafe } {
+        let st = std.sys.zero_stat()
+        if data != 0 && (std.os.Libc.fstat(fd, mut st) ?? -1) >= 0 {
+            let access = std.ffi.Ptr.from_raw<DeviceAccess>(data).read()
+            release_device(access.bus, std.sys.stat_rdev(st))
+        }
+        std.os.close_quiet(std.os.from_raw(fd))
+    }
+}

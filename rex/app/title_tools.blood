@@ -1,0 +1,66 @@
+/// The compositor draws the title bar and dispatches its buttons through
+/// the same actions as the command palette.
+namespace blood_rex
+
+@derive(Copy, Eq)
+pub enum TitleTool { SplitRight, SplitDown, Zoom, Palette, CloseTab, CloseSession, Group, Block, ClosePane }
+
+pub fn title_tool(index: u64) -> TitleTool {
+    match index { 0 => .SplitRight, 1 => .SplitDown, 2 => .Zoom, _ => .Palette }
+}
+
+priv fn tools_available(w: Workspace) -> bool {
+    w.rex && !w.done && !w.views.is_empty() && !w.panes.empty && !previewing(w) &&
+        !w.session_id.is_empty() && !remote_blocked(w) && w.sidebar.host.is_empty()
+}
+
+priv fn title_command(mut w: Workspace, tool: TitleTool) {
+    if !tools_available(w) || actions_open(w) || w.actions.waiting || !w.panes.confirm.is_empty() ||
+        !w.sidebar.rename.id.is_empty() || pane_pending(w) || selecting_session(w.sidebar) { return }
+    focus_terminal(mut w)
+    if tool == .CloseSession { let _ = local_command(mut w, "session.close", ""); return }
+    if tool == .Group { let _ = command_prompt(mut w, group_command(""), ""); return }
+    if tool == .Block { block_menu(mut w); return }
+    if tool == .ClosePane { let _ = local_command(mut w, "pane.close", ""); return }
+    if tool == .CloseTab { let _ = local_command(mut w, "client.tab.close", ""); return }
+    if tool == .Palette { let _ = open_palette(mut w); return }
+    let command = if tool == .SplitRight { "pane.split.right" }
+        else if tool == .SplitDown { "pane.split.down" } else { "pane.zoom" }
+    let _ = local_command(mut w, command, "")
+}
+
+pub fn Client.has_tools(c: Client) -> bool { tools_available(c.state) }
+
+pub fn Client.title_command(mut c: Client, tool: TitleTool) { title_command(mut c.state, tool) }
+
+pub fn draw_title_tool(mut pixels: [u32], stride: u64, cx: u64, cy: u64, size: u64, tool: TitleTool, ink: u32) {
+    if size < 4 || cx < size/2 || cy < size/2 { return }
+    let x = cx - size/2
+    let y = cy - size/2
+    match tool {
+        .CloseTab | .CloseSession | .ClosePane => {
+            icon_stroke(mut pixels, stride, x, y, size, [6,6, 18,18], ink)
+            icon_stroke(mut pixels, stride, x, y, size, [6,18, 18,6], ink)
+        },
+        .Group | .Block => {
+            icon_stroke(mut pixels, stride, x, y, size, [4,12, 20,12], ink)
+            icon_stroke(mut pixels, stride, x, y, size, [12,4, 12,20], ink)
+        },
+        .SplitRight | .SplitDown => {
+            icon_stroke(mut pixels, stride, x, y, size, [4,4, 20,4, 22,6, 22,18, 20,20, 4,20, 2,18, 2,6, 4,4], ink)
+            if tool == .SplitRight { icon_stroke(mut pixels, stride, x, y, size, [12,4, 12,20], ink) }
+            else { icon_stroke(mut pixels, stride, x, y, size, [2,12, 22,12], ink) }
+        },
+        .Zoom => {
+            icon_stroke(mut pixels, stride, x, y, size, [3,10, 3,4, 10,4], ink)
+            icon_stroke(mut pixels, stride, x, y, size, [14,4, 21,4, 21,10], ink)
+            icon_stroke(mut pixels, stride, x, y, size, [3,14, 3,20, 10,20], ink)
+            icon_stroke(mut pixels, stride, x, y, size, [14,20, 21,20, 21,14], ink)
+        },
+        .Palette => {
+            icon_stroke(mut pixels, stride, x, y, size, [4,4, 20,4, 22,6, 22,18, 20,20, 4,20, 2,18, 2,6, 4,4], ink)
+            icon_stroke(mut pixels, stride, x, y, size, [7,9, 10,12, 7,15], ink)
+            icon_stroke(mut pixels, stride, x, y, size, [13,15, 17,15], ink)
+        },
+    }
+}

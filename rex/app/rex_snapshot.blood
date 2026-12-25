@@ -1,0 +1,192 @@
+/// Read the version 1 Ghostty snapshot received on a Rex terminal stream.
+/// The transport has already verified record lengths and CRC32C checksums.
+namespace blood_rex
+
+priv struct SnapshotScreen {
+    priv cursor: u64 = 0,
+    priv pages: Vec<u64> = [],
+    priv history: Vec<u64> = [],
+}
+
+priv struct SnapshotIndex {
+    priv terminal: u64 = 0,
+    priv primary: SnapshotScreen = SnapshotScreen {},
+    priv alternate: SnapshotScreen = SnapshotScreen {},
+    priv continuation: u64 = 0,
+}
+
+priv fn invalid_snapshot() -> RexError { rex_error("Malformed Rex terminal snapshot.") }
+
+/// Never treat snapshot metadata as VT input. Skip unusable metadata without
+/// dropping the rest of a valid screen, and reject truncated lengths.
+priv fn snapshot_text(d: [u8], mut pos: u64) -> str fails { RexError } {
+    if pos + 4 > d.len { fail invalid_snapshot() }
+    let length = std.bytes.load_u32_le(d, pos).to_u64()
+    pos += 4 + length
+    if pos > d.len { fail invalid_snapshot() }
+    if length > 8192 { return "" }
+    let text = std.text.from_utf8_slice(d[pos - length..pos]) ?? ""
+    for cp in text.chars() {
+        if cp < 32 || (cp >= 127 && cp <= 159) { return "" }
+    }
+    text
+}
+
+priv fn record_end(data: [u8], i: u64) -> u64 {
+    i + 10 + std.bytes.load_u32_le(data, i + 2).to_u64()
+}
+
+priv fn snapshot_index(data: [u8]) -> SnapshotIndex fails { RexError } {
+    let result = SnapshotIndex {}
+    let i = 10u64
+    let alt = false
+    let history = false
+    let pages = 0u64
+    while i < data.len {
+        let tag = std.bytes.load_u16_le(data, i)
+        let end = record_end(data, i)
+        if tag == 1 {
+            if end - i < 10 + 87 { fail invalid_snapshot() }
+            result.terminal = i
+        } else if tag == 2 || tag == 4 {
+            if end - i < 10 + 6 { fail invalid_snapshot() }
+            alt = std.bytes.load_u16_le(data, i + 10) == 1
+            history = tag == 4
+            if !history {
+                if end - i < 10 + 50 { fail invalid_snapshot() }
+                if alt { result.alternate.cursor = i }
+                else { result.primary.cursor = i }
+            }
+        } else if tag == 3 {
+            pages += 1
+            if pages > 65536 || end - i < 10 + 20 { fail invalid_snapshot() }
+            if alt {
+                if history { result.alternate.history.push(i) } else { result.alternate.pages.push(i) }
+            } else {
+                if history { result.primary.history.push(i) } else { result.primary.pages.push(i) }
+            }
+        } else if tag == 7 { result.continuation = i }
+        i = end
+    }
+    if result.terminal == 0 || result.primary.cursor == 0 { fail invalid_snapshot() }
+    result
+}
+
+priv fn restore_snapshot(mut p: View, data: [u8]) fails { RexError } {
+    let index = snapshot_index(data)?
+    let start = index.terminal + 10
+    let cols = std.bytes.load_u16_le(data, start).to_u64()
+    let rows = std.bytes.load_u16_le(data, start + 2).to_u64()
+    if cols == 0 || rows == 0 || cols > 1024 || rows > 512 { fail invalid_snapshot() }
+    let grid = vt.GridSize.new(p.term.rows(), p.term.cols())
+    let px = p.term.pixel_size()
+    p.term.resize(rows, cols)
+    restore_screen(mut p.term, data, index.primary)?
+    if std.bytes.load_u16_le(data, start + 21) == 1 {
+        p.term.feed(b"\x1b[?1049h")
+        restore_screen(mut p.term, data, index.alternate)?
+    }
+    let header = data[start..record_end(data, index.terminal)]
+    // Fixed header, bitset of tab stops, palette and modified-color bitset.
+    let pos = 103u64 + (cols + 7) / 8 + 256 * 3 + 32
+    if pos < header.len {
+        p.term.sink.cwd_str = snapshot_text(header, mut pos)?
+        p.term.sink.title_str = snapshot_text(header, mut pos)?
+    }
+    restore_modes(mut p.term.modes, header)
+    if p.term.is_alt_screen() { restore_region(mut p.term.alt, header)? }
+    else { restore_region(mut p.term.primary, header)? }
+    p.term.resize_with_pixels(grid, px)
+    if index.continuation > 0 {
+        p.term.feed(data[index.continuation + 10..record_end(data, index.continuation)])
+    }
+    after_feed(mut p, std.perf.now_ns())
+}
+
+priv fn restore_screen(mut t: vt.Terminal, data: [u8], screen: SnapshotScreen) fails { RexError } {
+    if screen.cursor == 0 { fail invalid_snapshot() }
+    let state = RowState {}
+    // History pages are newest first. Keep only the local scrollback budget.
+    let count = 0u64
+    let lines = 0u64
+    while count < screen.history.len() && lines < 5000 {
+        lines += std.bytes.load_u16_le(data, screen.history[count] + 12).to_u64()
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        let i = screen.history[count]
+        restore_page(mut t, mut state, data[i + 10..record_end(data, i)])?
+    }
+    for i in screen.pages {
+        restore_page(mut t, mut state, data[i + 10..record_end(data, i)])?
+    }
+    let x = std.bytes.load_u16_le(data, screen.cursor + 22).to_u64()
+    let y = std.bytes.load_u16_le(data, screen.cursor + 24).to_u64()
+    let out = std.bytes.Bytes.new()
+    position(mut out, y, x)
+    snapshot_style(mut out, data, screen.cursor + 28)
+    t.feed(out.view_of())
+    let start = screen.cursor + 10
+    // The cursor can still be inside a hyperlink when live output resumes.
+    let cursor = data[start..record_end(data, screen.cursor)]
+    if cursor.len > 53 && cursor[53] != 0 {
+        let pos = 53u64
+        active_snapshot_link(mut t, .Some(snapshot_link(cursor, mut pos)?))
+    }
+    let kitty = (data[start + 41] & 7).to_u64()
+    for i in 0..=kitty {
+        let flags = vt.KittyFlags.from_bits(data[start + 42 + i] & 31)
+        if t.is_alt_screen() { t.alt.kitty.push(flags) }
+        else { t.primary.kitty.push(flags) }
+    }
+    let pending = (data[start + 17] & 1) != 0
+    if t.is_alt_screen() { t.alt.cursor.pending_wrap = pending }
+    else { t.primary.cursor.pending_wrap = pending }
+}
+
+priv fn restore_region(mut screen: vt.Screen, h: [u8]) fails { RexError } {
+    let top = std.bytes.load_u16_le(h, 12).to_u64()
+    let bottom = std.bytes.load_u16_le(h, 14).to_u64()
+    let left = std.bytes.load_u16_le(h, 16).to_u64()
+    let right = std.bytes.load_u16_le(h, 18).to_u64()
+    if bottom >= screen.rows || right >= screen.cols || top > bottom || left > right { fail invalid_snapshot() }
+    screen.scroll_top = top
+    screen.scroll_bottom = bottom
+    screen.scroll_left = left
+    screen.scroll_right = right
+}
+
+/// The snapshot mode registry has stable bit positions, separate from DEC mode
+/// numbers. Restore these after painting the grid so insert/origin modes cannot
+/// change how history is reconstructed.
+priv fn restore_modes(mut m: vt.Modes, h: [u8]) {
+    let bits = std.bytes.load_u64_le(h, 39)
+    if h[33] != 0 { m.modify_other_keys = .All }
+    m.insert_mode = (bits & (1u64 << 1)) != 0
+    m.newline_mode = (bits & (1u64 << 3)) != 0
+    m.app_cursor = (bits & (1u64 << 4)) != 0
+    m.reverse_video = (bits & (1u64 << 7)) != 0
+    m.origin = (bits & (1u64 << 8)) != 0
+    m.autowrap = (bits & (1u64 << 9)) != 0
+    m.cursor_blink = (bits & (1u64 << 12)) != 0
+    m.cursor_visible = (bits & (1u64 << 13)) != 0
+    m.app_keypad = (bits & (1u64 << 17)) != 0
+    m.left_right_margin = (bits & (1u64 << 19)) != 0
+    m.focus_events = (bits & (1u64 << 23)) != 0
+    m.alt_scroll = (bits & (1u64 << 26)) != 0
+    m.bracketed_paste = (bits & (1u64 << 36)) != 0
+    m.sync_output = (bits & (1u64 << 37)) != 0
+    m.grapheme_cluster = (bits & (1u64 << 38)) != 0
+    m.color_scheme_reports = (bits & (1u64 << 39)) != 0
+    m.in_band_resize = (bits & (1u64 << 41)) != 0
+    m.win32_input = (bits & (1u64 << 43)) != 0
+    m.set_mouse_tracking_bit(9, (bits & (1u64 << 11)) != 0)
+    m.set_mouse_tracking_bit(1000, (bits & (1u64 << 20)) != 0)
+    m.set_mouse_tracking_bit(1002, (bits & (1u64 << 21)) != 0)
+    m.set_mouse_tracking_bit(1003, (bits & (1u64 << 22)) != 0)
+    m.set_mouse_encoding_bit(1005, (bits & (1u64 << 24)) != 0)
+    m.set_mouse_encoding_bit(1006, (bits & (1u64 << 25)) != 0)
+    m.set_mouse_encoding_bit(1015, (bits & (1u64 << 27)) != 0)
+    m.set_mouse_encoding_bit(1016, (bits & (1u64 << 28)) != 0)
+}

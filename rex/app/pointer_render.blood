@@ -1,0 +1,15 @@
+namespace blood_rex
+
+
+/// A kernel text console has no pixel surface. Draw a contrasting cell over
+/// the current frame and restore its row when the pointer leaves.
+priv fn text_pointer(mut out: std.bytes.Bytes, mut w: Workspace) {
+    w.pointer.last_row = .None
+    if !w.pointer.visible { return }
+    let row = w.pointer.y.to_u64() / w.cell_height
+    let col = w.pointer.x.to_u64() / w.cell_width
+    position(mut out, row, col)
+    out.push_str(if held_button(w.pointer) is .Some(_) { "\x1b[0;30;46m" } else { "\x1b[0;30;47m" })
+    out.push_str("+\x1b[0m")
+    w.pointer.last_row = .Some(row)
+}

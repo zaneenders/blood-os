@@ -1,0 +1,104 @@
+namespace blood_rex
+
+priv fn pair() -> Workspace {
+    let w = Workspace {}
+    add_view(mut w, 1)
+    add_view(mut w, 2)
+    w
+}
+
+test "Super digits route text to independent windows and repeated selection reuses them" {
+    let w = pair()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"hi\x1b[50;9uhelp\x1b[51;9ushell\x1b[49;9u!", false, 1)
+    assert w.views.len() == 3
+    assert w.active == 0
+    assert (w.views[0].tx.to_str() ?? "") == "hi!"
+    assert (w.views[1].tx.to_str() ?? "") == "help"
+    assert (w.views[2].tx.to_str() ?? "") == "shell"
+}
+
+test "Super and legacy Meta work across split reads without leaking keys" {
+    let w = pair()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1b[5", false, 1)
+    input_bytes(mut k, mut w, b"7;9u", false, 2)
+    assert w.views[w.active].slot == 9
+    input_bytes(mut k, mut w, b"\x1b", false, 3)
+    input_bytes(mut k, mut w, b"2", false, 4)
+    assert w.views[w.active].slot == 2
+    for p in w.views { assert p.tx.len() == 0 }
+}
+
+test "Linux console function keys and control bytes go directly to the current application" {
+    let w = pair()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1b[[B\x022\x02q\x02?", false, 1)
+    assert w.active == 0
+    assert (w.views[0].tx.to_str() ?? "") == "\x1bOQ\x022\x02q\x02?"
+}
+
+test "view switching preserves the alternate screen, scrollback and application cursor mode" {
+    let w = pair()
+    let k = Keyboard {}
+    receive_bytes(mut w.views[0], b"shell\x1b[?1049h\x1b[?1h\x1b[Heditor", 1)
+    input_bytes(mut k, mut w, b"\x1b2\x1b[A\x1b1\x1b[A", false, 2)
+    assert (w.views[1].tx.to_str() ?? "") == "\x1b[A"
+    assert (w.views[0].tx.to_str() ?? "") == "\x1bOA"
+    assert w.views[0].term.row_text(0) == "editor"
+    receive_bytes(mut w.views[0], b"\x1b[?1049l", 3)
+    assert w.views[0].term.row_text(0) == "shell"
+}
+
+test "bracketed paste cannot switch windows" {
+    let w = pair()
+    let k = Keyboard {}
+    receive_bytes(mut w.views[0], b"\x1b[?2004h", 1)
+    input_bytes(mut k, mut w, b"\x1b[200~text\x1b2\x1b[50;9u\x1b[201~", false, 2)
+    assert !w.done && w.active == 0
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[200~text 2 [50;9u\x1b[201~"
+}
+
+test "exit retains numbered windows and closing the last one ends the workspace" {
+    let w = pair()
+    choose(mut w, 8)
+    remove_view(mut w, 0)
+    assert w.views[w.active].slot == 8
+    let i = w.active
+    remove_view(mut w, i)
+    assert w.views[w.active].slot == 2
+    remove_view(mut w, 0)
+    assert w.done
+}
+
+test "Kitty Meta, Alt, Command and modifyOtherKeys all select the same slots" {
+    let w = Workspace {}
+    let k = Keyboard {}
+    add_view(mut w, 1)
+    input_bytes(mut k, mut w, b"\x1b[50;33uA\x1b[51;3uB\x1b[49;9uC\x1b[27;9;50~D", false, 1)
+    assert w.views.len() == 3
+    assert w.active == 1
+    assert (w.views[0].tx.to_str() ?? "") == "C"
+    assert (w.views[1].tx.to_str() ?? "") == "AD"
+    assert (w.views[2].tx.to_str() ?? "") == "B"
+}
+
+test "Super+0 bar toggle ignores release and repeat and ordinary digits still type" {
+    let w = pair()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1b[48;9u\x1b[48;9:2u\x1b[48;9:3u123", false, 1)
+    assert !w.bar && w.resize
+    input_bytes(mut k, mut w, b"\x1b0", false, 2)
+    assert w.bar
+    assert (w.views[0].tx.to_str() ?? "") == "123"
+}
+
+test "a standalone Escape followed later by a digit stays with the editor" {
+    let w = pair()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1b", false, 1)
+    input_bytes(mut k, mut w, b"", false, 50_000_000)
+    input_bytes(mut k, mut w, b"2", false, 60_000_000)
+    assert w.active == 0
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b2"
+}

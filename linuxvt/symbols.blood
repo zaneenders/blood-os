@@ -1,0 +1,46 @@
+namespace linuxvt
+
+/// These symbols must also work with a plain console font.
+/// Draw in a 16 by 16 square, reflecting the Command key's loops by quadrant.
+priv fn symbol_ink(cp: u32, x: f64, y: f64) -> bool {
+    if cp == '⚡' {
+        if y < 9.25 && x >= 11.0 - y && x <= 11.0 - 0.3*y { return true }
+        return y > 6.75 && x >= 9.8 - 0.3*y && x <= 21.0 - y
+    }
+    let dx = std.f64.abs(x - 8.0)
+    if cp == '⌘' {
+        let dy = std.f64.abs(y - 8.0)
+        if dx < 5.0 && dy < 5.0 {
+            return std.f64.abs(dx - 2.8) < 0.8 || std.f64.abs(dy - 2.8) < 0.8
+        }
+        let r2 = (dx - 5.0)*(dx - 5.0) + (dy - 5.0)*(dy - 5.0)
+        return r2 >= 1.4*1.4 && r2 <= 3.0*3.0
+    }
+    // Leave the exclamation mark transparent so reverse video works too.
+    if dx > (y - 0.5)*0.55 || y > 15.0 { return false }
+    let stem = dx < 0.95 && y > 5.5 && y < 10.5
+    let dot = dx*dx + (y - 12.5)*(y - 12.5) < 1.0
+    !stem && !dot
+}
+
+pub fn draw_symbol(mut pixels: [u32], stride: u64, ch: u64, x: u64, y: u64, width: u64, cp: u32, fg: u32) {
+    let size = std.num.min(width, ch)
+    let left = x + (width - size) / 2
+    let top = y + (ch - size) / 2
+    if size == 0 || stride == 0 || left + size > stride || top + size > pixels.len / stride { return }
+    let step = 4.0 / size.to_f64()
+    for row in 0..size {
+        for col in 0..size {
+            let coverage = 0u32
+            for j in 0..4u64 {
+                for i in 0..4u64 {
+                    if symbol_ink(cp, ((4*col + i).to_f64() + 0.5)*step, ((4*row + j).to_f64() + 0.5)*step) {
+                        coverage += 16
+                    }
+                }
+            }
+            let at = (top + row)*stride + left + col
+            pixels[at] = blend(fg, pixels[at], (coverage*255 + 128)/256)
+        }
+    }
+}

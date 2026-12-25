@@ -1,0 +1,278 @@
+namespace blood_rex
+
+/// Use the corresponding US key position when only a logical code is available.
+priv fn key_position(code: u32) -> str {
+    if code >= 'a' && code <= 'z' { return "Key${std.text.upper(action_scalar(code))}" }
+    if code >= '0' && code <= '9' { return "Digit${action_scalar(code)}" }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 35 { return "F${code-terminal.KEY_F1+1}" }
+    if code == terminal.KEY_ENTER { return "Enter" }
+    if code == terminal.KEY_TAB { return "Tab" }
+    if code == terminal.KEY_ESCAPE { return "Escape" }
+    if code == terminal.KEY_BACKSPACE { return "Backspace" }
+    if code == terminal.KEY_LEFT { return "ArrowLeft" }
+    if code == terminal.KEY_RIGHT { return "ArrowRight" }
+    if code == terminal.KEY_UP { return "ArrowUp" }
+    if code == terminal.KEY_DOWN { return "ArrowDown" }
+    if code == terminal.KEY_INSERT { return "Insert" }
+    if code == terminal.KEY_DELETE { return "Delete" }
+    if code == terminal.KEY_HOME { return "Home" }
+    if code == terminal.KEY_END { return "End" }
+    if code == terminal.KEY_PAGE_UP { return "PageUp" }
+    if code == terminal.KEY_PAGE_DOWN { return "PageDown" }
+    match code {
+        ' ' => "Space", 39 => "Quote", ',' => "Comma", '-' => "Minus", '.' => "Period",
+        '/' => "Slash", ';' => "Semicolon", '=' => "Equal", '[' => "BracketLeft",
+        ']' => "BracketRight", 92 => "Backslash", 96 => "Backquote", _ => "",
+    }
+}
+
+priv fn action_scalar(code: u32) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let _ = bytes.push_scalar(code)
+    bytes.to_str() ?? ""
+}
+
+priv fn key_wire_name(position: str) -> str {
+    if position.is_empty() { return "unidentified" }
+    let name: str = ""
+    for cp in position.chars() {
+        if !name.is_empty() && ((cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9' &&
+            (position.starts_with("Digit") || position.starts_with("Numpad")))) {
+            name.push("_")
+        }
+        name.push(action_scalar(cp))
+    }
+    std.text.lower(name)
+}
+
+priv fn action_printable(code: u32) -> bool {
+    code >= 32 && (code < 127 || code >= 160) && (code < 0xe000 || code > 0xf8ff)
+}
+
+priv fn wire_mods(mods: u8) -> str {
+    let names = Vec.new<str>()
+    if (mods & terminal.MOD_SHIFT) != 0 { names.push("shift") }
+    if (mods & terminal.MOD_CTRL) != 0 { names.push("ctrl") }
+    if (mods & terminal.MOD_ALT) != 0 { names.push("alt") }
+    if (mods & (terminal.MOD_SUPER | KEYBOARD_META)) != 0 { names.push("super") }
+    std.text.join(names, "+")
+}
+
+priv fn unshifted_code(code: u32) -> u32 {
+    if code >= 'A' && code <= 'Z' { code + 32 } else { code }
+}
+
+priv fn forward_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin, prefix: Vec<str>) {
+    let basic = action_base(code, origin)
+    let name = key_wire_name(action_position(basic, origin))
+    let cp = if action_printable(basic) { basic } else { 0u32 }
+    let text = if cp == 0 || (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | KEYBOARD_META)) != 0 { "" }
+        else { action_typed(code, mods, shifted) }
+    let consumed = if !text.is_empty() && (mods & terminal.MOD_SHIFT) != 0 && text != action_scalar(basic) { "shift" } else { "" }
+    let key_mods = wire_mods(mods)
+    let event = if kind == terminal.KEY_REPEAT { "repeat" } else { "press" }
+    let key = "{\"key\":\"$name\",\"mods\":\"$key_mods\",\"consumed_mods\":\"$consumed\",\"text\":${quoted(text)},\"unshifted_codepoint\":$cp,\"composing\":false,\"action\":\"$event\"}"
+    let extra = if prefix.is_empty() { "" } else { ",\"prefix\":${std.json.encode(prefix)}" }
+    begin_server_action(mut w, "client.key", "\"key\":$key$extra")
+}
+
+priv struct ActionStroke {
+    priv key: str,
+    priv position: str,
+    priv block: str,
+    priv block_position: str,
+}
+
+priv fn action_stroke(code: u32, mods: u8, shifted: Option<u32>, origin: KeyOrigin) -> ActionStroke {
+    let basic = action_base(code, origin)
+    let position = action_position(basic, origin)
+    let key = if basic == ' ' { "space" } else if action_printable(basic) { action_scalar(basic) }
+        else {
+            let logical = key_position(basic)
+            if logical.starts_with("Arrow") { std.text.lower(logical[5..logical.len()]) } else { std.text.lower(logical) }
+        }
+    let prefix: str = ""
+    if (mods & terminal.MOD_CTRL) != 0 { prefix.push("ctrl+") }
+    if (mods & terminal.MOD_ALT) != 0 { prefix.push("alt+") }
+    let block = prefix.clone()
+    if (mods & terminal.MOD_SHIFT) != 0 { prefix.push("shift+") }
+    if (mods & (terminal.MOD_SUPER | KEYBOARD_META)) != 0 { prefix.push("cmd+"); block.push("super+") }
+    let typed = if code != ' ' && action_printable(code) { action_typed(code, mods, shifted) } else { key.clone() }
+    ActionStroke { key: "$prefix$key", position: "$prefix[$position]", block: "$block$typed",
+        block_position: "$block[$position]" }
+}
+
+priv enum ActionHit {
+    Unbound,
+    Blocked,
+    Exit,
+    Prefix { key: str, mode: str },
+    Bound(u64),
+}
+
+priv fn binding_hit(w: Workspace, stroke: ActionStroke, mode: str) -> ActionHit {
+    let depth = w.actions.prefix.len()
+    let creator = w.views[w.active].creator
+    for i in 0..w.actions.keys.bindings.len() {
+        let b = w.actions.keys.bindings[i]
+        if b.mode != mode || b.keys.len() <= depth { continue }
+        let key = b.keys[depth]
+        if !b.block_type.is_empty() {
+            if b.block_type != creator || (stroke.block != key && stroke.block_position != key) { continue }
+        } else if stroke.key != key && stroke.position != key { continue }
+        let same = for p in 0..depth {
+            if w.actions.prefix[p] != b.keys[p] { break false }
+        } else { true }
+        if !same { continue }
+        // Creator actions fall through when this is a different kind of block.
+        if b.block_type.is_empty() && b.creator_action && !b.action.starts_with("$creator.") { continue }
+        if b.keys.len() > depth + 1 { return .Prefix { key: key.clone(), mode: mode.clone() } }
+        if b.blocked { return .Blocked }
+        return .Bound(i)
+    }
+    .Unbound
+}
+
+priv fn tab_action(name: str) -> bool { name == "client.tab.next" || name == "client.tab.previous" }
+
+priv fn directory_action(name: str) -> bool {
+    name == "session.switch" || name == "session.new.on_host" ||
+        name == "client.sidebar.activity.toggle" || name == "client.sidebar.filter.focus"
+}
+
+priv fn desktop_default(w: Workspace, code: u32, mods: u8, origin: KeyOrigin) -> str {
+    if !w.embedded || w.actions.keys.loaded || (mods & (terminal.MOD_CTRL | terminal.MOD_SUPER | KEYBOARD_META)) == 0 {
+        return ""
+    }
+    let stroke = action_stroke(code, mods, .None, origin)
+    for (key, name) in desktop_bindings() {
+        if stroke.key == key && (!sidebar_focused(w) || tab_action(name) || directory_action(name)) { return name.clone() }
+    }
+    ""
+}
+
+priv fn action_hit(w: Workspace, code: u32, mods: u8, shifted: Option<u32>, origin: KeyOrigin) -> ActionHit {
+    if w.views.is_empty() || !w.sidebar.rename.id.is_empty() { return .Unbound }
+    // Search owns text. Keep direct modified tab shortcuts, but never
+    // resurrect a removed binding or forward an edit to a block or Lua.
+    let sidebar = sidebar_focused(w) && !default_palette(code, mods) && !default_rename(w, code, mods)
+    if sidebar && (mods == 0 || mods == terminal.MOD_SHIFT || !w.actions.prefix.is_empty()) { return .Unbound }
+    if w.actions.modes.is_empty() && w.actions.prefix.is_empty() &&
+        (w.actions.keys.bindings.is_empty() || (mods == 0 && !w.actions.keys.plain)) { return .Unbound }
+    let stroke = action_stroke(code, mods, shifted, origin)
+    if sidebar {
+        let .Bound(i) = binding_hit(w, stroke, "") else { return .Unbound }
+        let b = w.actions.keys.bindings[i]
+        if b.block_type.is_empty() && (tab_action(b.action) || (w.embedded && directory_action(b.action))) { return .Bound(i) }
+        return .Unbound
+    }
+    if !w.actions.prefix.is_empty() {
+        if code == terminal.KEY_ESCAPE { return .Blocked }
+        let found = binding_hit(w, stroke, w.actions.prefix_mode)
+        if found is .Unbound { return .Blocked }
+        return move found
+    }
+    let count = w.actions.modes.len()
+    for i in 0..count {
+        let name = w.actions.modes[count - 1 - i].name
+        let found = binding_hit(w, stroke, name)
+        if !(found is .Unbound) { return move found }
+        if code == terminal.KEY_ESCAPE && mods == 0 { return .Exit }
+        if w.actions.keys.exclusive.get(name) ?? false { return .Blocked }
+    }
+    binding_hit(w, stroke, "")
+}
+
+priv fn default_palette(code: u32, mods: u8) -> bool {
+    let m = mods & (255u8 - terminal.MOD_SHIFT)
+    (m == terminal.MOD_SUPER || m == KEYBOARD_META) && (code == 'p' || code == 'P')
+}
+
+priv fn default_rename(w: Workspace, code: u32, mods: u8) -> bool {
+    !w.embedded && (rename_shortcut(code, mods) || (mods == KEYBOARD_META && (code == 'r' || code == 'R')))
+}
+
+priv fn action_shortcut(w: Workspace, code: u32, mods: u8, origin: KeyOrigin = KeyOrigin {}) -> bool {
+    if !w.rex { return false }
+    if actions_open(w) { return code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE || default_palette(code, mods) }
+    if !w.actions.keys.loaded && (default_palette(code, mods) || default_rename(w, code, mods) ||
+        !desktop_default(w, code, mods, origin).is_empty()) { return true }
+    let hit = action_hit(w, code, mods, .None, origin)
+    if hit is .Bound(index) {
+        let name = w.actions.keys.bindings[index].action
+        return name != "client.key.forward" && !w.actions.keys.repeats.contains(name)
+    }
+    !(hit is .Unbound) || selection_shortcut(w, code, mods)
+}
+
+priv fn action_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin) -> bool {
+    if !w.rex { return false }
+    // Kitty repeats may arrive after a prompt has closed or a modifier has
+    // been released. In particular, a held Return must not enter the shell.
+    if kind == terminal.KEY_REPEAT && w.actions.repeat_guard == .Some(code) { return true }
+    if kind == terminal.KEY_PRESS { w.actions.repeat_guard = .None }
+    if actions_open(w) {
+        if code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE || (code == 's' && mods == terminal.MOD_CTRL) {
+            w.actions.repeat_guard = .Some(code)
+        }
+        if kind != terminal.KEY_RELEASE && w.actions.menu.reply.is_empty() { menu_key(mut w, code, mods, kind, shifted) }
+        return true
+    }
+    if kind == terminal.KEY_RELEASE { return true }
+    if w.actions.waiting {
+        defer_input(mut w.actions.deferred, .Key { code, mods, kind, shifted, origin })
+        return true
+    }
+    if !w.actions.keys.loaded {
+        let name = if default_palette(code, mods) { "client.palette" } else if default_rename(w, code, mods) { "session.rename" }
+            else { desktop_default(w, code, mods, origin) }
+        if !name.is_empty() {
+            w.actions.repeat_guard = .Some(code)
+            if kind == terminal.KEY_PRESS {
+                if sidebar_focused(w) && tab_action(name) { adjacent_tab(mut w, name == "client.tab.next") }
+                else { let _ = run_client_action(mut w, name, .Null, true) }
+            }
+            return true
+        }
+    }
+    let hit = action_hit(w, code, mods, shifted, origin)
+    let index = match hit {
+        .Unbound => return false,
+        .Exit => {
+            w.actions.repeat_guard = .Some(code)
+            return change_action_mode(mut w, "client.mode.exit", .Null)
+        },
+        .Blocked => { w.actions.repeat_guard = .Some(code); w.actions.prefix.clear(); return true },
+        .Prefix { key, mode } => {
+            if kind == terminal.KEY_PRESS {
+                w.actions.repeat_guard = .Some(code)
+                w.actions.prefix.push(key.clone())
+                w.actions.prefix_mode = mode.clone()
+                let sequence = std.text.join(w.actions.prefix, " ")
+                action_notice(mut w, "Keys  $sequence ...")
+            }
+            return true
+        },
+        .Bound(i) => i,
+    }
+    let b = w.actions.keys.bindings[index]
+    let name = b.action.clone()
+    let args = b.args.clone()
+    let forward = name == "client.key.forward" || !b.block_type.is_empty()
+    if !forward && !w.actions.keys.repeats.contains(name) {
+        if kind == terminal.KEY_REPEAT { return true }
+        w.actions.repeat_guard = .Some(code)
+    }
+    let prefix = std.mem.take(mut w.actions.prefix)
+    let depth = w.actions.modes.len()
+    if depth > 0 && w.actions.modes[depth-1].once && !name.starts_with("client.mode.exit") {
+        let _ = w.actions.modes.pop() ?? ActiveMode { name: "" }
+    }
+    if forward { forward_key(mut w, code, mods, kind, shifted, origin, prefix); return true }
+    if sidebar_focused(w) && tab_action(name) { adjacent_tab(mut w, name == "client.tab.next"); return true }
+    let server = for item in w.actions.keys.server { if item.id == name { break true } } else { false }
+    if server { server_action(mut w, name, args, "key") }
+    else if !run_client_action(mut w, name, args, true) { action_notice(mut w, "Action unavailable") }
+    true
+}
+

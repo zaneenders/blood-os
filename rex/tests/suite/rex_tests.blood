@@ -1,0 +1,351 @@
+/// Exercise the actual Rex transport against a disposable server. The only
+/// address passed to the test clients belongs to this temporary directory.
+namespace blood_rex_pty
+
+priv fn wait_file(path: str) needs { std.sys.Fs, std.sys.SleepSys } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + TIMEOUT_NS
+    while !std.sys.Fs.exists(path)? {
+        if std.perf.now_ns() > deadline { fail std.sys.io(.TimedOut, path) }
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+}
+
+test "new local Rex sessions, tabs and splits prefer the installed Blood Shell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        with_home(|home: str| {
+            let root = std.sys.Fs.resolve(".")?
+            std.sys.Fs.make_dir_all("$home/.local/bin")?
+            std.sys.Fs.symlink("$root/bin/bsh", "$home/.local/bin/bsh")?
+            with_server(home, |socket: str| {
+                let d = start(home, ["--new", "-s", "blood", home.clone()],
+                    Options { socket: socket.clone(), term: "xterm-256color" })?
+                defer stop(move d)
+                d.expect("bsh>")?
+                d.send("echo $$SHELL > first\r")?
+                wait_file("$home/first")?
+                d.expect("bsh>")?
+                d.send(b"\x1b[116;9uecho \x24SHELL > tab\r")?
+                wait_file("$home/tab")?
+                d.expect("bsh>")?
+                d.send(b"\x1b[101;9uecho \x24SHELL > split\r")?
+                wait_file("$home/split")?
+                d.expect("bsh>")?
+                for file in ["first", "tab", "split"] {
+                    assert std.sys.Fs.read_text("$home/$file")? == "$home/.local/bin/bsh\n"
+                }
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+test "full-screen text sessions track Codex progress through a real Rex stream" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            with_server(home, |socket: str| {
+                let d = start(home, ["--new", "-s", "status", home.clone()],
+                    Options { socket: socket.clone(), term: "xterm-256color" })?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                for (state, text) in [("working", "working"), ("blocked:kind=question", "question"),
+                    ("done", "done"), ("idle", "idle")] {
+                    d.send("printf '\\033]7501;state=$state:app=codex\\007'\r")?
+                    d.expect("Codex $text  status")?
+                }
+                d.send(b"\x1b[47;9u")?
+                d.expect("SESSIONS")?
+                d.expect("Codex idle  here")?
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+priv fn stop_server(move server: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+    let sent = try { server.signal(.Terminate)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    while sent && server.try_wait() is .None && std.perf.now_ns() < deadline {
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+    let _ = pty.Pty.kill_and_close(move server)
+}
+
+priv fn with_server(home: str, body: |str| -> () from { body } fails E)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, std.os.Libc, pty.PtySys }
+    fails { std.sys.IoError, E }
+{
+    with_blocks(home, false, body)?
+}
+
+priv fn with_blocks(home: str, files: bool, body: |str| -> () from { body } fails E)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, std.os.Libc, pty.PtySys }
+    fails { std.sys.IoError, E }
+{
+    let exe = std.sys.which("rex", .BinaryOnly) ?? fail std.sys.io(.NotFound, "rex")
+    let socket = "$home/rex.sock"
+    std.sys.write_text("$home/.bash_profile", "PS1='REX_READY> '\n")?
+    std.sys.write_text("$home/.bashrc", "PS1='REX_READY> '\n")?
+    let args: Vec<str> = ["server", "run", "--listen", "unix://$socket", "--state-dir", "$home/state",
+        "--restore=false", "--log-level=error"]
+    if !files { args.push("--no-fs") }
+    let env: Vec<(str, str)> = [
+        ("HOME", home.clone()), ("XDG_RUNTIME_DIR", home.clone()), ("LANG", "C.UTF-8"),
+        ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("SHELL", "/bin/bash"),
+    ]
+    let server = pty.Pty.spawn(exe, args.view_of(), pty.SpawnOptions { env: .Clear(move env), cwd: home.clone() })?
+    defer stop_server(move server)
+    try { wait_file(socket)? } catch {
+        std.sys.IoError { kind, path } => {
+            let log = std.bytes.Bytes.new()
+            let _ = server.read_within(mut log, std.time.millis(100)) ?? 0
+            std.sys.Stdio.eprintln(std.text.from_utf8_lossy(log.view_of()))
+            fail std.sys.io(kind, path)
+        },
+    }
+    body(socket)?
+}
+
+test "Rex on a private socket restores scrollback, resizes, switches shells and detaches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        try { with_home(|home: str| {
+            let root = std.sys.Fs.resolve(".")?
+            let _ = std.sys.Fs.copy_file("$root/bin/blood-rex-probe", "$home/probe")?
+            let _ = std.sys.Fs.copy_file("$root/bin/blood-rex", "$home/client")?
+            with_server(home, |socket: str| {
+                exercise_rex(home, Options { term: "xterm-256color", socket: socket.clone() })?
+            })?
+        })? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Rex test failed on '$path' ($kind)")
+                fail std.sys.io(kind, path)
+            },
+            _ => ?,
+        }
+    }
+}
+
+priv fn exercise_rex(home: str, opts: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    {
+        let d = start(home, ["--list"], opts)?
+        defer stop(move d)
+        d.finish(.Exited(0))?
+        assert d.has(b"No Rex sessions")
+    }
+    {
+        let d = start(home, ["--new", "--session", "blood-rex"], opts)?
+        defer stop(move d)
+        d.expect("Ctrl+] detach")?
+        d.expect("REX_READY>")?
+        // A recursive attach must be rejected before even opening the TTY.
+        d.send(b"./client --socket \"\x24PWD/rex.sock\" -s blood-rex </dev/null\r")?
+        d.expect("Already inside this Rex session")?
+        d.send(b"./client --socket \"\x24PWD/rex.sock\" -s blood-rex\r")?
+        d.expect("Already inside this Rex session")?
+        d.send(b"printf 'rex-line-%03d\\n' {1..70}; stty size\r")?
+        d.expect("rex-line-070")?
+        d.expect("23 90")?
+        d.send(b"\x1d")?
+        d.finish(.Exited(0))?
+    }
+    {
+        let d = start(home, ["ls"], opts)?
+        defer stop(move d)
+        d.finish(.Exited(0))?
+        assert d.has(b"session:") && d.has(b"\"blood-rex\"")
+    }
+    {
+        let d = start(home, ["-s", "blood-rex"], opts)?
+        defer stop(move d)
+        d.expect("rex-line-070")?
+        d.send(b"\x1b[5;2~")?
+        d.expect("History +23")?
+        d.expect("rex-line-040")?
+        d.send(b"\x1b")?
+        d.expect("rex-line-070")?
+        d.child.resize(pty.WinSize.new(31, 100))?
+        d.expect("\x1b[31;1H")?
+        d.send(b"stty size\r")?
+        d.expect("30 100")?
+        d.send(b"\x1b2")?
+        d.expect(" 2 ")?
+        d.expect("REX_READY>")?
+        d.send(b"printf 'second-%d\\n' 1234\r")?
+        d.expect("second-1234")?
+        d.send(b"\x1b1")?
+        d.expect("rex-line-070")?
+        assert !d.has(b"second-1234")
+        d.send(b"\x1b2exit\r")?
+        d.expect("rex-line-070")?
+        d.send(b"BLOOD_REX_TEST_PROBE=1 ./probe rex-mouse\r")?
+        d.expect("WAIT_REX_MOUSE")?
+        d.send(b"\x1d")?
+        d.finish(.Exited(0))?
+    }
+    {
+        let d = start(home, ["--session=blood-rex"], opts)?
+        defer stop(move d)
+        d.expect("WAIT_REX_MOUSE")?
+        d.child.resize(pty.WinSize.new(31, 100))?
+        d.expect("\x1b[31;1H")?
+        d.send(b"\x1b[<0;99;1M")?
+        d.expect("REX_MOUSE_OK")?
+        d.send(b"\x1b[100;9u")?
+        d.finish(.Exited(0))?
+    }
+    {
+        let d = start(home, ["--new", "--session", "fresh"], opts)?
+        defer stop(move d)
+        d.expect("fresh")?
+        d.expect("REX_READY>")?
+        d.send(b"printf 'new-session-%d\\n' 99\r")?
+        d.expect("new-session-99")?
+        d.send(b"exit\r")?
+        d.finish(.Exited(0))?
+    }
+    {
+        let d = start(home, ["-s", "missing"], opts)?
+        defer stop(move d)
+        d.finish(.Exited(1))?
+        assert d.has(b"No matching Rex session")
+    }
+}
+
+test "split, focus, window close, last pane undo and detach route a single read to the intended shell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            with_server(home, |socket: str| {
+                let opts = Options { socket: socket.clone(), term: "xterm-256color" }
+                let d = start(home, ["--new", "-s", "split-batch"], opts)?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                d.send(b"mkdir 'sub dir'; cd 'sub dir'; v=left; printf 'initial-%s\\n' \x24v\r")?
+                d.expect("initial-left")?
+                // Super+E and a command in one packet must start on the right.
+                d.send(b"\x1b[101;9uv=right; printf 'split-%s\\n' \x24v; [[ \x24PWD = */'sub dir' ]] && printf 'cwd-%d\\n' 89\r")?
+                d.expect("split-right")?
+                d.expect("cwd-89")?
+                d.send(b"\x1b[91;11uprintf 'focus-%s\\n' \x24v\r")?
+                d.expect("focus-left")?
+                d.send(b"\x1b[119;9u")?
+                d.expect("Close this pane?")?
+                d.send(b"\r")?
+                d.expect("Super+Shift+T")?
+                d.send(b"printf 'survived-%s\\n' \x24v\r")?
+                d.expect("survived-right")?
+                d.send(b"\x1b[119;10u")?
+                d.expect("Close tab and all its panes?")?
+                d.send(b"\r")?
+                d.expect("Last pane closed")?
+                d.send(b"\x1b[116;10u")?
+                d.expect("Reopened")?
+                d.send(b"printf 'undo-%s\\n' \x24v\r")?
+                d.expect("undo-right")?
+                d.send(b"\x1b[101;9ukept-through-detach\x1d")?
+                d.finish(.Exited(0))?
+                let resumed = start(home, ["-s", "split-batch"], opts)?
+                defer stop(move resumed)
+                resumed.expect("kept-through-detach")?
+                resumed.send(b"\x1d")?
+                resumed.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+test "opening a tab, typing and detaching in one read preserves the new shell and input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            with_server(home, |socket: str| {
+                let opts = Options { socket: socket.clone(), term: "xterm-256color" }
+                let d = start(home, ["--new", "-s", "batch"], opts)?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                d.send(b"this_tab=first\r")?
+                d.expect("REX_READY>")?
+                d.send(b"\x1b[50;9uqueued-text\x1d")?
+                d.finish(.Exited(0))?
+                let resumed = start(home, ["-s", "batch"], opts)?
+                defer stop(move resumed)
+                resumed.expect(" 2 ")?
+                resumed.expect("queued-text")?
+                // A redraw from tab two may still arrive after the switch. Verify
+                // which shell executes input, then check the unfinished line again.
+                resumed.send(b"\x1b[49;9uprintf 'focus-%s\\n' \"\x24this_tab\"\r")?
+                resumed.expect("focus-first")?
+                resumed.send(b"\x1b[50;9u")?
+                resumed.expect("queued-text")?
+                resumed.send(b"\x1d")?
+                resumed.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+test "a new tab uses all rows when the bar is hidden in the same read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            with_server(home, |socket: str| {
+                let d = start(home, [], Options { socket: socket.clone(), term: "xterm-256color" })?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                d.send(b"\x1b[50;9u\x1b[48;9u")?
+                d.expect("REX_READY>")?
+                let lines = std.bytes.Bytes.new()
+                for i in 0..24u64 { lines.push_byte('\r') }
+                d.send(lines.view_of())?
+                d.expect("\x1b[24;1H\x1b[0mREX_READY>")?
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+test "a missing local server does not create a local shell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let d = start(home, [], Options { socket: "$home/absent.sock" })?
+            defer stop(move d)
+            d.finish(.Exited(1))?
+            assert d.has(b"Could not connect to the local Rex server") && !d.has(PROMPT)
+        })?
+    }
+}
+
+test "a preview browser opens a viewer in another tab and returns to the shell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            with_blocks(home, true, |socket: str| {
+                let cmd = std.sys.command("rex")
+                cmd.args = ["--autostart=false", "--server=unix://$socket", "block", "types", "--json"]
+                let catalog = std.sys.Process.run_status(cmd)?
+                assert catalog.status is .Code { code: 0 }
+                // Older servers offer no browser.
+                if !catalog.stdout.contains("com.superlogical.fs.browser") { return }
+                std.sys.Fs.make_dir_all("$home/files")?
+                std.sys.write_text("$home/files/notes.txt", "blood-viewer-example\n")?
+                let d = start(home, ["--new", "-s", "browse", "$home/files"],
+                    Options { socket: socket.clone(), term: "xterm-256color" })?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                d.send(b"\x1b[47;9u")?
+                d.expect("File browser")?
+                d.send(b"\x1b[B\r")?
+                d.expect("notes.txt")?
+                d.send(b"\r")?
+                d.expect("blood-viewer-example")?
+                d.send(b"\x1b1")?
+                d.expect("REX_READY>")?
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}

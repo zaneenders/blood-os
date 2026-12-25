@@ -1,0 +1,142 @@
+/// Linux 64-bit msghdr / iovec / cmsghdr. The server uses the kernel's
+/// SCM_RIGHTS transport directly. One scratch block serves every peer.
+namespace wayland
+
+@repr(C)
+@derive(Copy)
+priv struct Message {
+    priv name: u64 = 0, priv name_len_and_pad: u64 = 0,
+    priv iov: u64, priv count: u64 = 1,
+    priv control: u64, priv size: u64,
+    priv flags: i32 = 0, priv pad: i32 = 0,
+}
+
+pub extern service Linux {
+    priv fn compare(@ptr a: [u32], @ptr b: [u32], n: u64) -> i32 = "memcmp";
+    priv fn pair(domain: i32, kind: i32, protocol: i32, @ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "socketpair";
+    priv fn pwrite(fd: i32, @ptr pixels: [u32], n: u64, off: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    priv fn recv(fd: i32, mut msg: Message, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    priv fn send(fd: i32, msg: Message, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    priv fn file(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create";
+    priv fn alloc(n: u64, size: u64) -> u64 = "calloc";
+    priv fn release(ptr: u64) = "free";
+    priv fn load(@ptr mut dest: [u8], ptr: u64, n: u64) -> u64 = "memcpy";
+    priv fn store(ptr: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    priv fn pread(fd: i32, @ptr mut pixels: [u32], n: u64, off: i64) -> i64 fails { std.os.Errno } = "pread";
+}
+
+priv const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+priv const MSG_DONTWAIT: i32 = 0x40
+priv const MSG_CTRUNC: i32 = 8
+priv const SCM_RIGHTS: u32 = 1
+priv const CHUNK: u64 = 16384
+priv const CONTROL: u64 = 272
+priv const PAYLOAD: u64 = CONTROL + 16
+
+priv fn drop_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn scratch() -> u64 needs { Linux } fails { std.os.Errno } {
+    let p = Linux.alloc(1, PAYLOAD+CHUNK)
+    if p == 0 { fail std.os.Errno { code: 12 } }
+    p
+}
+
+priv fn message(p: u64, len: u64, control: u64) -> Message needs { Linux } {
+    let iov = std.bytes.Bytes.with_capacity(16)
+    iov.push_u64_le(p+PAYLOAD)
+    iov.push_u64_le(len)
+    let _ = Linux.store(p, iov.view_of(), 16)
+    Message { iov: p, control: p+16, size: control }
+}
+
+priv fn receive(mut s: Stream, p: u64) -> bool needs { Linux, std.os.Libc } fails { Invalid } {
+    let msg = message(p, CHUNK, CONTROL)
+    // MSG_CMSG_CLOEXEC keeps received files out of unrelated children.
+    let n = try { Linux.recv(s.fd, mut msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+            fail lost("receive failed")
+        },
+    }
+    if n <= 0 { fail lost("disconnected") }
+    if msg.size > 0 {
+        if msg.size > CONTROL { fail bad("oversize ancillary data") }
+        let c = [0u8; 272]
+        let _ = Linux.load(mut c, p+16, msg.size)
+        let at = 0u64
+        while at + 16 <= msg.size {
+            let len = std.bytes.load_u64_le(c, at)
+            if len < 16 || len > msg.size-at { fail bad("invalid ancillary length") }
+            if std.bytes.load_u32_le(c, at+8) == std.os.SOL_SOCKET.to_u32() && std.bytes.load_u32_le(c, at+12) == SCM_RIGHTS {
+                for i in 0..((len-16)/4) { s.rights.push(std.bytes.load_i32_le(c, at+16+i*4)) }
+            }
+            at += (len+7)/8*8
+        }
+    }
+    if (msg.flags & MSG_CTRUNC) != 0 || s.rights.len() > 64 { fail bad("too many descriptors") }
+    let old = s.rx.len()
+    if old + n.to_u64() > 131072 { fail bad("receive backlog") }
+    s.rx.resize(old+n.to_u64(), 0)
+    let _ = Linux.load(mut s.rx.slice_mut(old, old+n.to_u64()), p+PAYLOAD, n.to_u64())
+    true
+}
+
+// A stream owns a nonblocking socket. Give the handle back on every
+// return, including EAGAIN, so ordinary events can use the queued bytes
+// directly. Only SCM_RIGHTS needs the extra sendmsg buffers.
+priv fn send_bytes(raw: i32, bytes: [u8]) -> i64 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.os.send(fd, bytes)?.to_i64()
+}
+
+priv fn send_pending(mut s: Stream, p: u64, keymap: i32) needs { Linux, std.os.Libc } fails { Invalid } {
+    if s.overflow { fail bad("event backlog") }
+    while !s.tx.is_empty() {
+        let n = std.num.min(CHUNK, s.tx.len())
+        let with_fd = s.head < s.transfers.len() && s.transfers[s.head].start == s.sent
+        let next = s.head + (if with_fd { 1u64 } else { 0u64 })
+        if next < s.transfers.len() { n = std.num.min(n, s.transfers[next].start - s.sent) }
+        let sent: i64 = try {
+            if with_fd {
+                let msg = message(p, n, 24)
+                let c = std.bytes.Bytes.new()
+                c.push_u64_le(20)
+                let fd = s.transfers[s.head].fd
+                let source = if fd < 0 { keymap } else { fd }
+                put_words(mut c, [std.os.SOL_SOCKET.to_u32(), SCM_RIGHTS, source.to_u32(), 0])
+                let _ = Linux.store(p+16, c.view_of(), 24)
+                let _ = Linux.store(p+PAYLOAD, s.tx.view_of(), n)
+                Linux.send(s.fd, msg, MSG_DONTWAIT | std.os.MSG_NOSIGNAL)?
+            } else {
+                send_bytes(s.fd, s.tx.view_of()[0..n])?
+            }
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return }
+                fail lost("send failed")
+            },
+        }
+        if sent == 0 { fail lost("send closed") }
+        if with_fd {
+            drop_fd(s.transfers[s.head].fd)
+            s.head += 1
+            if s.head == s.transfers.len() { s.head = 0; s.transfers.clear() }
+            else if s.head >= 128 {
+                s.transfers = s.transfers.slice(s.head, s.transfers.len())
+                s.head = 0
+            }
+        }
+        s.sent += sent.to_u64()
+        s.tx.consume(sent.to_u64())
+    }
+    s.sent = 0
+}
+
+priv fn close_stream(move s: Stream) needs { std.os.Libc } {
+    for i in s.head..s.transfers.len() { drop_fd(s.transfers[i].fd) }
+    for fd in s.rights { drop_fd(fd) }
+    drop_fd(s.fd)
+}

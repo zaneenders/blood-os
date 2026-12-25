@@ -1,0 +1,116 @@
+namespace desktop
+
+@derive(Copy)
+priv enum CaptureFile { Screenshot, Recording }
+
+priv fn create_capture(home: str, stamp: str, kind: CaptureFile) -> (std.os.Fd, str, str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if !home.starts_with("/") || stamp.is_empty() { fail std.sys.io(.Invalid, "capture") }
+    let (dir, ext) = match kind {
+        .Screenshot => ("$home/Pictures/Screenshots", "png"),
+        .Recording => ("$home/Videos/Recordings", "mov"),
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    // Exclusive creation also protects captures from other desktop sessions.
+    for n in 0..1000u64 {
+        let name = if n == 0 { "$stamp.$ext" } else { "$stamp-$n.$ext" }
+        let path = "$dir/$name"
+        let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            _ => ?,
+        }
+        return (move fd, path, name)
+    }
+    fail std.sys.io(.Exists, dir)
+}
+
+priv fn save_screenshot(frame: Canvas, home: str, stamp: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, image.Error }
+{
+    let bytes = png(frame)?
+    let (fd, path, name) = create_capture(home, stamp, .Screenshot)?
+    write_png(move fd, path, bytes.view_of())?
+    name
+}
+
+priv fn finish_recording(move movie: Option<Movie>) needs { std.sys.Fs } {
+    if (move movie) is .Some(active) { let _ = close_movie(move active, std.perf.now_ns(), true) }
+}
+
+priv fn capture_notice(mut w: Workspace, text: str) {
+    w.capture = .Idle
+    w.capture_notice = text.clone()
+    w.notice_until = std.perf.now_ns() + 2_000_000_000
+    w.redraw = true
+}
+
+priv fn record_frame(mut w: Workspace, mut frame: Canvas, mut movie: Option<Movie>, now: u64)
+    needs { Display, std.sys.Env, std.sys.Fs, WallClock }
+{
+    let active = if (move movie) is .Some(current) { move current }
+    else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let stamp = local_timestamp(c"%Y-%m-%d_%H-%M-%S", w.status.zone)
+        try { start_movie(frame, home, stamp, now)? } catch {
+            std.sys.IoError { .. } => {
+                movie = .None
+                capture_notice(mut w, "Could not start recording")
+                return
+            },
+        }
+    }
+    active.dirty = active.dirty || w.redraw || (w.native_desktop && w.pointer_dirty)
+    if active.dirty && now >= active.next {
+        // A cached frame may still carry the live timer. Keep it out of the movie.
+        if !w.redraw { desktop_bar(mut frame, w, false) }
+        paint_pointer(mut frame, w)
+        let result = try movie_frame(mut active, frame, now)
+        restore_pointer(mut frame, w)
+        if result.is_err() {
+            movie = .None
+            capture_notice(mut w, close_movie(move active, now, false))
+            return
+        }
+        if !w.redraw { desktop_bar(mut frame, w, true) }
+    }
+    let elapsed = (now - active.started)/1_000_000_000
+    if elapsed != w.elapsed { w.elapsed = elapsed; w.redraw = true }
+    movie = .Some(move active)
+}
+
+priv fn update_frame(mut w: Workspace, mut frame: Canvas, wall: Canvas, mut movie: Option<Movie>)
+    needs { Display, std.sys.Env, std.sys.Fs, WallClock }
+{
+    let now = std.perf.now_ns()
+    update_zone(mut w)
+    refresh_status(mut w, now)
+    if w.notice_until != 0 && now >= w.notice_until {
+        w.notice_until = 0
+        w.redraw = true
+    }
+    frame.rex_damage = .None
+    if w.redraw { compose(mut frame, wall, w, true) }
+    if w.redraw && w.launcher.open { draw_launcher(mut frame, w) }
+    if w.capture == .Recording {
+        record_frame(mut w, mut frame, mut movie, now)
+    } else if std.mem.replace(mut movie, .None) is .Some(active) {
+        capture_notice(mut w, close_movie(move active, now, true))
+    }
+    if !w.redraw { return }
+    if w.capture == .Toolbar { draw_capture_toolbar(mut frame, w) }
+    if w.capture == .Screenshot {
+        // Capture before the notice, including the native software pointer.
+        paint_pointer(mut frame, w)
+        let notice = try {
+            let name = save_screenshot(frame, std.sys.Env.var("HOME") ?? "", local_timestamp(c"%Y-%m-%d_%H-%M-%S", w.status.zone))?
+            "Saved $name"
+        } catch {
+            std.sys.IoError { .. } => "Could not save screenshot",
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => "Could not encode screenshot",
+        }
+        restore_pointer(mut frame, w)
+        capture_notice(mut w, notice)
+    }
+    if w.notice_until != 0 || w.capture == .Recording { desktop_bar(mut frame, w, true) }
+}

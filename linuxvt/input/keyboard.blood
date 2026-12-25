@@ -1,0 +1,187 @@
+/// Foreground Linux VT keyboard and independent crash guard.
+namespace vtinput
+
+pub fn Keyboard.new() -> Keyboard { Keyboard {} }
+
+// Linux UAPI, linux/kd.h and linux/vt.h.
+priv const KDGETMODE: u64 = 0x4b3b
+priv const KD_TEXT: u64 = 0
+priv const KDGKBMODE: u64 = 0x4b44
+priv const KDSKBMODE: u64 = 0x4b45
+priv const KDGKBENT: u64 = 0x4b46
+priv const KDGKBLED: u64 = 0x4b64
+priv const KDSKBLED: u64 = 0x4b65
+priv const K_XLATE: u64 = 1
+priv const K_MEDIUMRAW: u64 = 2
+priv const K_UNICODE: u64 = 3
+priv const K_OFF: u64 = 4
+priv const VT_ACTIVATE: u64 = 0x5606
+
+pub extern service Tty {
+    fn foreground(fd: i32) -> i32 = "tcgetpgrp";
+    fn group() -> i32 = "getpgrp";
+    fn query(fd: i32, request: u64, ...mut arg: u64) -> i32 = "ioctl";
+    fn set(fd: i32, request: u64, ...arg: u64) -> i32 = "ioctl";
+    fn keyboard(fd: i32, request: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    fn attributes(fd: i32, @ptr mut attrs: [u32]) -> i32 = "tcgetattr";
+    fn apply(fd: i32, when: i32, @ptr attrs: [u32]) -> i32 = "tcsetattr";
+    fn fill(mut set: std.sys.SigSet) -> i32 = "sigfillset";
+    fn block(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "sigprocmask";
+    fn restore(how: i32, set: std.sys.SigSet, old: u64) -> i32 = "sigprocmask";
+    fn wait_signal(set: std.sys.SigSet, info: u64, @ptr timeout: [i64]) -> i32 = "sigtimedwait";
+    fn action(signal: i32, action: std.os.LinuxSigaction, mut old: std.os.LinuxSigaction) -> i32 = "sigaction";
+    fn reset(signal: i32, action: std.os.LinuxSigaction, old: u64) -> i32 = "sigaction";
+    fn pipe(mut pair: std.sys.PipePair, flags: i32) -> i32 = "pipe2";
+    fn close(fd: i32) -> i32 = "close";
+    fn fork() -> i32 = "fork";
+    fn set_group(pid: i32, group: i32) -> i32 = "setpgid";
+    fn wait(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn exit(status: i32) = "_exit";
+    fn journal(priority: i32, format: std.ffi.CStr, ...message: std.ffi.CStr) -> i32 = "sd_journal_print";
+}
+
+pub struct Keyboard {
+    priv mode: u64 = 0, priv tty: [u32; 32] = [0u32; 32],
+    priv stop: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0
+    },
+    priv channel: i32 = -1, priv guard: i32 = -1,
+}
+
+priv fn prepare_keys(mut k: Keyboard, mut layout: [u16]) -> i32 needs { Tty } {
+    if k.channel >= 0 { return -1 }
+    // Commit the saved mode only after a complete, supported layout was read.
+    k.mode = 0
+    let mode = 0u64
+    let screen = 0u64
+    let leds = 0u64
+    if layout.len != 512 || Tty.foreground(0) != Tty.group() ||
+        Tty.query(0, KDGETMODE, mut screen) != 0 || screen != KD_TEXT ||
+        Tty.query(0, KDGKBMODE, mut mode) != 0 || (mode != K_XLATE && mode != K_UNICODE) ||
+        Tty.query(0, KDGKBLED, mut leds) != 0 || Tty.attributes(0, mut k.tty) != 0 { return -1 }
+    for i in 0..512u64 {
+        // kbentry is a table byte, an index byte and a little-endian u16.
+        let entry = (i / 128) | ((i % 128) << 8)
+        if Tty.query(0, KDGKBENT, mut entry) != 0 { return -1 }
+        let value = (entry >> 16).to_u16()
+        let kind = value >> 8
+        if kind == 4 || kind == 13 { return -1 } // Requires the kernel compose engine.
+        layout[i] = value
+    }
+    k.mode = mode
+    leds.to_i32()
+}
+
+priv fn keyboard_mode(mode: u64) -> bool needs { Tty } {
+    loop {
+        let result = try { Tty.keyboard(0, KDSKBMODE, mode)? } catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false },
+        }
+        return result == 0
+    }
+}
+
+/// Child process only. No console mutex or application event loop after fork.
+/// A byte means a clean shutdown. EOF means the parent needs recovery.
+priv fn needs_recovery(fd: i32) -> bool needs { std.os.Libc } {
+    let byte = [0u8; 1]
+    loop {
+        let n = try { std.os.Libc.read(fd, mut byte)? } catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; -1i64 },
+        }
+        return n != 1
+    }
+}
+
+pub fn Keyboard.restore(k: Keyboard) -> i32 needs { Tty } {
+    let current = 0u64
+    let ok = Tty.query(0, KDGKBMODE, mut current) == 0 &&
+        ((current != K_MEDIUMRAW && current != K_OFF) || keyboard_mode(k.mode))
+    let restored = Tty.apply(0, 0, k.tty) == 0
+    if ok && restored { 0 } else { 1 }
+}
+
+priv fn finish_guard(mut k: Keyboard, normal: bool) -> bool needs { Tty, std.os.Libc } {
+    if normal {
+        loop {
+            let _ = try { std.os.Libc.write(k.channel, b"\x01")? } catch {
+                std.os.Errno { code } => { if code == std.os.EINTR { continue }; -1i64 },
+            }
+            break
+        }
+    }
+    let _ = Tty.close(k.channel)
+    k.channel = -1
+    let pid = k.guard
+    k.guard = -1
+    if pid <= 0 { return false }
+    let status = 0i32
+    loop {
+        let got = try { Tty.wait(pid, mut status, 0)? } catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false },
+        }
+        return got == pid && status == 0
+    }
+}
+
+/// Only the forked guard receives Recover. The display owner can restore
+/// its scanout before restoring the keyboard and exiting the child.
+@derive(Copy)
+pub enum KeyStart { Ready, Failed, Recover }
+
+pub fn Keyboard.start(mut k: Keyboard) -> KeyStart needs { Tty, std.os.Libc } {
+    let current = [0u32; 32]
+    // c_lflag must have ISIG, ICANON and ECHO cleared by the host.
+    if k.channel >= 0 || (k.mode != K_XLATE && k.mode != K_UNICODE) || Tty.foreground(0) != Tty.group() ||
+        Tty.attributes(0, mut current) != 0 || (current[3] & 0x0b) != 0 { return .Failed }
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if Tty.pipe(mut pair, std.os.O_CLOEXEC) != 0 { return .Failed }
+    let all = std.sys.SigSet { words: [0u64; 16] }
+    let prior = std.sys.SigSet { words: [0u64; 16] }
+    if Tty.fill(mut all) != 0 || Tty.block(std.sys.SIG_BLOCK, all, mut prior) != 0 {
+        let _ = Tty.close(pair.read)
+        let _ = Tty.close(pair.write)
+        return .Failed
+    }
+    k.guard = Tty.fork()
+    if k.guard == 0 {
+        let _ = Tty.close(pair.write)
+        if needs_recovery(pair.read) { return .Recover }
+        Tty.exit(0)
+        return .Failed
+    }
+    defer { let _ = Tty.restore(std.sys.SIG_SETMASK, prior, 0) }
+    let _ = Tty.close(pair.read)
+    k.channel = pair.write
+    // Ctrl+Z belongs to the inner PTY while we own the console.
+    let ignore = std.os.LinuxSigaction {
+        handler: std.os.SIG_IGN, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0
+    }
+    let armed = k.guard > 0 && Tty.set_group(k.guard, k.guard) == 0 &&
+        Tty.action(std.os.SIGTSTP, ignore, mut k.stop) == 0
+    if armed && keyboard_mode(K_MEDIUMRAW) { return .Ready }
+    if armed { let _ = Tty.reset(std.os.SIGTSTP, k.stop, 0) }
+    let running = k.guard > 0
+    let _ = finish_guard(mut k, running)
+    .Failed
+}
+
+pub fn Keyboard.leave(mut k: Keyboard) -> bool needs { Tty, std.os.Libc } {
+    if k.channel < 0 { return true }
+    let ok = keyboard_mode(k.mode)
+    let recovered = finish_guard(mut k, ok)
+    let _ = Tty.reset(std.os.SIGTSTP, k.stop, 0)
+    ok || recovered
+}
+
+pub fn Keyboard.prepare(mut k: Keyboard) -> (i32, [u16; 512]) needs { Tty } {
+    let table = [0u16; 512]
+    let flags = prepare_keys(mut k, mut table)
+    (flags, table)
+}
+
+pub fn Keyboard.active(k: Keyboard) -> bool { k.channel >= 0 }
+
+pub fn activate(number: u32) -> i32 needs { Tty } { Tty.set(0, VT_ACTIVATE, number.to_u64()) }
+pub fn leds(flags: u8) -> i32 needs { Tty } { Tty.set(0, KDSKBLED, flags.to_u64()) }
+pub fn journal(message: std.ffi.CStr) needs { Tty } { let _ = Tty.journal(5, c"%s", message) }

@@ -1,0 +1,70 @@
+namespace wayland
+
+test "incremental reads clip and combine scaled damage across padded rows and clear it on commit" {
+    provide { Linux, std.os.Libc } {
+        let c = peer(-1, 8, 4, 1)
+        defer close_peer(move c)
+        let seq = 0u64
+        test_surface(mut c, 3)?
+        let file = Linux.file(c"damage", 1)?
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..37u32 { bytes.push_u32_le(i) }
+        std.os.write_raw_all(file, bytes.view_of())?
+        let layout = Buffer { w: 8, h: 4, offset: 4, stride: 36 }
+        create(mut c, 4, Object { kind: .Buffer, fd: file, buffer: layout })?
+        c.surfaces[0].pixels = Vec.filled<u32>(32, 100)
+        c.surfaces[0].front = layout
+        c.surfaces[0].scale = 2
+        c.surfaces[0].pending_scale = 2
+        test_request(mut c, 3, 2, [bits(-4), 1, 5, 1], mut seq)?
+        test_request(mut c, 3, 9, [1, 2, 2, 12], mut seq)?
+        test_request(mut c, 3, 1, [4,0,0], mut seq)?
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert c.copied == 6
+        assert c.surfaces[0].pixels[16] == 19 && c.surfaces[0].pixels[26] == 30
+        assert c.surfaces[0].pixels[8] == 100 && c.surfaces[0].pixels[27] == 100
+        test_request(mut c, 3, 9, [7, 0, 10, 1], mut seq)?
+        test_request(mut c, 3, 1, [4,0,0], mut seq)?
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert c.copied == 7 && c.surfaces[0].pixels[7] == 8
+        test_request(mut c, 3, 9, [bits(-7), 1, 2, 2], mut seq)?
+        test_request(mut c, 3, 1, [4,0,0], mut seq)?
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert c.copied == 7
+        test_request(mut c, 3, 9, [0, 0, 1, 1], mut seq)?
+        test_request(mut c, 3, 8, [1], mut seq)?
+        test_request(mut c, 3, 1, [4,0,0], mut seq)?
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert c.copied == 39 && c.surfaces[0].pixels[31] == 35
+        let next = std.os.Libc.fcntl(file, 1030, 3)?
+        create(mut c, 7, Object { kind: .Buffer, fd: next, buffer: Buffer { w: 4, h: 6, stride: 16 } })?
+        test_request(mut c, 3, 9, [0, 0, 1, 1], mut seq)?
+        test_request(mut c, 3, 1, [7,0,0], mut seq)?
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert c.copied == 63 && c.surfaces[0].pixels.len() == 24 && c.surfaces[0].pixels[23] == 23
+    }
+}
+
+test "a premultiplied single-pixel buffer survives its manager, scales and blends" {
+    provide { Linux, std.os.Libc } {
+        let c = peer(-1, 3, 2, 1)
+        defer close_peer(move c)
+        let seq = 0u64
+        create(mut c, 2, Object { kind: .SinglePixel })?
+        test_surface(mut c, 3)?
+        create(mut c, 4, Object { kind: .Viewporter })?
+        test_request(mut c, 4, 1, [5,3], mut seq)?
+        test_request(mut c, 5, 2, [3,2], mut seq)?
+        test_request(mut c, 2, 1, [6,0x80000000,0,0,0x80000000], mut seq)?
+        test_request(mut c, 2, 0, [], mut seq)?
+        test_request(mut c, 3, 1, [6,0,0], mut seq)?
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert logical_size(c.surfaces[0]) == (3u64, 2u64)
+        assert c.surfaces[0].pixels == [0x80800000u32]
+        assert event_at(c.io.tx.view_of(), 6, 0)?.is_some()
+        test_request(mut c, 6, 0, [], mut seq)?
+        let pixels = Vec.filled<u32>(6, 0xff0000ff)
+        blit(mut pixels, 3, 2, c.surfaces[0], Layer { index: 0, x: 0, y: 0, order: seq })
+        for color in pixels { assert color == 0xff80007f }
+    }
+}

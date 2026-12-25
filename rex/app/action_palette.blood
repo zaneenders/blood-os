@@ -1,0 +1,399 @@
+/// Shared command search, text entry and Rex single/multiple choice prompts.
+/// Remote choices carry opaque IDs. They never execute palette commands.
+namespace blood_rex
+
+@derive(Copy, Eq)
+priv enum MenuKind { Closed, Commands, Argument, Input, Pick, Dialog, Targets, Details, Context }
+
+priv struct ActionMenu {
+    priv context: ContextTarget = ContextTarget {},
+    priv kind: MenuKind = .Closed,
+    priv title: str = "",
+    priv hint: str = "",
+    priv source: str = "",
+    priv confirm: str = "",
+    priv query: str = "",
+    priv cursor: u64 = 0,
+    priv select_all: bool = false,
+    priv items: Vec<RexCommand> = [],
+    priv matches: Vec<u64> = [],
+    priv selected: u64 = 0,
+    priv first: u64 = 0,
+    priv multiple: bool = false,
+    priv marked: Set<str> = Set.new<str>(),
+    priv call: str = "",
+    priv reply: str = "",
+    priv error: str = "",
+    priv target: str = "",
+    priv window: str = "",
+    priv first_arg: str = "",
+    priv operation: str = "",
+    priv complete_path: bool = false,
+    priv path_command: Option<RexCommand> = .None,
+    priv host: HostTask = HostTask {},
+}
+
+/// Keep server strings out of escape sequences and limit per-row rendering.
+priv fn action_label(raw: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for cp in raw.chars() {
+        if bytes.len() >= 512 { break }
+        let _ = bytes.push_scalar(if cp < 32 || (cp >= 127 && cp < 160) { ' ' } else { cp })
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn menu_listing(menu: ActionMenu) -> bool { menu.kind == .Context || menu.kind == .Commands || menu.kind == .Pick || menu.kind == .Targets || menu.kind == .Details }
+
+priv fn menu_filter(mut menu: ActionMenu) {
+    if !menu_listing(menu) { return }
+    menu.selected = 0
+    menu.first = 0
+    menu.matches.clear()
+    let query = std.text.lower(menu.query.trim())
+    let parts = query.split(" ")
+    let buckets: Vec<Vec<u64>> = [[], [], [], []]
+    for i in 0..menu.items.len() {
+        let item = menu.items[i]
+        if query.is_empty() { menu.matches.push(i); continue }
+        let title = std.text.lower(item.title)
+        let match_id = (menu.kind == .Commands || menu.kind == .Targets) && std.text.lower(item.id) == query
+        if title == query || match_id { buckets[0].push(i); continue }
+        if title.starts_with(query) { buckets[1].push(i); continue }
+        if title.contains(query) { buckets[2].push(i); continue }
+        let fields = std.text.lower("${item.title} ${item.keywords} ${item.detail} ${item.shortcut}")
+        if menu.kind == .Commands || menu.kind == .Targets { fields.push(" ${item.id}") }
+        let ok = for word in parts {
+            if !word.is_empty() && !fields.contains(word) { break false }
+        } else { true }
+        if ok { buckets[3].push(i) }
+    }
+    for group in buckets { for i in group { menu.matches.push(i) } }
+}
+
+priv fn close_menu(mut w: Workspace) {
+    w.actions.menu = ActionMenu {}
+    w.redraw = true
+}
+
+priv fn begin_menu(mut w: Workspace, move menu: ActionMenu) {
+    w.actions.prefix.clear()
+    if !w.actions.waiting { release_mouse(mut w.views[w.active]) }
+    menu.window = selected_window(w)
+    menu.cursor = menu.query.len()
+    menu_filter(mut menu)
+    w.actions.menu = move menu
+    w.redraw = true
+}
+
+priv fn open_palette(mut w: Workspace) -> bool {
+    show_commands(mut w, true)
+}
+
+// Keep custom key sequences in Rex's notation. Display the built-in
+// directional aliases consistently with the other Linux shortcuts.
+priv fn menu_shortcut(binding: ActionBinding, key: str) -> str {
+    if !binding.builtin { return action_label(key) }
+    for name in ["Left", "Right", "Up", "Down"] {
+        if key == "alt+shift+cmd+${std.text.lower(name)}" { return "Super+Alt+Shift+$name" }
+    }
+    ""
+}
+
+priv fn show_commands(mut w: Workspace, local_files: bool) -> bool {
+    if !action_available(w) || w.actions.waiting { return false }
+    let menu = ActionMenu { kind: .Commands, title: "Command Palette", hint: "Search commands",
+        target: w.views[w.active].block_id.clone() }
+    palette_commands(mut menu.items, w.embedded, local_files && local_hosts(w))
+    let creator = w.views[w.active].creator
+    if local_files {
+        file_commands(mut menu.items, creator == "com.superlogical.terminal")
+        workspace_tools(mut menu.items, w)
+        host_commands(mut menu.items, w)
+    }
+    for item in w.actions.keys.server {
+        if item.title.is_empty() || (item.creator_action && !item.id.starts_with("$creator.")) { continue }
+        menu.items.push(item.clone())
+    }
+    // A higher-priority binding can hide a default. Only show the shortcut
+    // that would currently run this action in the focused block.
+    if w.actions.keys.loaded {
+        let seen = Set.new<str>()
+        let shortcuts = Map.new<str, str>()
+        for binding in w.actions.keys.bindings {
+            if !binding.mode.is_empty() || (!binding.block_type.is_empty() && binding.block_type != creator) { continue }
+            let key = std.text.join(binding.keys, " ")
+            if !seen.insert(key.clone()) { continue }
+            let id = client_action_name(binding.action, binding.args)
+            if shortcuts.contains(id) { continue }
+            shortcuts.insert(id, menu_shortcut(binding, key))
+        }
+        for i in 0..menu.items.len() {
+            if menu.items[i].kind == .File { continue }
+            let id = menu.items[i].id
+            if shortcuts.get_cloned(id) is .Some(key) {
+                if !key.is_empty() { menu.items[i].shortcut = key.clone() }
+            } else if !((!w.embedded && id == "session.switch") || (w.embedded && id == "session.rename")) {
+                menu.items[i].shortcut = ""
+            }
+        }
+    }
+    begin_menu(mut w, move menu)
+    true
+}
+
+priv fn command_prompt(mut w: Workspace, item: RexCommand, previous: str) -> bool {
+    if w.views.is_empty() { return false }
+    let hint = if previous.is_empty() { item.prompt.clone() } else { "New absolute path on this computer" }
+    let menu = ActionMenu { kind: .Argument, title: item.title.clone(), hint, items: [item.clone()],
+        first_arg: previous.clone(), target: w.views[w.active].block_id.clone() }
+    if item.id == "session.rename" { menu.query = w.session_label.clone() }
+    if item.id == "client.tab.rename" { menu.query = window_label(w, selected_slot(w)) }
+    if item.id == "pane.rename" { menu.query = w.views[w.active].block_label.clone() }
+    if server_path_prompt(w, menu) { menu.confirm = "Tab to browse" }
+    menu.select_all = !menu.query.is_empty()
+    begin_menu(mut w, move menu)
+    true
+}
+
+priv fn show_prompt(mut w: Workspace, call: str, payload: std.json.Value) -> bool {
+    if !action_available(w) { return false }
+    let .Some(prompt) = payload.get_view("prompt") else { return false }
+    let kind = text_field(prompt, "kind")
+    if kind != "input" && kind != "pick" { return false }
+    let value = text_field(prompt, "value")
+    if value.len() > 16384 { return false }
+    let menu = ActionMenu { kind: if kind == "pick" { .Pick } else { .Input }, call: call.clone(),
+        title: action_label(text_field(prompt, "title")), hint: action_label(text_field(prompt, "placeholder")),
+        confirm: action_label(text_field(prompt, "confirm")), source: action_label(text_field(payload, "action")),
+        query: value, select_all: kind == "input", multiple: field(prompt, "multiple").as_bool() ?? false }
+    if kind == "pick" && prompt.get_view("items") is .Some(items) {
+        if items.len() > 2000 { return false }
+        for i in 0..items.len() {
+            let .Some(row) = items.at_view(i) else { continue }
+            let id = text_field(row, "id")
+            let label = text_field(row, "title")
+            if menu.multiple && (field(row, "selected").as_bool() ?? false) { let _ = menu.marked.insert(id.clone()) }
+            menu.items.push(RexCommand { kind: .Choice, title: action_label(if label.is_empty() { id } else { label }),
+                keywords: action_label(text_field(row, "subtitle")), detail: action_label(text_field(row, "detail")), id })
+        }
+    }
+    begin_menu(mut w, move menu)
+    true
+}
+
+priv fn menu_insert(mut menu: ActionMenu, text: str) {
+    if menu.kind == .Context { return }
+    if menu.host.op != .Idle { return }
+    let cursor = if menu.select_all { 0u64 } else { menu.cursor }
+    let end = if menu.select_all { menu.query.len() } else { menu.cursor }
+    let limit = if menu.kind == .Commands { 512u64 } else { 16384u64 }
+    if menu.query.len() - end + cursor + text.len() > limit {
+        menu.error = "Text too long"
+        return
+    }
+    for cp in text.chars() {
+        if cp < 32 || (cp >= 127 && cp < 160) { menu.error = "Enter one line"; return }
+    }
+    let query = menu.query[0..cursor].clone()
+    query.push(text)
+    menu.cursor = query.len()
+    query.push(menu.query[end..menu.query.len()])
+    menu.query = move query
+    menu.select_all = false
+    menu.error = ""
+    menu_filter(mut menu)
+}
+
+priv fn edit_menu(mut menu: ActionMenu, code: u32, mods: u8, shifted: Option<u32>) {
+    if (mods == terminal.MOD_CTRL || mods == terminal.MOD_SUPER) && code == 'a' {
+        menu.select_all = true
+        menu.cursor = menu.query.len()
+        return
+    }
+    if mods == terminal.MOD_CTRL && code == 'u' { menu.select_all = true; menu_insert(mut menu, ""); return }
+    let start = menu.cursor
+    let end = menu.query.len()
+    let left = if start == 0 || menu.select_all { 0u64 } else { menu.query.floor_char_boundary(start - 1) }
+    let right = if start == end || menu.select_all { end } else { start + std.text.scalar_len(menu.query.byte(start)) }
+    if mods == 0 && (code == terminal.KEY_HOME || code == terminal.KEY_END ||
+        code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) {
+        menu.cursor = if code == terminal.KEY_HOME { 0 } else if code == terminal.KEY_END { end }
+            else if code == terminal.KEY_LEFT { left } else { right }
+        menu.select_all = false
+        return
+    }
+    if mods == 0 && (code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE) {
+        if menu.select_all { menu_insert(mut menu, ""); return }
+        let from = if code == terminal.KEY_BACKSPACE { left } else { start }
+        let stop = if code == terminal.KEY_DELETE { right } else { start }
+        let query = menu.query[0..from].clone()
+        query.push(menu.query[stop..end])
+        menu.query = move query
+        menu.cursor = from
+        menu.error = ""
+        menu_filter(mut menu)
+        return
+    }
+    if edit_query("", code, mods, shifted) is .Some(text) {
+        if !text.is_empty() { menu_insert(mut menu, text) }
+    }
+}
+
+priv fn cancel_menu(mut w: Workspace) {
+    if w.actions.menu.path_command is .Some(_) {
+        let draft = w.actions.menu.first_arg.clone()
+        fill_path(mut w, draft)
+        return
+    }
+    if !w.actions.menu.call.is_empty() { w.actions.menu.reply = r#"{"cancelled":true}"#; w.redraw = true }
+    else { close_menu(mut w) }
+}
+
+priv fn choose_item(mut menu: ActionMenu, confirm: bool) {
+    let ids = Vec.new<str>()
+    if menu.multiple && confirm {
+        for item in menu.items { if menu.marked.contains(item.id) { ids.push(item.id.clone()) } }
+    } else {
+        if menu.selected >= menu.matches.len() { return }
+        let id = menu.items[menu.matches[menu.selected]].id.clone()
+        if menu.multiple {
+            if !menu.marked.remove(id) { let _ = menu.marked.insert(id) }
+            return
+        }
+        ids.push(id)
+    }
+    menu.reply = "{\"ids\":${std.json.encode(ids)}}"
+}
+
+priv fn run_palette_item(mut w: Workspace, item: RexCommand, arg: str, first: str) {
+    if item.kind == .File && host_action(mut w, item, arg, first) { return }
+    let args = std.json.Value.Null
+    if item.kind == .Server && !item.prompt.is_empty() {
+        args = std.json.Value.parse(arg) ?? .Null
+        if !args.is_object() { w.actions.menu.error = "Enter a JSON object"; return }
+    }
+    if item.kind == .File && item.id == "download" && first.is_empty() {
+        let _ = command_prompt(mut w, item, arg)
+        return
+    }
+    close_menu(mut w)
+    match item.kind {
+        .Local => { if !apply_command(mut w, item.id, arg) { action_notice(mut w, "Action unavailable") } },
+        .Server => server_action(mut w, item.id, args, "palette"),
+        .File => {
+            if first.is_empty() { files_action(mut w, item.id, arg, "") }
+            else { files_action(mut w, item.id, first, arg) }
+        },
+        .Choice => (),
+    }
+}
+
+priv fn submit_menu(mut w: Workspace, confirm: bool) {
+    if w.actions.menu.host.op != .Idle { return }
+    if menu_listing(w.actions.menu) && menu_geometry(w).visible == 0 { return }
+    if !w.actions.menu.error.is_empty() || w.actions.menu.complete_path { return }
+    if w.actions.menu.kind == .Context { submit_context(mut w); return }
+    if w.actions.menu.kind == .Details { close_menu(mut w); return }
+    if w.actions.menu.kind == .Input {
+        w.actions.menu.reply = "{\"text\":${quoted(w.actions.menu.query)}}"
+        return
+    }
+    if w.actions.menu.kind == .Pick { choose_item(mut w.actions.menu, confirm); return }
+    if w.views.is_empty() || w.actions.menu.target != w.views[w.active].block_id || w.actions.menu.window != selected_window(w) {
+        close_menu(mut w)
+        action_notice(mut w, "Action target changed")
+        return
+    }
+    let menu = w.actions.menu
+    if menu.kind == .Targets {
+        if menu.selected >= menu.matches.len() { return }
+        if menu.operation == "host.remove" { confirm_host_removal(mut w); return }
+        let id = menu.items[menu.matches[menu.selected]].id.clone()
+        if menu.path_command is .Some(_) { fill_path(mut w, id); return }
+        let op = menu.operation.clone()
+        close_menu(mut w)
+        queue_pane(mut w, op, id)
+        return
+    }
+    if menu.kind == .Argument {
+        let request = menu.items[0]
+        if request.kind == .Local && (request.id == "group.new" || request.id == "group.add") {
+            let name = menu.query.trim()
+            if name.is_empty() || name.contains(" / ") || append_query("", name) != name {
+                w.actions.menu.error = "Enter one name, up to 128 characters"
+                return
+            }
+            let label = if request.id == "group.new" { "$name / Main" } else { "${request.detail} / $name" }
+            if std.text.char_count(label) > 128 { w.actions.menu.error = "Full name exceeds 128 characters"; return }
+            for session in local_sessions(w.sidebar.sessions) {
+                if session.label == label { w.actions.menu.error = "Session already exists"; return }
+            }
+            close_menu(mut w)
+            focus_search(mut w)
+            set_query(mut w, label)
+            new_sidebar_session(mut w, true)
+            return
+        }
+        if !same_close_target(w, menu.items[0]) { close_menu(mut w); action_notice(mut w, "Close target changed"); return }
+        if menu.items[0].id == "client.label" && menu.query.trim().len() > 64 {
+            w.actions.menu.error = "Maximum 64 bytes"
+            return
+        }
+        if menu.query.trim().is_empty() && menu.items[0].id != "client.label" { w.actions.menu.error = "Value required"; return }
+        if menu.items[0].id.ends_with(".rename") && menu.items[0].kind == .Local && std.text.char_count(menu.query.trim()) > 128 {
+            w.actions.menu.error = "Maximum 128 characters"
+            return
+        }
+        let arg = menu.query.clone()
+        let first = menu.first_arg.clone()
+        let item = menu.items[0].clone()
+        run_palette_item(mut w, item, arg, first)
+        return
+    }
+    if menu.selected >= menu.matches.len() { return }
+    let item = menu.items[menu.matches[menu.selected]].clone()
+    if !same_close_target(w, item) { close_menu(mut w); action_notice(mut w, "Close target changed"); return }
+    if !item.prompt.is_empty() { let _ = command_prompt(mut w, item, ""); return }
+    run_palette_item(mut w, item, "", "")
+}
+
+priv fn menu_step(mut menu: ActionMenu, up: bool, amount: u64) {
+    if menu.matches.is_empty() { return }
+    let last = menu.matches.len() - 1
+    let next = if up { std.num.max(menu.selected, amount) - amount }
+        else { std.num.min(menu.selected + amount, last) }
+    while menu.kind == .Context && menu.items[next].disabled {
+        if up && next != 0 { next -= 1 }
+        else if !up && next < last { next += 1 }
+        else { return }
+    }
+    menu.selected = next
+}
+
+priv fn menu_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
+    w.redraw = true
+    if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS { cancel_menu(mut w); return }
+    if w.actions.menu.host.op != .Idle { return }
+    if kind == terminal.KEY_PRESS && code == terminal.KEY_TAB && mods == 0 && server_path_prompt(w, w.actions.menu) {
+        w.actions.menu.complete_path = true
+        return
+    }
+    let multi = w.actions.menu.multiple
+    if kind == terminal.KEY_PRESS && (code == terminal.KEY_ENTER || (multi && code == 's' && mods == terminal.MOD_CTRL)) {
+        let confirm = mods == terminal.MOD_SUPER || mods == terminal.MOD_CTRL || mods == KEYBOARD_META
+        if mods == 0 || (multi && confirm) { submit_menu(mut w, confirm) }
+        return
+    }
+    if menu_listing(w.actions.menu) {
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+            let box = menu_geometry(w)
+            w.actions.menu.first = box.first
+            let amount = if code == terminal.KEY_UP || code == terminal.KEY_DOWN { 1u64 } else { box.visible }
+            menu_step(mut w.actions.menu, code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP, amount)
+            return
+        }
+    }
+    if w.actions.menu.kind != .Context { edit_menu(mut w.actions.menu, code, mods, shifted) }
+}
+

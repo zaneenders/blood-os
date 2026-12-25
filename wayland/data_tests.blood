@@ -1,0 +1,114 @@
+namespace wayland
+
+priv fn test_data_peer() -> Peer needs { Linux, std.os.Libc } fails { Invalid } {
+    let c = peer(-1, 64, 64, 1)
+    let seq = 1u64
+    create(mut c, 2, Object { kind: .Manager, version: 3 })?
+    create(mut c, 3, Object { kind: .Seat, version: 5 })?
+    test_request(mut c, 2, 1, [4,3], mut seq)?
+    test_surface(mut c, 5)?
+    c.surfaces[0].kind = .Top
+    sample(mut c, 5, 0xff123456, mut seq)?
+    c.io.tx.clear()
+    c
+}
+
+priv fn test_source(mut c: Peer, id: u32) needs { Linux, std.os.Libc } fails { Invalid } {
+    let seq = 0u64
+    test_request(mut c, 2, 0, [id], mut seq)?
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, "text/plain;charset=utf-8")
+    let obj = object(c, id, .Source)?
+    data_request(mut c, Request { id, op: 0, size: b.len()+8 }, obj, b.view_of(), mut seq)?
+}
+
+priv fn receive_offer(mut c: Peer, id: u32, fd: i32) needs { Linux, std.os.Libc } fails { Invalid } {
+    let seq = 0u64
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, "text/plain;charset=utf-8")
+    let obj = object(c, id, .Offer)?
+    c.io.rights.push(fd)
+    data_request(mut c, Request { id, op: 1, size: b.len()+8 }, obj, b.view_of(), mut seq)?
+}
+
+test "clipboard selection follows focus, forwards a real fd, revokes stale offers and clears on disconnect" {
+    provide { Linux, std.os.Libc } {
+        let clients = Vec.new<Peer>()
+        clients.push(test_data_peer()?)
+        clients.push(test_data_peer()?)
+        let seq = 3u64
+        let latest = 0u64
+        focus(mut clients[0], 5)
+        test_source(mut clients[0], 6)?
+        test_request(mut clients[0], 4, 1, [6,1], mut seq)?
+        clipboard(mut clients, mut latest)
+        assert clients[0].data.offers.len() == 1 && clients[1].data.offers.is_empty()
+        focus(mut clients[0], 0)
+        focus(mut clients[1], 5)
+        assert clients[1].data.offers.contains(0xff000000)
+        let (tx,rx) = std.os.unix_pair_nonblocking()?
+        clients[0].io.fd = std.os.into_raw(move tx)
+        clients[0].io.tx.clear()
+        let stream = Stream { fd: std.os.into_raw(move rx) }
+        defer close_stream(move stream)
+        let (a,b) = std.os.unix_pair_nonblocking()?
+        let reader = std.os.into_raw(move b)
+        defer drop_fd(reader)
+        receive_offer(mut clients[1], 0xff000000, std.os.into_raw(move a))?
+        clipboard(mut clients, mut latest)
+        let p = scratch()?
+        defer Linux.release(p)
+        send_pending(mut clients[0].io, p, -1)?
+        assert receive(mut stream, p)?
+        assert stream.rights.len() == 1
+        let .Some(req) = header(stream.rx.view_of())? else { fail bad("missing source.send") }
+        assert req.id == 6 && req.op == 1
+        let (mime, _) = string_at(stream.rx.view_of(), 8)?
+        assert mime == "text/plain;charset=utf-8"
+        std.os.write_raw_all(stream.rights[0], b"blood")?
+        let buf = [0u8; 5]
+        assert std.os.Libc.read(reader, mut buf)? == 5 && std.bytes.eq(buf,b"blood")
+        focus(mut clients[1], 0)
+        focus(mut clients[1], 5)
+        let stale = Linux.file(c"way-stale", 1)?
+        receive_offer(mut clients[1], 0xff000000, stale)?
+        assert clients[1].data.receives.is_empty()
+        assert (try std.os.Libc.fcntl(stale, 1, 0)) is .Err(_)
+        let gone = clients.swap_remove(0) ?? fail bad("missing client")
+        close_peer(move gone)
+        clipboard(mut clients, mut latest)
+        assert clients[0].data.epoch == 0
+        assert word(clients[0].io.tx.view_of(), clients[0].io.tx.len()/4-1)? == 0
+        for c in move clients { close_peer(move c) }
+    }
+}
+
+test "a drag uses a matching pointer grab, COPY negotiation, drop and finish" {
+    provide { Linux, std.os.Libc } {
+        let c = test_data_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        test_source(mut c, 6)?
+        test_request(mut c, 6, 2, [3], mut seq)?
+        focus(mut c, 5)
+        mouse_event(mut c, 2, 1, 1, 0x110, true, 1)
+        let press = c.click_serial
+        test_request(mut c, 4, 0, [6,5,0,press], mut seq)?
+        assert c.drag.target == 5 && c.drag.offer != 0
+        let id = c.drag.offer
+        test_request(mut c, id, 4, [3,1], mut seq)?
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(press)
+        put_text(mut b, "text/plain;charset=utf-8")
+        let obj = object(c, id, .Offer)?
+        data_request(mut c, Request { id, op: 0, size: b.len()+8 }, obj, b.view_of(), mut seq)?
+        assert c.data.offers.get(id)?.action == 1
+        mouse_event(mut c, 2, 1, 1, 0x110, false, 2)
+        assert c.drag.device == 0 && c.data.offers.get(id)?.dropped
+        test_request(mut c, id, 3, [], mut seq)?
+        assert c.data.offers.get(id)?.stale
+        c.io.tx.clear()
+        test_request(mut c, id, 2, [], mut seq)?
+        assert c.io.tx.is_empty() && !c.objects.contains(id)
+    }
+}

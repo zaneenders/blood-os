@@ -1,0 +1,60 @@
+namespace desktop
+
+priv const CHROME: u32 = 0xff14101f
+priv const INK: u32 = 0xfff4efff
+priv const QUIET: u32 = 0xffb7adc9
+priv const ACCENT: u32 = 0xffc7affc
+
+priv fn screen(s: SignIn) -> Canvas {
+    Canvas { width: s.width, height: s.height, cw: 10*s.scale, ch: 20*s.scale,
+        pixels: Vec.filled<u32>(s.width * s.height, CHROME) }
+}
+
+priv fn paint(mut frame: Canvas, wall: Canvas, mut f: linuxvt.Typeface, s: SignIn, date: str)
+    needs { linuxvt.Fonts, std.Unsafe }
+{
+    frame.pixels.items.copy_from_slice(0, wall.pixels.view_of(), 0, wall.pixels.len())
+    let m = s.scale
+    type_line(mut frame, mut f, box(s.width - 184*m, 8*m, 168*m, 36*m), date, 14*m, 540, QUIET, true)
+    let name = control(s, .Username)
+    let editing = s.focus == .Username
+    if editing {
+        pill(mut frame, name, 13*m, 0xff1a1527, ACCENT, 2*m)
+    }
+    let size = if editing { 17*m } else { 28*m }
+    let weight = if editing { 480u64 } else { 620u64 }
+    let _ = f.style(size, weight)
+    // Show the entire selected name, even for 32 wide ASCII letters.
+    while !editing && size > 9*m && measure(f, s.user) > name.w {
+        size -= m
+        let _ = f.style(size, weight)
+    }
+    let start = 0u64
+    while editing && start < s.user.len() && measure(f, s.user[start..s.user.len()]) > name.w - 36*m { start += 1 }
+    let user = s.user[start..s.user.len()]
+    if editing {
+        let content = box(name.x + 16*m, name.y, name.w - 32*m, name.h)
+        if user.is_empty() { type_line(mut frame, mut f, content, "Username", size, weight, QUIET, false) }
+        else { type_line(mut frame, mut f, content, user, size, weight, INK, false) }
+        rect(mut frame, content.x + measure(f, user) + m, name.y + 15*m, m, 18*m, ACCENT)
+    } else {
+        type_line(mut frame, mut f, name, user, size, weight, if s.pointer && hit(s) == .Username { ACCENT } else { INK }, true)
+    }
+
+    let b = control(s, .Password)
+    pill(mut frame, b, 13*m, 0xff1a1527, if editing { 0xff726481 } else { ACCENT }, if editing { m } else { 2*m })
+    let content = box(b.x + 18*m, b.y, b.w - 36*m, b.h)
+    let count = std.num.min(25u64, s.dots)
+    if count == 0 {
+        type_line(mut frame, mut f, content, "Password", 16*m, 450, QUIET, false)
+    }
+    for i in 0..count {
+        rounded(mut frame, box(content.x + i*11*m, b.y + 20*m, 8*m, 8*m), 4*m, INK, INK)
+    }
+    if !editing && !s.busy { rect(mut frame, content.x + count*11*m - m, b.y + 15*m, m, 18*m, ACCENT) }
+    if !s.notice.is_empty() || s.caps {
+        let msg = if !s.notice.is_empty() { s.notice.clone() } else { "Caps Lock is on" }
+        type_line(mut frame, mut f, box(b.x, b.y + 59*m, b.w, 26*m), msg, 14*m, 550,
+            if s.notice.is_empty() { INK } else { 0xffffb7c6 }, true)
+    }
+}

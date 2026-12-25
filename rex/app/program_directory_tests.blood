@@ -1,0 +1,256 @@
+namespace blood_rex
+
+test "a collapsed session stays compact across refresh, search and activity until expanded" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "active"
+    c.state.views[0].block_id = "one"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.active_block = "one"
+    let sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"Dev"},{"session_id":"active","label":"Main"}]"#)?
+    c.state.sidebar.programs.insert("s", [
+        ProgramRow { block: "other", caption: Caption { title: "Build" }, activity: .Working },
+        ProgramRow { block: "next", caption: Caption { title: "Docs" }, activity: .Idle }])
+    c.state.sidebar.programs.insert("active", [ProgramRow { block: "one", caption: Caption { title: "Shell" }, activity: .Idle }])
+    refresh_sessions(mut c.state.sidebar, "active", .Some(sessions.clone()), 1)
+    let count = c.state.sidebar.entries.len()
+    assert count >= 4 && c.state.sidebar.entries[3].current
+    c.mouse(terminal.MOUSE_MOVE, 0, 1180, 48, 0)
+    assert c.state.sidebar.part == .Toggle
+    c.mouse(terminal.MOUSE_PRESS, 0, 1180, 48, 0)
+    assert c.state.sidebar.entries.len() == count-1 && c.state.sidebar.entries[1].folded
+    assert c.state.sidebar.entries[2].current && sidebar_hit(c.state, 108, 4) == .Some(2)
+    assert !selecting_session(c.state.sidebar) && c.take_input().is_empty()
+    refresh_sessions(mut c.state.sidebar, "active", .Some(sessions.clone()), 2)
+    c.toggle_activity()
+    assert c.state.sidebar.entries[1].block == "other"
+    c.toggle_activity()
+    c.search_sessions()
+    c.paste("docs")
+    assert c.state.sidebar.entries.len() == 2 && c.state.sidebar.entries[1].block == "next"
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.entries[1].folded
+    c.mouse(terminal.MOUSE_PRESS, 0, 1180, 54, 0)
+    assert c.state.sidebar.entries[1].block == "other" && c.state.sidebar.entries[2].block == "next"
+    assert c.state.sidebar.entries[3].current && !selecting_session(c.state.sidebar)
+}
+
+test "hover reveals a long title, restores the covered cells and offers a new tab on an inactive session" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "here"
+    c.state.views[0].block_id = "shell"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.entries.push(DirectoryEntry { kind: .Heading, label: "SESSIONS" })
+    c.state.sidebar.entries.push(DirectoryEntry { kind: .Session, id: "other", label: "Shared",
+        block: "another", caption: Caption { title: "bash ~/Developer/blood-os/rex/app" } })
+    provide { TestGlyphs } {
+        assert c.render(1)
+        let offset = 80*1200 + 920
+        let plain = c.frame_pixels()[offset]
+        c.mouse(terminal.MOUSE_MOVE, 0, 1040, 75, 0)
+        assert c.render(10) && c.state.sidebar.part == .Program
+        assert !c.state.sidebar.hint_visible && c.frame_pixels()[offset] == plain
+        assert c.render(400_000_000) && c.state.sidebar.hint_visible
+        assert c.frame_pixels()[offset] != plain
+        c.mouse(terminal.MOUSE_MOVE, 0, 1170, 75, 0)
+        assert c.render(450_000_000) && c.state.sidebar.part == .Close
+        assert !c.state.sidebar.hint_visible && c.frame_pixels()[offset] == plain
+        assert c.render(900_000_000) && c.frame_pixels()[offset] != plain
+        c.mouse(terminal.MOUSE_LEAVE, 0, 0, 0, 0)
+        assert c.render(950_000_000) && c.frame_pixels()[offset] == plain
+        c.mouse(terminal.MOUSE_MOVE, 0, 1140, 48, 0)
+        assert c.state.sidebar.part == .AddTab
+        c.mouse(terminal.MOUSE_PRESS, 0, 1140, 48, 0)
+        assert c.state.sidebar.context.operation == "new" && c.state.sidebar.context.session == "other"
+        assert selecting_session(c.state.sidebar) && c.session() == "here"
+    }
+}
+
+test "terminal cursor uses the requested block, bar or underline and respects hiding" {
+    provide { TestGlyphs } {
+        let t = vt.Terminal.new(1, 2)
+        t.set_palette(graphical_palette())
+        let c = Canvas { width: 20, height: 19, cw: 10, ch: 19,
+            pixels: Vec.filled<u32>(380, RAIL_BG) }
+        for (sequence, count) in [("\x1b[2 q", 190u64), ("\x1b[6 q", 38u64),
+            ("\x1b[4 q", 20u64), ("\x1b[?25l", 0u64)] {
+            t.feed_str(sequence)
+            render_pixels(mut c, t, [], true)
+            let n = 0u64
+            for pixel in c.pixels { if pixel == 0xfff46acc { n += 1 } }
+            assert n == count
+        }
+    }
+}
+
+test "untitled shells use the actual working directory and require foreground ownership for one-click close" {
+    let idle = std.json.Value.parse(r#"{"child":{"pid":22},"foreground":{"pid":22,"name":"bash","cwd":"/home/user/src"},"home":"/home/user"}"#)?
+    assert foreground_shell(idle) && process_caption(idle).title == "bash ~/src"
+    let busy = std.json.Value.parse(r#"{"child":{"pid":22},"foreground":{"pid":44,"name":"codex","cwd":"/home/user"},"home":"/home/user"}"#)?
+    assert !foreground_shell(busy) && process_caption(busy).codex
+    let other = std.json.Value.parse(r#"{"child":{"pid":22},"foreground":{"pid":44,"name":"bsh","cwd":"/home/user2"},"home":"/home/user"}"#)?
+    assert !foreground_shell(other) && process_caption(other).title == "bsh /home/user2"
+    assert !foreground_shell(.Null)
+    let cache = ActivityCache {}
+    cache_caption(mut cache, "id", Caption { title: "Terminal" })
+    assert cache.process_due.contains("id")
+    cache_caption(mut cache, "id", Caption { title: "Project logs" })
+    assert !cache.process_due.contains("id")
+}
+
+test "activity age follows the highest priority report, including timezone offsets" {
+    let (state, updated) = activity_report(std.json.Value.parse(r#"{"records":[
+        {"state":"done","updated_at":"2026-12-23T08:00:00Z"},
+        {"state":"working","updated_at":"2026-12-23T07:55:00+01:00"}]}"#)?)
+    let wall = std.time.parse_rfc3339("2026-12-23T08:00:00Z")?.ns
+    assert state == .Working && activity_age(wall, updated) == "1h"
+    assert activity_age(wall, wall-300_000_000_000) == "5m"
+    assert activity_age(wall, wall+1000) == "now" && activity_age(wall, 0) == ""
+}
+
+test "the eye lists working and completed programs separately and restores the scrolled directory" {
+    let client = Client.new(126, 26, 10, 19)
+    client.state.rex = true
+    client.state.session_id = "s"
+    client.state.views[0].block_id = "two"
+    client.resume_sidebar(false)
+    let p = local_sidebar(true)
+    p.sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"dev"}]"#)?
+    p.active_block = "two"
+    let rows = Vec.new<ProgramRow>()
+    for i in 0..12u64 {
+        rows.push(ProgramRow { block: "shell$i", caption: Caption { title: "shell" }, activity: .None })
+    }
+    rows.push(ProgramRow { block: "one", caption: Caption { title: "Build", codex: true }, activity: .Working })
+    rows.push(ProgramRow { block: "two", caption: Caption { title: "Review", codex: true }, activity: .Done })
+    p.programs.insert("s", move rows)
+    build_directory(mut p, "s")
+    assert p.selected == 14 && !p.entries[1].continued && p.entries[2].continued
+    p.first = 2
+    p.scrolled = true
+    client.state.sidebar = move p
+    client.toggle_activity()
+    assert client.activity_view() && client.state.sidebar.entries.len() == 4
+    assert client.state.sidebar.entries[0].label == "Working" && client.state.sidebar.entries[1].block == "one"
+    assert client.state.sidebar.entries[2].label == "Done" && client.state.sidebar.entries[3].block == "two"
+    assert client.state.sidebar.selected == 3 && !client.search_focused()
+    client.toggle_activity()
+    assert !client.activity_view() && sidebar_first(client.state) == 2
+    client.search_sessions()
+    client.paste("REVIEW")
+    assert client.state.sidebar.entries.len() == 2 && client.state.sidebar.entries[1].block == "two"
+    assert client.take_input().is_empty()
+}
+
+test "sidebar switches to the exact background tab, closes another terminal and undoes without switching sessions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "program-directory")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let peer = connect_app(path)?
+        defer close_control(move peer)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(120, 35, 10, 19)
+        try {
+            let opts = RexOptions { path: path.clone(), create: true, selection: "Shared", cwd: home.clone() }
+            w.sidebar = local_sidebar(true)
+            begin_session(mut c, mut w, opts)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let local = c.session.clone()
+            let foreground = active_block(w)
+            let other = Workspace {}
+            let layout = attach_rex(mut peer, mut other, opts)?
+            let background = peer.session.clone()
+            let first = layout.blocks[0].clone()
+            let second = new_rex_window(mut peer, other, home)?
+            let list = rex_sessions(mut c)?
+            refresh_sessions(mut w.sidebar, local, .Some(list), 1)
+            for i in 0..5u64 { let _ = update_activity(mut c, mut w, i)? }
+            assert w.sidebar.entries[2].block == first && w.sidebar.entries[3].block == second
+            assert w.sidebar.entries[1].block == foreground
+            session_menu(mut w, 1, 106, 3, false)
+            assert w.actions.menu.items.len() == 5
+            assert w.actions.menu.items[2].id == "up" && w.actions.menu.items[2].disabled && !w.actions.menu.items[3].disabled
+            menu_step(mut w.actions.menu, false, 2)
+            assert w.actions.menu.selected == 3
+            close_menu(mut w)
+            let ready = std.perf.now_ns() + 3_000_000_000
+            while !foreground_shell(session_terminal_rpc(mut c, (background.clone(), second.clone()), "process", "{}")?) {
+                assert std.perf.now_ns() < ready
+                let _ = std.sys.SleepSys.usleep(5000)
+            }
+            let _ = update_activity(mut c, mut w, 4_000_000_000)?
+            assert w.sidebar.entries[1].caption.title == "bash ~"
+            mouse_at(mut w, terminal.MOUSE_MOVE, 0, 117, 8, 0, 0, 0)
+            // A running program still gets a confirmation with Cancel selected.
+            w.sidebar.entries[3].activity = .Working
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 8, 0, 0, 0)
+            assert actions_open(w) && w.actions.menu.kind == .Context && w.actions.menu.items[0].id == "cancel"
+            menu_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            w.sidebar.entries[3].activity = .None
+            // Releasing outside the original close target cancels it.
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 8, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 117, 6, 0, 0, 0)
+            assert w.sidebar.context.operation.is_empty() && !actions_open(w)
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 8, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 117, 8, 0, 0, 0)
+            assert w.sidebar.context.operation == "close.check"
+            service_context(mut c, mut w, home)?
+            assert !actions_open(w) && w.notice.contains("undo")
+            assert c.session == local && active_block(w) == foreground
+            let sid = quoted(background)
+            let params = "{\"session_id\":$sid}"
+            assert rex_layout(rpc(mut c, "session.view", params)?).blocks == [first.clone()]
+            test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?
+            assert rex_layout(rpc(mut c, "session.view", params)?).blocks == [first.clone(), second.clone()]
+            assert c.session == local && active_block(w) == foreground
+            let target = ContextTarget { session: background.clone(), label: "Shared", operation: "close" }
+            run_context(mut c, mut w, target, home)?
+            assert w.actions.menu.context.operation == "close" && w.actions.menu.items[1].id == "close.session"
+            menu_key(mut w, terminal.KEY_DOWN, 0, terminal.KEY_PRESS, .None)
+            menu_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            service_context(mut c, mut w, home)?
+            assert rex_sessions(mut c)?.len() == 1 && c.session == local && active_block(w) == foreground
+            test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?
+            assert rex_sessions(mut c)?.len() == 2 && c.session == local
+            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 105, 6)
+            assert w.sidebar.target == .Some(background.clone()) && w.sidebar.target_block == first
+            switch_session(mut c, mut w, mut streams, opts)?
+            assert c.session == background && active_block(w) == first && !sidebar_focused(w)
+            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 105, 9)
+            assert active_block(w) == second && !sidebar_focused(w)
+            // The other session's New Tab must own the very next keystroke.
+            session_menu(mut w, 1, 104, 3, false)
+            menu_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert selecting_session(w.sidebar)
+            handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+            assert has_deferred(w.sidebar.after_selection) && !input_pending(w.views[w.active])
+            service_context(mut c, mut w, home)?
+            let tab = w.sidebar.target_block.clone()
+            assert !tab.is_empty() && tab != foreground
+            switch_session(mut c, mut w, mut streams, opts)?
+            assert c.session == local && active_block(w) == tab
+            let keys = std.mem.replace(mut w.sidebar.after_selection, DeferredInput {})
+            replay_deferred(mut w, move keys)
+            assert (w.views[w.active].tx.to_str() ?? "") == "x"
+            // A session close needs a fresh confirmation when its panes change.
+            run_context(mut c, mut w, target, home)?
+            let stale = w.actions.menu.context.clone()
+            stale.operation = "close.session"
+            close_menu(mut w)
+            let _ = rpc(mut c, "session.new_window", "{\"session_id\":$sid,\"layout\":${shell_layout(w,home)}}")?
+            assert (try run_context(mut c, mut w, stale, home)) is .Err(_)
+            assert rex_sessions(mut c)?.len() == 2
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}

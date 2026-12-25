@@ -1,0 +1,187 @@
+namespace blood_rex_pty
+
+test "standalone Rex has no dependency on the display driver" {
+    provide { std.sys.SystemFs } {
+        // The ELF dynamic string table retains shared library names even
+        // when the release binary is stripped. Check the real executable.
+        let file = std.sys.Fs.read("bin/blood-rex")?
+        assert file.len() >= 4 && std.bytes.eq(file.view_of()[0..4], b"\x7fELF")
+        for marker in ["libdrm.so", "drmModeSetCrtc", "/dev/dri/card"] {
+            assert std.bytes.find(file.view_of(), 0, file.len(), marker) == file.len()
+        }
+    }
+}
+
+priv fn copy_tree(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dest)?
+    for item in std.sys.Fs.list(src)? {
+        let name = item.name
+        if item.kind is .Dir { copy_tree("$src/$name", "$dest/$name")? }
+        else if item.kind is .File { let _ = std.sys.Fs.copy_file("$src/$name", "$dest/$name")? }
+    }
+}
+
+priv fn checked(cmd: std.sys.Command)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stdout)
+        std.sys.Stdio.eprintln(result.stderr)
+        fail std.sys.io(.Invalid, cmd.program)
+    }
+}
+
+/// Build a private copy that keeps the real guard, PTYs, renderer and scroll
+/// accumulator, with the platform operations redirected to the test fixtures.
+priv fn build_console(home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let keys = std.sys.command("loadkeys")
+    keys.args = ["-b", "defkeymap"]
+    keys.stdout = .File { path: "$home/layout" }
+    checked(keys)?
+    let layout = std.sys.Fs.read("$home/layout")?
+    // bkeymap, 256 table-presence bytes and 128 little-endian u16s per table.
+    assert layout.len() >= 263 + 4 * 256
+    assert std.bytes.eq(layout.view_of()[0..11], b"bkeymap\x01\x01\x01\x01")
+    assert std.bytes.load_u16_le(layout.view_of(), 263 + 11 * 2) == 48
+
+    copy_tree("pkg", "$home/pkg")?
+    for path in ["rex/app", "rex/tests", "linuxvt", "compositor", "graphics", "login", "shell", "wayland"] {
+        copy_tree(path, "$home/$path")?
+    }
+    let _ = std.sys.Fs.copy_file("workspace.blood", "$home/workspace.blood")?
+    for file in ["virtual_console.blood", "virtual_pointer.blood"] {
+        let _ = std.sys.Fs.copy_file("rex/tests/fixtures/$file", "$home/rex/app/$file")?
+    }
+    let client = std.sys.Fs.read_text("$home/rex/app/main.blood")?
+    let test_client = client.replace("LinuxPointer, KeyboardDriver", "VirtualPointer, KeyboardDriver")
+    assert test_client.contains("VirtualPointer, KeyboardDriver")
+    std.sys.write_text("$home/rex/app/main.blood", test_client)?
+    for file in ["keyboard.blood", "package.blood"] {
+        let path = "$home/linuxvt/input/$file"
+        let source = std.sys.Fs.read_text(path)?
+        let fixture = source.replace("\"ioctl\"", "\"blood_rex_console_test_ioctl\"")
+        assert source != fixture
+        std.sys.write_text(path, fixture)?
+    }
+    let build = std.sys.command("blood")
+    build.args = ["build", "--release", "blood_rex.main", "-o", "blood-rex"]
+    build.cwd = home.clone()
+    build.timeout_ns = 120_000_000_000
+    checked(build)?
+}
+
+test "text console keyboard, scroll, crash recovery and session switching" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio,
+        std.sys.SleepSys, std.os.Libc, std.sys.ProcSys, pty.PtySys,
+    } {
+        with_home(|home: str| {
+            build_console(home)?
+            physical_keys(home)?
+            console_recovery(home)?
+            console_fallback(home)?
+            physical_scroll(home)?
+            console_images(home)?
+            with_server(home, |socket: str| { console_rex(home, socket)? })?
+            let laptop = "$home/laptop"
+            std.sys.Fs.make_dir_all(laptop)?
+            try { with_server(laptop, |socket: str| { console_sizes(home, laptop, socket)? })? } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("Console resize failed at $path ($kind)")
+                    fail std.sys.io(kind, path)
+                },
+                _ => ?,
+            }
+        })?
+    }
+}
+
+priv const CTRL_D: [u8; 4] = [29, 32, 160, 157]
+priv const ERASE_EXIT: [u8; 8] = [29, 22, 150, 157, 29, 32, 160, 157]
+
+priv fn physical_keys(home: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let d = start(home, ["--graphics=blocks"], Options { native: true })?
+    defer stop(move d)
+    d.expect(PROMPT)?
+    d.expect("Super / Meta")?
+    assert d.mode()? == 2 && !d.cooked()?
+    d.send(b"\x1e\x9e")?
+    d.expect("window-1> a")?
+    // Left Command, zero, repeat, release Command, repeat, release zero.
+    d.send(b"\x7d\x0b\x0b\xfd\x0b\x8b")?
+    d.expect("window-1> a")?
+    assert !d.has(b"window-1> a0") && !d.has(b" BLOOD-REX ")
+    d.send(b"\x7e\x0b\x8b\xfe")?
+    d.expect(" BLOOD-REX ")?
+    assert !d.has(b"window-1> a0")
+    d.send(b"\x0b\x8b")?
+    d.expect("window-1> a0")?
+    d.send(b"\x7d\x03\x83\xfd")?
+    d.expect("window-2>")?
+    d.send(b"\x30\xb0")?
+    d.expect("window-2> b")?
+    d.send(b"\x7e\x02\x82\xfe")?
+    d.expect("window-1> a0")?
+    d.child.resize(pty.WinSize.new(30, 110))?
+    d.expect("\x1b[30;1H")?
+    d.send(b"\x38\x03\x83\xb8")?
+    d.expect("window-2> b")?
+    d.send(ERASE_EXIT)?
+    d.expect("window-1> a0")?
+    d.send(ERASE_EXIT)?
+    d.finish(.Exited(0))?
+}
+
+priv fn console_recovery(home: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.SleepSys, std.os.Libc, std.sys.ProcSys, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    // A former graphics option must fail before opening the host or
+    // changing the keyboard mode, even on a foreground console.
+    for native in [false, true] {
+        let d = start(home, ["--graphics=drm"], Options { native })?
+        defer stop(move d)
+        d.finish(.Exited(2))?
+        d.expect("Expected --graphics=auto, --graphics=blocks or --graphics=kitty.")?
+        assert !d.has(b"\x1b[?1049h")
+    }
+    for sig in [15i32, 9i32] {
+        let d = start(home, [], Options { native: true })?
+        defer stop(move d)
+        d.expect(PROMPT)?
+        assert d.mode()? == 2
+        // Signal only the child, leaving its independent restoration guard alive.
+        let _ = std.sys.ProcSys.send_signal(d.child.process_id().raw().to_i32(), sig)?
+        d.finish(.Signaled(sig.to_u32()))?
+    }
+}
+
+priv fn console_fallback(home: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    for mode in 0..4u64 {
+        let args: Vec<str> = []
+        if mode == 0 { args.push("--tty-keys") }
+        let term = if mode == 3 { "xterm-256color" } else { "linux" }
+        let d = start(home, args.view_of(), Options { native: mode < 2, deny: mode == 1, term })?
+        defer stop(move d)
+        d.expect(PROMPT)?
+        assert d.mode()? == 3
+        d.send(b"0\x1b[50;9u")?
+        d.expect("window-2>")?
+        d.send(b"\x1b1")?
+        d.expect("window-1> 0")?
+        d.send(b"\x15\x04")?
+        d.expect("window-2>")?
+        d.send(b"\x04")?
+        d.finish(.Exited(0))?
+    }
+}

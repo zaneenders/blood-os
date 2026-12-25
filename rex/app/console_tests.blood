@@ -1,0 +1,116 @@
+namespace blood_rex
+
+priv fn test_console() -> ConsoleKeys {
+    let k = ConsoleKeys { active: true }
+    for i in 0..10u64 {
+        k.layout[2 + i] = "1234567890".byte(i).to_u16()
+        k.layout[130 + i] = "!@#$%^&*()".byte(i).to_u16()
+    }
+    k.layout[30] = 0x0b61
+    k.layout[158] = 'A'
+    k.layout[48] = 0x0b62
+    k.layout[176] = 'B'
+    k.layout[100] = 0x0701
+    k.layout[259] = '@'
+    k
+}
+
+priv fn console_bytes(mut k: ConsoleKeys, mut w: Workspace, data: [u8]) {
+    for byte in data {
+        if console_event(mut k, byte) is .Key { code, mods, kind, shifted } {
+            handle_key(mut w, code, mods, kind, shifted)
+        }
+    }
+}
+
+test "native detach preserves earlier keys and ignores the rest of the read" {
+    provide { vtinput.Tty, std.os.Libc } {
+        provide { KeyboardDriver } {
+            let k = test_console()
+            k.layout[27] = ']'
+            let w = pair()
+            w.rex = true
+            // A, Ctrl+], B, Enter. Only the first keystroke belongs to the shell.
+            console_input(mut k, mut w, b"\x1e\x9e\x1d\x1b\x9b\x9d\x30\xb0\x1c\x9c")
+            assert w.done && w.detach_requested
+            assert (w.views[0].tx.to_str() ?? "") == "a"
+        }
+    }
+}
+
+test "physical Command+0 toggles once in a Kitty application, leaving plain zero intact" {
+    let k = test_console()
+    let w = pair()
+    receive_bytes(mut w.views[0], b"\x1b[>1u", 1)
+    console_bytes(mut k, mut w, b"\x7d")
+    console_bytes(mut k, mut w, b"\x0b\x0b\xfd\x0b")
+    assert !w.bar && w.resize
+    assert w.views[0].tx.len() == 0
+    console_bytes(mut k, mut w, b"\x8b\x0b\x8b")
+    assert (w.views[0].tx.to_str() ?? "") == "0"
+    console_bytes(mut k, mut w, b"\x7e\x0b\x8b\xfe")
+    assert w.bar && (w.views[0].tx.to_str() ?? "") == "0"
+}
+
+test "physical Command slash consumes repeats until slash is released" {
+    provide { vtinput.Tty, std.os.Libc } {
+        provide { KeyboardDriver } {
+            let k = test_console()
+            k.layout[53] = '/'
+            let w = pair()
+            w.rex = true
+            console_input(mut k, mut w, b"\x7d\x35\x35\xfd\x35\xb5")
+            assert w.sidebar.open
+            console_input(mut k, mut w, b"\x7e\x35\xfe\x35\xb5")
+            assert !w.sidebar.open && w.views[0].tx.is_empty()
+            console_input(mut k, mut w, b"\x35\xb5")
+            assert (w.views[0].tx.to_str() ?? "") == "/"
+        }
+    }
+}
+
+test "left and right Command keys can overlap and select every full screen shell" {
+    let k = test_console()
+    let w = pair()
+    console_bytes(mut k, mut w, b"\x7d\x7e\xfd")
+    for n in 1..=9u8 {
+        let code = n + 1
+        console_bytes(mut k, mut w, [code, code | 128])
+        assert w.views[w.active].slot == n.to_u64()
+    }
+    assert w.views.len() == 9
+    for view in w.views { assert view.tx.len() == 0 }
+    console_bytes(mut k, mut w, b"\xfe\x0a\x8a\x38\x02\x82\xb8\x1e\x9e")
+    assert w.active == 0
+    assert (w.views[0].tx.to_str() ?? "") == "a"
+    assert (w.views[8].tx.to_str() ?? "") == "9"
+}
+
+test "console typing preserves shift, Caps Lock, AltGr, control keys and application cursor mode" {
+    let k = test_console()
+    let w = pair()
+    receive_bytes(mut w.views[0], b"\x1b[?1h", 1)
+    console_bytes(mut k, mut w, b"\x2a\x0b\x8b\x1e\x9e\xaa\x3a\xba\x1e\x9e")
+    console_bytes(mut k, mut w, b"\x36\x1e\x9e\xb6\x3a\xba\x64\x03\x83\xe4")
+    console_bytes(mut k, mut w, b"\x1d\x30\xb0\x9d\x67\xe7\x0e\x8e\x1c\x9c")
+    assert (w.views[0].tx.to_str() ?? "") == ")AAa@\x02\x1bOA\x7f\r"
+    assert w.active == 0 && w.bar
+}
+
+test "extended keycode fragments never act as Command releases" {
+    let k = test_console()
+    let w = pair()
+    console_bytes(mut k, mut w, b"\x7d\x00\x81")
+    console_bytes(mut k, mut w, b"\xfd\x80\x81\xfd\x03\x83\xfd")
+    assert w.active == 1
+    assert w.views[0].tx.len() == 0 && w.views[1].tx.len() == 0
+}
+
+test "Alt+Fn still selects a virtual console and releases tracked modifiers" {
+    let k = test_console()
+    let _ = console_event(mut k, 56)
+    let _ = console_event(mut k, 29)
+    assert console_event(mut k, 60) is .Activate(2)
+    assert console_mods(k) == 0
+    assert console_event(mut k, 2) is .Key { code: '1', mods: 0, .. }
+}

@@ -1,0 +1,53 @@
+namespace blood_rex
+
+priv fn accepts_file(view: std.json.Value, target: str) -> bool {
+    let .Some(windows) = view.get_view("windows") else { return false }
+    for i in 0..windows.len() {
+        let .Some(window) = windows.at_view(i) else { continue }
+        let .Some(layers) = window.get_view("layers") else { continue }
+        for j in 0..layers.len() {
+            let .Some(layer) = layers.at_view(j) else { continue }
+            let .Some(blocks) = layer.get_view("blocks") else { continue }
+            for k in 0..blocks.len() {
+                let .Some(block) = blocks.at_view(k) else { continue }
+                if text_field(block, "block_id") != target { continue }
+                if text_field(field(block, "availability"), "state") == "unavailable" { return false }
+                let .Some(drop) = block.get_view("drop") else { return false }
+                for n in 0..drop.len() {
+                    let .Some(kind) = drop.at_view(n) else { continue }
+                    if (kind.as_str() ?? "") == "file" { return true }
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn drop_args(req: FileRequest, name: str, size: u64) -> str {
+    let at = ""
+    if req.at is .Some((x, y)) { at = "\"at\":{\"x\":$x,\"y\":$y}," }
+    // Even a local server can host a remote block. Send the basename only.
+    "{$at\"items\":[{\"kind\":\"file\",\"name\":${quoted(name)},\"size\":$size}]}"
+}
+
+priv fn drop_ticket(mut c: RexControl, req: FileRequest, name: str, size: u64) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let sid = quoted(req.session)
+    let bid = quoted(req.block)
+    let layout = rpc(mut c, "session.view", "{\"session_id\":$sid}")?
+    if !accepts_file(layout, req.block) { fail file_error("This pane does not accept files") }
+    let reply = terminal_rpc(mut c, req.block, "drop", drop_args(req, name, size))?
+    if !reply.is_object() { fail file_error("Invalid drop response") }
+    let send = field(reply, "send")
+    if !send.is_null() && !send.is_array() { fail file_error("Invalid drop item list") }
+    if send.len() == 0 { return .Null }
+    let .Some(item) = send.at_view(0) else { fail file_error("Invalid drop response") }
+    let data_ref = text_field(item, "ref")
+    if send.len() != 1 || field(item, "item").as_u64() != .Some(0) || data_ref.is_empty() {
+        fail file_error("Unexpected item requested by drop target")
+    }
+    rpc(mut c, "data.connect",
+        "{\"session_id\":$sid,\"block_id\":$bid,\"data_ref_id\":${quoted(data_ref)},\"subprotocol\":\"rex.data.bytes.v1\"}")?
+}

@@ -1,0 +1,189 @@
+/// A control connection owns its endpoint and any SSH tunnel for the same
+/// server. Asynchronous events may arrive before a pending RPC response.
+namespace blood_rex
+
+priv struct QueuedEvent {
+    priv data: std.json.Value,
+    priv bytes: u64,
+}
+
+priv struct RexControl {
+    priv socket: RexSocket,
+    priv seq: u64 = 0,
+    priv path: RexEndpoint,
+    priv startup: RexStartup = RexStartup {},
+    priv client_id: str = "",
+    // Retained only by this attachment. Never put it in a CLI argument,
+    // a session record, a diagnostic, or a different host's hello.
+    priv reconnect_token: str = "",
+    priv size_events: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    priv commands: RexCommands = RexCommands {},
+    priv transfer: Option<RexTransfer> = .None,
+    priv tunnel: Option<std.sys.IoChild> = .None,
+    priv disconnected: bool = false,
+    priv session: str = "",
+    priv focused: str = "",
+    priv revision: u64 = 0,
+    priv changed: bool = false,
+    priv hosts_changed: bool = false,
+    priv sessions_changed: bool = false,
+    priv activity: ActivityCache = ActivityCache {},
+    priv ended: bool = false,
+}
+
+priv fn close_control(move c: RexControl) needs { std.os.Libc, std.sys.Random, std.sys.Process } {
+    let RexControl { socket, transfer, tunnel, .. } = move c
+    close_transfer(move transfer)
+    close_socket(move socket)
+    close_tunnel(move tunnel)
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn text_field(v: std.json.Value, key: str) -> str {
+    let .Some(item) = v.get_view(key) else { return "" }
+    item.as_str() ?? ""
+}
+
+priv fn number_field(v: std.json.Value, key: str) -> u64 {
+    let .Some(item) = v.get_view(key) else { return 0 }
+    item.as_u64() ?? 0
+}
+
+priv fn quoted(value: str) -> str { std.json.encode(value) }
+
+priv fn control_message(mut s: RexSocket, deadline: u64) -> Option<(std.json.Value, u64)>
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let .Some(data) = read_message(mut s, deadline)? else { return .None }
+    let value = std.json.Value.parse_bytes(data.view_of()) ?? fail rex_error("Invalid JSON from Rex.")
+    .Some((move value, data.len()))
+}
+
+priv fn connect_control(path: str) -> RexControl
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    connect_kind(RexEndpoint { socket: path.clone() }, "cli")?
+}
+
+priv fn connect_app(path: str, token: str = "") -> RexControl
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    connect_kind(RexEndpoint { socket: path.clone() }, "app", token)?
+}
+
+priv fn connect_kind(move path: RexEndpoint, kind: str, token: str = "") -> RexControl
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let socket = open_socket(path, false)?
+    errdefer close_socket(move socket)
+    let client = "{\"kind\":\"$kind\",\"name\":\"blood-rex\",\"version\":\"$VERSION\",\"platform\":\"linux\"}"
+    let resume = if token.is_empty() { "" } else { ",\"reconnect_token\":${quoted(token)}" }
+    send_frame(mut socket, 1, "{\"type\":\"hello\",\"api_revision\":69,\"api_min_revision\":11,\"client\":$client$resume}")?
+    let .Some((msg, _)) = control_message(mut socket, std.perf.now_ns() + REX_WAIT_NS)? else {
+        fail rex_error("No welcome from Rex.")
+    }
+    let revision = number_field(msg, "api_revision")
+    if text_field(msg, "type") != "welcome" || revision < 11 || revision > 69 {
+        fail rex_error("Rex declined the control handshake or negotiated an unsupported API revision.")
+    }
+    let identity = field(msg, "client")
+    let id = text_field(identity, "id")
+    RexControl { socket: move socket, path: move path,
+        startup: RexStartup { available: kind == "app" && revision >= 69 },
+        reconnect_token: text_field(identity, "reconnect_token"),
+        client_id: if id.is_empty() { text_field(msg, "client_id") } else { id.clone() } }
+}
+
+priv fn control_event(mut c: RexControl, msg: std.json.Value, bytes: u64) fails { RexError } {
+    if text_field(msg, "type") == "event" && stale_event(c.startup.sequence, msg) { return }
+    if action_event(mut c.commands, msg, bytes)? { return }
+    if text_field(msg, "type") != "event" { return }
+    let .Some(outer) = msg.get_view("payload") else { return }
+    let kind = text_field(outer, "type")
+    if kind == "hosts_changed" || kind == "plugins_changed" {
+        c.hosts_changed = true
+        if kind == "plugins_changed" { c.changed = true }
+        return
+    }
+    let .Some(payload) = outer.get_view("payload") else { return }
+    let session = text_field(payload, "session_id")
+    if session.is_empty() { return }
+    if kind == "session_created" || kind == "session_moved" || kind == "session_removed" || kind == "session_destroyed" {
+        c.sessions_changed = true
+    }
+    activity_event(mut c.activity, kind, session, payload)
+    if c.session.is_empty() || session != c.session { return }
+    if kind == "session_removed" || kind == "session_destroyed" { c.ended = true; return }
+    if kind != "session_event" { return }
+    let .Some(event) = payload.get_view("event") else { return }
+    track_size_event(mut c, event)
+    if text_field(event, "type") == "block_availability_changed" { c.changed = true; return }
+    if text_field(event, "type") != "session_view_changed" { return }
+    if number_field(field(event, "payload"), "revision") > c.revision { c.changed = true }
+}
+
+priv fn rpc(mut c: RexControl, method: str, payload: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    // A failed call may already have reached the peer. Never issue a second
+    // request on a connection still waiting for the first reply.
+    if c.disconnected { fail rex_error("Rex connection lost.") }
+    c.disconnected = true
+    c.seq += 1
+    let id = "${c.seq}"
+    let request = "{\"type\":\"request\",\"id\":\"$id\",\"method\":\"$method\",\"payload\":$payload}"
+    send_frame(mut c.socket, 1, request)?
+    let deadline = std.perf.now_ns() + REX_WAIT_NS
+    let buffered = 0u64
+    loop {
+        let .Some((msg, bytes)) = control_message(mut c.socket, deadline)? else { fail rex_error("Missing Rex response.") }
+        if action_response(mut c.commands, msg) { continue }
+        if text_field(msg, "type") != "response" {
+            if method == "session.bootstrap" {
+                // The initial view supersedes events up through the response
+                // sequence. Later events can arrive before that response.
+                // Bound both small events and the aggregate wire payload.
+                buffered += bytes
+                if c.startup.events.len() >= 4096 || buffered > REX_LIMIT {
+                    fail rex_error("Too many events during Rex setup.")
+                }
+                c.startup.events.push(QueuedEvent { data: move msg, bytes })
+            } else { control_event(mut c, msg, bytes)? }
+            continue
+        }
+        if text_field(msg, "id") != id { fail rex_error("Out-of-order response from Rex.") }
+        c.disconnected = false
+        let error = field(msg, "error")
+        if !error.is_null() {
+            let detail = quoted(text_field(error, "message"))
+            let reason = quoted(text_field(error, "code"))
+            fail RexError { message: "Rex $method failed ($reason) $detail", rejected: true }
+        }
+        if method == "session.bootstrap" { c.startup.sequence = number_field(msg, "seq") }
+        return field(msg, "payload")
+    }
+}
+
+priv fn rex_sessions(mut c: RexControl) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    field(rpc(mut c, "session.list", "{}")?, "sessions")
+}
+
+priv fn list_sessions(path: str) needs { std.os.Libc, std.sys.Random, std.sys.Stdio, std.sys.Process } fails { RexError } {
+    let c = connect_control(path)?
+    defer close_control(move c)
+    let sessions = rex_sessions(mut c)?
+    if sessions.len() == 0 {
+        std.sys.Stdio.write_out("No Rex sessions. Run blood-rex to start one.\n") ?? fail rex_error("Cannot write session list.")
+    }
+    for i in 0..sessions.len() {
+        let .Some(session) = sessions.at_view(i) else { continue }
+        let label = quoted(text_field(session, "label"))
+        let id = text_field(session, "session_id")
+        std.sys.Stdio.write_out("$id  $label\n") ?? fail rex_error("Cannot write session list.")
+    }
+}

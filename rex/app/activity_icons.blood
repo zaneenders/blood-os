@@ -1,0 +1,43 @@
+namespace blood_rex
+
+// Render the same shapes in the session list and in the compositor's tab bar.
+// Each state has a distinct silhouette even without color.
+pub fn draw_activity(mut pixels: [u32], stride: u64, cx: u64, cy: u64, size: u64, state: Activity, phase: u64) {
+    if state == .None || size < 2 || cx < size/2 || cy < size/2 { return }
+    let x = cx - size/2
+    let y = cy - size/2
+    let amber = 0xffffc76bu32
+    match state {
+        .None => (),
+        .Idle => icon_stroke(mut pixels, stride, x, y, size, [12,6, 16,7, 18,10, 18,14, 16,17,
+            12,18, 8,17, 6,14, 6,10, 8,7, 12,6], RAIL_MUTED),
+        .Working => {
+            let rays: [[u8; 4]; 8] = [[12,3,12,7], [18,6,16,8], [21,12,17,12], [18,18,16,16],
+                [12,21,12,17], [6,18,8,16], [3,12,7,12], [6,6,8,8]]
+            for i in 0..8u64 {
+                let ink = composite(0xff85d9ff, RAIL_BG, 60 + 27*i.to_u32())
+                icon_stroke(mut pixels, stride, x, y, size, rays[(i+phase)%8], ink)
+            }
+        },
+        .Done => icon_stroke(mut pixels, stride, x, y, size, [4,12, 10,18, 21,6], 0xff80e0b0),
+        .Error => {
+            icon_stroke(mut pixels, stride, x, y, size, [5,5, 19,19], 0xffff7481)
+            icon_stroke(mut pixels, stride, x, y, size, [5,19, 19,5], 0xffff7481)
+        },
+        .Question => {
+            icon_stroke(mut pixels, stride, x, y, size, [7,8, 8,5, 11,4, 14,4, 17,6, 17,9, 12,13, 12,15], amber)
+            icon_stroke(mut pixels, stride, x, y, size, [12,19, 12,20], amber)
+        },
+        .Auth => {
+            icon_stroke(mut pixels, stride, x, y, size, [5,10, 19,10, 19,20, 5,20, 5,10], amber)
+            icon_stroke(mut pixels, stride, x, y, size, [8,10, 8,6, 10,4, 14,4, 16,6, 16,10], amber)
+            icon_stroke(mut pixels, stride, x, y, size, [12,14, 12,16], amber)
+        },
+        .Permission => icon_stroke(mut pixels, stride, x, y, size, [12,3, 20,6, 19,14, 16,18, 12,21,
+            8,18, 5,14, 4,6, 12,3], amber),
+        .Blocked => {
+            icon_stroke(mut pixels, stride, x, y, size, [9,5, 9,19], amber)
+            icon_stroke(mut pixels, stride, x, y, size, [15,5, 15,19], amber)
+        },
+    }
+}

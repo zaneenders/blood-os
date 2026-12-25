@@ -1,0 +1,103 @@
+/// Optional desktop text sharing. Native clients retain their full set of
+/// formats. Only a new selection made with keyboard focus starts a transfer.
+namespace wayland
+
+priv const SHARED_LIMIT: u64 = 4_194_304 - 12
+
+priv struct SelectionRead {
+    priv observed: u64 = 0, priv revision: u64 = 0, priv fd: i32 = -1,
+    priv until: u64 = 0, priv bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn text_type(types: Vec<str>) -> Option<str> {
+    let fallback: Option<str> = .None
+    for mime in types {
+        let name = std.text.ascii_lower_str(mime)
+        if name == "text/plain;charset=utf-8" || name == "text/plain; charset=utf-8" { return .Some(mime.clone()) }
+        if name == "text/plain" || name == "utf8_string" { fallback = .Some(mime.clone()) }
+    }
+    move fallback
+}
+
+priv fn begin_text(mut c: Peer) -> i32 needs { std.os.Libc } {
+    let id = c.data.owner
+    let source = c.data.sources.get_view(id) ?? return -1
+    let mime = text_type(source.types) ?? return -1
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    provide { std.sys.ProcSys } {
+        let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC) ?? return -1
+    }
+    try { std.os.fcntl_nonblocking(ends.read, true)? } catch {
+        std.os.Errno { .. } => { drop_fd(ends.read); drop_fd(ends.write); return -1 },
+    }
+    forward(mut c, id, mime, ends.write)
+    ends.read
+}
+
+priv fn stop_text(mut r: SelectionRead) needs { std.os.Libc } {
+    drop_fd(r.fd)
+    r.fd = -1
+    r.bytes = std.bytes.Bytes.new()
+}
+
+priv fn read_text(mut r: SelectionRead, now: u64) -> Option<str> needs { std.os.Libc } {
+    let buf = [0u8; 16384]
+    for attempt in 0..8u64 {
+        if now >= r.until { stop_text(mut r); return .Some("") }
+        let n = try { std.os.Libc.read(r.fd, mut buf)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN { return .None }
+                stop_text(mut r)
+                return .Some("")
+            },
+        }
+        if n == 0 {
+            let text = r.bytes.to_str() ?? ""
+            stop_text(mut r)
+            return if text.contains("\x00") { .Some("") } else { .Some(move text) }
+        }
+        if r.bytes.len()+n.to_u64() > SHARED_LIMIT { stop_text(mut r); return .Some("") }
+        r.bytes.push_bytes(buf[0..n.to_u64()])
+    }
+    .None
+}
+
+/// Pump once per display turn. A slow owner cannot delay the compositor
+/// or replace a newer copy made in another application.
+pub fn Server.share_text(mut s: Server, revision: u64, from_here: bool, text: str, now: u64)
+    -> Option<str> needs { std.os.Libc }
+{
+    if s.sharing.observed != s.clipboard {
+        stop_text(mut s.sharing)
+        s.sharing.observed = s.clipboard
+        s.sharing.revision = revision
+        for c in mut s.peers {
+            if c.data.token != s.clipboard { continue }
+            s.sharing.fd = begin_text(mut c)
+            s.sharing.until = now + 2_000_000_000
+            // A cleared or non-text selection also supersedes old text.
+            if s.sharing.fd < 0 { return .Some("") }
+            break
+        }
+    }
+    if s.sharing.fd >= 0 {
+        if revision == s.sharing.revision { return read_text(mut s.sharing, now) }
+        stop_text(mut s.sharing)
+    }
+    if revision == 0 { return .None }
+    let cancelled = false
+    for c in mut s.peers {
+        if c.data.owner == 0 { continue }
+        if from_here { return .None }
+        event(mut c.io, c.data.owner, 2, [])
+        c.data.owner = 0
+        cancelled = true
+    }
+    if cancelled { clipboard(mut s.peers, mut s.clipboard) }
+    if !s.visible { return .None }
+    for c in mut s.peers {
+        if c.focus == 0 || c.data.shared_revision == revision { continue }
+        if offer_text(mut c, text) { c.data.shared_revision = revision }
+    }
+    .None
+}

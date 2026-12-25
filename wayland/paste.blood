@@ -1,0 +1,77 @@
+/// A bracketed terminal paste is a one-client offer. Send Ctrl+V after the
+/// offer, leaving selections owned by other applications alone. A focus
+/// change revokes the offer and restores the ordinary selection.
+namespace wayland
+
+@derive(Copy)
+priv struct PasteWriter { priv fd: i32, priv generation: u64, priv sent: u64 = 0 }
+
+priv fn offer_paste(mut c: Peer, text: str, ms: u32) -> bool {
+    if text.is_empty() || text.len() > 1048576 || !offer_text(mut c, text) { return false }
+    key(mut c, 47, 4, ms)
+    true
+}
+
+// Updating the selection alone must never type or paste into the client.
+priv fn offer_text(mut c: Peer, text: str) -> bool {
+    if c.focus == 0 || text.len() > SHARED_LIMIT { return false }
+    let devices = Vec.new<u32>()
+    for id in c.objects.keys_view() {
+        if (c.objects.get(id) ?? continue).kind == .Device { devices.push(id) }
+    }
+    if devices.is_empty() { return false }
+    c.data.generation += 1
+    c.data.paste = std.bytes.Bytes.with_capacity(text.len())
+    c.data.paste.push_str(text)
+    let types: Vec<str> = ["text/plain;charset=utf-8", "text/plain"]
+    for id in devices {
+        let device = c.objects.get(id) ?? continue
+        let offer = Offer { generation: c.data.generation, epoch: 0, local: true }
+        let object_id = if text.is_empty() { 0u32 } else { send_offer(mut c, id, device.version, types, offer) }
+        event(mut c.io, id, 5, [object_id])
+    }
+    true
+}
+
+pub fn Server.paste(mut s: Server, text: str) -> bool {
+    if !s.visible { return false }
+    for c in mut s.peers {
+        if offer_paste(mut c, text, s.ms) { return true }
+    }
+    false
+}
+
+// Accept pipe writers only. A client cannot ask this compositor to write
+// the paste into a file, terminal or network socket.
+priv fn queue_paste(mut c: Peer, offer: Offer, fd: i32, mime: str) needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if c.focus == 0 || c.data.generation != offer.generation || c.data.paste.is_empty()
+        || c.data.writers.len() >= 4 || (mime != "text/plain" && mime != "text/plain;charset=utf-8")
+        || (std.os.Libc.fstat(fd, mut st) ?? -1) != 0 || (std.sys.stat_mode(st) & 0xf000) != 0x1000 {
+        drop_fd(fd)
+        return
+    }
+    try { std.os.fcntl_nonblocking(fd, true)? } catch {
+        std.os.Errno { .. } => { drop_fd(fd); return },
+    }
+    c.data.writers.push(PasteWriter { fd, generation: offer.generation })
+}
+
+priv fn flush_paste(mut c: Peer) needs { std.os.Libc } {
+    let writes = std.mem.take(mut c.data.writers)
+    let data = c.data.paste.view_of()
+    for w in writes {
+        let offset = w.sent
+        if w.generation == c.data.generation && c.focus != 0 && offset < data.len {
+            let end = std.num.min(offset+65536, data.len)
+            let sent = try { std.os.Libc.write(w.fd, data[offset..end])? } catch {
+                std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0i64 } else { -1i64 },
+            }
+            if sent >= 0 && offset+sent.to_u64() < data.len {
+                c.data.writers.push(PasteWriter { fd: w.fd, generation: w.generation, sent: offset+sent.to_u64() })
+                continue
+            }
+        }
+        drop_fd(w.fd)
+    }
+}

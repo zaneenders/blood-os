@@ -1,0 +1,218 @@
+namespace desktop
+
+priv struct Canvas {
+    priv width: u64, priv height: u64, priv cw: u64, priv ch: u64,
+    priv pixels: Vec<u32>,
+    priv sprite: PointerSprite = PointerSprite {},
+    priv under: Vec<u32> = [],
+    priv rex_space: u64 = 0,
+    priv rex_damage: Option<Bounds> = .None,
+    priv last_pointer: Option<Bounds> = .None,
+}
+
+priv fn canvas(w: Workspace) -> Canvas {
+    Canvas { width: w.width, height: w.height, cw: w.cell_width, ch: w.cell_height,
+        pixels: Vec.filled<u32>(w.width * w.height, 0) }
+}
+
+priv fn mix(a: u32, b: u32, amount: u32) -> u32 {
+    let first = 256 - amount
+    let rb = (((a & 0xff00ff) * first + (b & 0xff00ff) * amount) >> 8) & 0xff00ff
+    let g = (((a & 0xff00) * first + (b & 0xff00) * amount) >> 8) & 0xff00
+    0xff000000 | rb | g
+}
+
+priv fn rect(mut c: Canvas, x: u64, y: u64, width: u64, height: u64, color: u32) {
+    if x >= c.width || y >= c.height { return }
+    for j in y..std.num.min(y + height, c.height) {
+        let start = j * c.width + x
+        for i in start..(start + std.num.min(width, c.width - x)) { c.pixels[i] = color }
+    }
+}
+
+priv fn glyph(mut c: Canvas, x: u64, y: u64, cp: u32, fg: u32, flags: u32) needs { Display } {
+    if cp <= 32 || cp == 0xfe0e || cp == 0xfe0f { return }
+    if cp == '⌘' || cp == '⚠' {
+        let width = if (flags & 4) != 0 { c.cw * 2 } else { c.cw }
+        symbol(mut c, x, y, width, cp, fg)
+    } else if cp >= 0x2581 && cp <= 0x2588 {
+        let h = (c.ch * (cp - 0x2580).to_u64() + 7) / 8
+        rect(mut c, x, y + c.ch - h, c.cw, h, fg)
+    } else if cp == 0x2580 { rect(mut c, x, y, c.cw, c.ch / 2, fg) }
+    else { Display.glyph(mut c.pixels.view_of_mut(), c.width.to_u32(), x.to_u32(), y.to_u32(), cp, fg, flags) }
+}
+
+priv fn label(mut c: Canvas, x: u64, y: u64, text: str, color: u32, flags: u32) needs { Display } {
+    let left = x
+    for cp in text.chars() { glyph(mut c, left, y, cp, color, flags); left += c.cw }
+}
+
+/// Precompute the skyline and gradient once. No trig in the frame loop.
+priv fn wallpaper(mut c: Canvas) {
+    let colors: [u32; 6] = [0xfffb8466, 0xffe84d55, 0xffb92e50, 0xff731e46, 0xff441b3b, 0xff20182e]
+    for y in 0..c.height {
+        let value = (y * 256 / c.height).to_u32()
+        let shade = if value < 128 { mix(0xff211831, 0xffb53a52, value * 2) }
+            else { mix(0xffb53a52, 0xffffa472, (value - 128) * 2) }
+        rect(mut c, 0, y, c.width, 1, shade)
+    }
+    for layer in 0..6u64 {
+        let k = layer.to_f64()
+        for x in 0..c.width {
+            let u = x.to_f64() / c.width.to_f64()
+            let ridge = 0.44 + 0.083 * k + 0.135 * std.f64.sin(u * 4.8 + k * 0.55)
+                + 0.054 * std.f64.sin(u * 10.0 - k * 0.48) + 0.025 * std.f64.sin(u * 17.0 + k)
+            let top = (ridge * c.height.to_f64()).to_u64()
+            if top >= c.height { continue }
+            for y in top..c.height {
+                let shade = std.num.min(200u64, (y - top) * 680 / c.height).to_u32()
+                c.pixels[y * c.width + x] = mix(colors[layer], 0xff130e24, shade)
+            }
+        }
+    }
+}
+
+priv fn compose(mut c: Canvas, wall: Canvas, w: Workspace, incremental: bool = false) needs { Display } {
+    let previous = std.mem.replace(mut c.rex_space, 0)
+    c.rex_damage = .None
+    let covered = if w.way.shown { 2*c.ch*c.width+w.way.pixels.len() == c.pixels.len() }
+        else { w.maximized && !w.home && !w.way.dedicated }
+    if !covered { c.pixels.items.copy_from_slice(0, wall.pixels.view_of(), 0, wall.pixels.len()) }
+    desktop_bar(mut c, w, false)
+    if w.way.shown {
+        let top = 2*c.ch*c.width
+        if top+w.way.pixels.len() == c.pixels.len() {
+            c.pixels.items.copy_from_slice(top, w.way.pixels.view_of(), 0, w.way.pixels.len())
+        }
+        return
+    }
+    if w.way.dedicated {
+        let message = "Opening application"
+        label(mut c, (w.width-message.len()*c.cw)/2, (w.height-c.ch)/2, message, 0xfffff6f3, 1)
+        return
+    }
+    if w.home {
+        if w.picker.open { draw_picker(mut c, w); return }
+        if w.capture == .Toolbar { return }
+        let ch = c.ch
+        let cw = c.cw
+        let b = rex_button(w)
+        rounded(mut c, b, ch / 2, 0xffff8390, 0xfff35068)
+        label(mut c, b.x+(b.w-16*cw)/2, b.y+ch/2, ">_  Rex    Enter", 0xff190f20, 1)
+        if w.way.enabled {
+            let web = browser_button(w)
+            pill(mut c, web, ch/2, 0xff292039, 0xff8b7895, std.num.max(1u64, cw/8))
+            let text = if w.way.opening { "Opening Ladybird" }
+                else if w.way.front == 0 || w.way.browser { "Ladybird    ⌘B" }
+                else { "Ladybird" }
+            label(mut c, web.x+(web.w-std.text.char_count(text)*cw)/2, web.y+ch/2, text, 0xfffff6f2, 1)
+        }
+        if w.rex_failed {
+            label(mut c, (c.width - 26 * cw) / 2, b.y - 2 * ch, "Rex unavailable. Try again", 0xffffa4a8, 1)
+        }
+        return
+    }
+    let f = w.frame
+    let ch = c.ch
+    let cw = c.cw
+    if !w.maximized {
+        let radius = ch * 2
+        for y in std.num.max(f.y, radius)..(f.y + f.h + 2 * radius) {
+            let py = y - radius
+            if py < ch * 2 || py >= c.height { continue }
+            let dy = std.num.max(py, f.y + ch / 2) - std.num.min(py, f.y + f.h + ch / 2)
+            for x in std.num.max(f.x, radius)..(f.x + f.w + 2 * radius) {
+                let px = x - radius
+                if px >= c.width || (px >= f.x && px < f.x + f.w && py >= f.y && py < f.y + f.h) { continue }
+                let dx = std.num.max(px, f.x) - std.num.min(px, f.x + f.w)
+                let dist = dx * dx + dy * dy
+                if dist >= radius * radius { continue }
+                let at = py * c.width + px
+                let strength = 150 - dist * 150 / (radius * radius)
+                c.pixels[at] = mix(c.pixels[at], 0xff080612, (strength * strength / 150).to_u32())
+            }
+        }
+    }
+    let content = client_bounds(w)
+    let width = w.client.cols()*cw
+    let height = w.client.rows()*ch
+    // Extend through any fractional cells left by the maximized terminal grid.
+    // Avoid clearing the millions of pixels immediately replaced by the client.
+    let local = w.way.local_pixels.len() == width*height && width <= content.w && height <= content.h
+    if w.maximized && (local || (width <= content.w && height <= content.h && w.client.frame_pixels().len() == width*height)) {
+        rect(mut c, 0, f.y, c.width, content.y-f.y, 0xff14101f)
+        rect(mut c, 0, content.y, content.x, height, 0xff14101f)
+        rect(mut c, content.x+width, content.y, c.width-content.x-width, height, 0xff14101f)
+        rect(mut c, 0, content.y+height, c.width, c.height-content.y-height, 0xff14101f)
+    } else if w.maximized { rect(mut c, 0, f.y, c.width, c.height-f.y, 0xff14101f) }
+    else { rect(mut c, f.x, f.y, f.w, f.h, 0xff14101f) }
+    rect(mut c, f.x, f.y, f.w, 1, 0xff302a3d)
+    if w.client.codex_active() {
+        blood_rex.draw_codex_mark(mut c.pixels.view_of_mut(), c.width, f.x+2*cw, f.y+ch, 2*cw, 0xffddd5ef)
+    } else { label(mut c, f.x + cw, f.y + ch / 2, ">_", 0xffa69cb8, 1) }
+    draw_window_title(mut c, w)
+    let right = f.x + f.w - ch - cw / 2
+    rect(mut c, right, f.y + ch - cw / 2, cw, cw, 0xffd6d6e1)
+    rect(mut c, right + 1, f.y + ch - cw / 2 + 2, cw - 2, cw - 3, 0xff14101f)
+    if local {
+        let first = 0u64
+        let end = height
+        // Reuse pixels only for consecutive unobstructed frames in the
+        // same maximized space. Overlays, fullscreen apps and moves reset it.
+        if incremental && w.native_desktop && w.maximized && width == content.w && height == content.h &&
+            !w.launcher.open && w.capture != .Toolbar {
+            c.rex_space = w.space
+            if previous == w.space && w.way.local_damage is .Some((a,b)) && a <= b && b <= height {
+                first = a
+                end = b
+                c.rex_damage = .Some(box(content.x, content.y+a, width, b-a))
+            }
+        }
+        for row in first..end {
+            c.pixels.items.copy_from_slice((content.y+row)*c.width+content.x, w.way.local_pixels.view_of(), row*width, width)
+        }
+    } else { w.client.blit(mut c.pixels, c.width, content.x, content.y) }
+}
+
+priv fn arrow(mut c: Canvas, x: u64, y: u64) {
+    let size = std.num.min(48u64, c.ch * 3 / 2)
+    arrow_mask(mut c.sprite, size)
+    for dot in c.sprite.mask {
+        if x + dot.x >= c.width || y + dot.y >= c.height { continue }
+        let at = (y + dot.y)*c.width + x + dot.x
+        let ink = mix(0xff0b1019, 0xfff9fcff, (dot.fill*256 + 127)/255)
+        c.pixels[at] = mix(c.pixels[at], ink, (dot.alpha*256 + 127)/255)
+    }
+}
+
+priv fn frame_image(c: Canvas) -> image.Image {
+    let rgba = Vec.with_capacity<u8>(c.pixels.len() * 4)
+    for p in c.pixels {
+        rgba.push(((p >> 16) & 255).to_u8())
+        rgba.push(((p >> 8) & 255).to_u8())
+        rgba.push((p & 255).to_u8())
+        rgba.push(255)
+    }
+    image.Image { w: c.width.to_u32(), h: c.height.to_u32(), pixels: move rgba }
+}
+
+priv fn png(c: Canvas) -> Vec<u8> fails { image.Error } {
+    image.png_encode(frame_image(c))?
+}
+
+priv fn save(c: Canvas, path: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = png(c)?
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    write_png(move fd, path, bytes.view_of())?
+}
+
+priv fn write_png(move fd: std.os.Fd, path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    try { result?; closed? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.remove(path)?
+            fail std.sys.io(kind, path)
+        },
+    }
+}

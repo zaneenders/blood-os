@@ -1,0 +1,181 @@
+/// Pixel rendering into the desktop client buffer.
+namespace blood_rex
+
+/// A renderer can draw glyphs into the supplied pixels. The host owns
+/// presentation, window decorations, pointer and display lifecycle.
+pub service Glyphs {
+    fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32);
+    fn symbol(mut pixels: [u32], stride: u64, ch: u64, x: u64, y: u64, width: u64, cp: u32, fg: u32);
+}
+
+priv fn fill_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, color: u32) {
+    for row in y..std.num.min(y + h, c.height) {
+        let at = row * c.width
+        for col in x..std.num.min(x + w, c.width) { c.pixels[at + col] = color }
+    }
+}
+
+priv fn draw_background(mut c: Canvas, t: vt.Terminal, left: u64, start: u64, defaults: bool, repaint: Vec<bool> = []) {
+    let stop_y = std.num.min(t.rows(), c.origin_y + c.height / c.ch - start)
+    let stop_x = std.num.min(t.cols(), c.origin_x + c.width / c.cw - left)
+    for row in c.origin_y..stop_y {
+        if row < repaint.len() && !repaint[row] { continue }
+        let (lo, hi) = selection_span(t, row)
+        for col in c.origin_x..stop_x {
+            let style = t.style_at(row, col)
+            if col >= lo && col < hi { style = selected_style(style, t.modes().reverse_video) }
+            let rev = t.modes().reverse_video != style.has_attr(vt.ATTR_REVERSE)
+            if !defaults && !rev && style.bg() is .Default { continue }
+            let color = if rev { resolve_color(t, style.fg(), false) } else { resolve_color(t, style.bg(), true) }
+            fill_rect(mut c, (col - c.origin_x + left) * c.cw, (row - c.origin_y + start) * c.ch, c.cw, c.ch, color)
+        }
+    }
+}
+
+priv fn draw_scalar(mut c: Canvas, x: u64, y: u64, cp: u32, fg: u32, flags: u32) needs { Glyphs } {
+    if cp <= 32 || cp == vt.KITTY_PLACEHOLDER || cp == 0xfe0e || cp == 0xfe0f { return }
+    if cp == '⌘' || cp == '⚠' {
+        let width = if (flags & 4) != 0 { c.cw*2 } else { c.cw }
+        Glyphs.symbol(mut c.pixels.view_of_mut(), c.width, c.ch, x, y, width, cp, fg)
+    } else if cp >= 0x2581 && cp <= 0x2588 {
+        let h = (c.ch * (cp - 0x2580).to_u64() + 7) / 8
+        fill_rect(mut c, x, y + c.ch - h, c.cw, h, fg)
+    } else if cp == 0x2580 {
+        fill_rect(mut c, x, y, c.cw, c.ch / 2, fg)
+    } else {
+        Glyphs.glyph(mut c.pixels.view_of_mut(), c.width.to_u32(), x.to_u32(), y.to_u32(), cp, fg, flags)
+    }
+}
+
+priv fn draw_text(mut c: Canvas, t: vt.Terminal, left: u64, start: u64, block_cursor: bool = false,
+    repaint: Vec<bool> = []) needs { Glyphs } {
+    let cursor = t.cursor()
+    let stop_y = std.num.min(t.rows(), c.origin_y + c.height / c.ch - start)
+    let stop_x = std.num.min(t.cols(), c.origin_x + c.width / c.cw - left)
+    for row in c.origin_y..stop_y {
+        if row < repaint.len() && !repaint[row] { continue }
+        let (lo, hi) = selection_span(t, row)
+        for col in c.origin_x..stop_x {
+            let cell = t.cell(row, col)
+            if cell.raw() == 0 || cell.width() is .WideTail || (cell.width() is .Wide && col + 1 == stop_x) { continue }
+            let st = t.style_at(row, col)
+            if col >= lo && col < hi { st = selected_style(st, t.modes().reverse_video) }
+            if st.has_attr(vt.ATTR_HIDDEN) { continue }
+            let rev = t.modes().reverse_video != st.has_attr(vt.ATTR_REVERSE)
+            let fg = if rev { resolve_color(t, st.bg(), true) } else { resolve_color(t, st.fg(), false) }
+            if st.has_attr(vt.ATTR_DIM) { fg = composite(fg, resolve_color(t, st.bg(), true), 128) }
+            if block_cursor && row == cursor.row && col == cursor.col {
+                fg = packed(t.palette_color(.Background))
+            }
+            let flags: u32 = 0
+            if st.has_attr(vt.ATTR_BOLD) { flags = flags | 1 }
+            if st.has_attr(vt.ATTR_ITALIC) { flags = flags | 2 }
+            if cell.width() is .Wide { flags = flags | 4 }
+            let x = (col - c.origin_x + left) * c.cw
+            let y = (row - c.origin_y + start) * c.ch
+            let width = if cell.width() is .Wide { c.cw * 2 } else { c.cw }
+            if cell.tag() is .Grapheme {
+                let cluster = t.grapheme_at(row, col)
+                for scalar in cluster.chars() {
+                    if scalar == vt.KITTY_PLACEHOLDER { break }
+                    draw_scalar(mut c, x, y, scalar, fg, flags)
+                }
+            } else { draw_scalar(mut c, x, y, cell.codepoint(), fg, flags) }
+            if !(st.underline() is .None) {
+                let line = if st.underline_color() is .Default { fg } else { resolve_color(t, st.underline_color(), false) }
+                fill_rect(mut c, x, y + c.ch - 2, width, 1, line)
+                if st.underline() is .Double { fill_rect(mut c, x, y + c.ch - 4, width, 1, line) }
+            }
+            if st.has_attr(vt.ATTR_STRIKE) { fill_rect(mut c, x, y + c.ch / 2, width, 1, fg) }
+            if st.has_attr(vt.ATTR_OVERLINE) { fill_rect(mut c, x, y, width, 1, fg) }
+        }
+    }
+}
+
+priv fn render_pixels(mut c: Canvas, t: vt.Terminal, draws: [ImageDraw], show_cursor: bool, repaint: Vec<bool> = [])
+    needs { Glyphs }
+{
+    let left = c.left
+    let top = c.top
+    draw_background(mut c, t, left, top, true, repaint)
+    let behind = false
+    for d in draws {
+        if d.z >= -1073741824 { break }
+        raster_image(mut c, t, d, false)
+        behind = true
+    }
+    if behind { draw_background(mut c, t, left, top, false) }
+    for d in draws {
+        if d.z >= 0 { break }
+        if d.z >= -1073741824 { raster_image(mut c, t, d, false) }
+    }
+    let cursor = t.cursor()
+    let visible = show_cursor && cursor.visible && t.modes().cursor_visible && t.viewport_offset() == 0 &&
+        cursor.col >= c.origin_x && cursor.row >= c.origin_y &&
+        cursor.col-c.origin_x+left < c.width/c.cw && cursor.row-c.origin_y+top < c.height/c.ch
+    let block = visible && cursor.shape == .Block
+    let x = if visible { (left + cursor.col - c.origin_x)*c.cw } else { 0u64 }
+    let y = if visible { (top + cursor.row - c.origin_y)*c.ch } else { 0u64 }
+    let ink = packed(t.palette_color(.Cursor))
+    if block {
+        let wide = t.cell(cursor.row, cursor.col).width() is .Wide
+        fill_rect(mut c, x, y, if wide { 2*c.cw } else { c.cw }, c.ch, ink)
+    }
+    draw_text(mut c, t, left, top, block, repaint)
+    for d in draws { if d.z >= 0 { raster_image(mut c, t, d, false) } }
+    if visible && !block {
+        let stroke = std.num.min(std.num.min(c.cw, c.ch), std.num.max(2u64, c.ch/10))
+        if cursor.shape == .Bar { fill_rect(mut c, x, y, stroke, c.ch, ink) }
+        else { fill_rect(mut c, x, y+c.ch-stroke, c.cw, stroke, ink) }
+    }
+}
+
+priv fn render_embedded(mut w: Workspace, mut out: std.bytes.Bytes) needs { Glyphs } {
+    // While synchronized output is held, the VT can contain a partially
+    // replaced image store. Keep the last composed pixels for bar-only updates.
+    if w.graphics.refresh_pixels {
+        if pane_mode(w) || previewing(w) {
+            w.graphics.repaint.clear()
+            w.graphics.last_cursor = .None
+        }
+        if w.graphics.repaint.is_empty() {
+            canvas_grid(mut w.graphics.canvas, w.views[w.active].term, w.cell_width, w.cell_height,
+                w.cols, w.rows, 0, 0)
+        }
+        if pane_mode(w) { native_layers(mut w) }
+        else if !previewing(w) {
+            render_pixels(mut w.graphics.canvas, w.views[w.active].term, w.graphics.draws.view_of(),
+                !sidebar_focused(w) && !actions_open(w) && !pane_dialog(w), w.graphics.repaint)
+        }
+    }
+    if previewing(w) && docked(w) {
+        let x = w.graphics.canvas.left
+        let y = w.graphics.canvas.top
+        if w.sidebar.preview.loaded {
+            draw_background(mut w.graphics.canvas, w.sidebar.preview.screen, x, y, true)
+            draw_text(mut w.graphics.canvas, w.sidebar.preview.screen, x, y)
+        } else {
+            fill_rect(mut w.graphics.canvas, 0, 0, content_cols(w)*w.cell_width, w.rows*w.cell_height, RAIL_BG)
+            rail_line(mut w.graphics.canvas, x*w.cell_width, y*w.cell_height, content_cols(w),
+                w.sidebar.message, "", RAIL_MUTED, false)
+        }
+    } else if previewing(w) {
+        out.clear()
+        preview_header(mut out, w)
+        display_preview(mut w.graphics.canvas, w.sidebar.preview, out.view_of(), w.sidebar.message,
+            w.cols - sidebar_cols(w), content_rows(w))
+    }
+    if w.sidebar.open && w.cols >= 32 && content_rows(w) >= 6 {
+        native_sidebar(mut w.graphics.canvas, w.sidebar, sidebar_cols(w), content_rows(w),
+            sidebar_first(w), sidebar_rows(w), sidebar_step(w))
+    } else if w.sidebar.open && sidebar_cols(w) > 0 {
+        out.clear()
+        draw_sidebar(mut out, w, 0)
+        let width = sidebar_cols(w)
+        let panel = vt.Terminal.new(content_rows(w), width)
+        panel.feed(out.view_of())
+        draw_background(mut w.graphics.canvas, panel, w.cols - width, 0, true)
+        draw_text(mut w.graphics.canvas, panel, w.cols - width, 0)
+    }
+    native_actions(mut w)
+}

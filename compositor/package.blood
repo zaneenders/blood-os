@@ -1,0 +1,29 @@
+Package {
+    name: "desktop"
+    entry: "desktop.main"
+    src: "."
+    deps: [
+        Dep { name: "wayland", allow_ffi: true }
+        Dep { name: "blood_rex", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "graphics", allow_ffi: true }
+        Dep { name: "linuxvt", allow_ffi: true }
+        Dep { name: "pty", caps: [.Env], allow_ffi: true }
+        Dep { name: "vt" }
+        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+        Dep { name: "image" }
+        Dep { name: "time", caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_rex_console_*", "desktop_*", "libinput_*", "udev_*", "sd_bus_*", "sd_pid_get_session",
+            "sd_session_*", "getpgrp", "tcgetpgrp", "ioctl", "stat", "calloc", "free", "strcmp"
+            "localtime_r", "gmtime_r", "tzset", "strftime", "time", "sd_journal_print", "sd_journal_send",
+            "tcgetattr", "tcsetattr", "cfmakeraw", "tcflush", "poll", "explicit_bzero", "mlock", "munlock",
+            "pam_*", "getpwnam", "initgroups", "getuid", "geteuid", "getgid", "setgid", "setuid",
+            "fchown", "fchmod", "fork", "waitpid", "_exit", "chdir", "prctl", "close_range", "memcpy"
+        ]
+        linux: Link {
+            libs: ["input", "udev", "systemd", "pam"]
+        }
+    }
+}

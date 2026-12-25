@@ -1,0 +1,361 @@
+/// Draw from parsed VT cells, never by replaying the child's raw output on the login console.
+namespace blood_rex
+
+priv fn position(mut out: std.bytes.Bytes, row: u64, col: u64) {
+    out.push_str("\x1b[")
+    out.push_u64(row + 1)
+    out.push_byte(';')
+    out.push_u64(col + 1)
+    out.push_byte('H')
+}
+
+priv fn console_index(rgb: vt.Rgb) -> u64 {
+    let r = rgb.r.to_u64()
+    let g = rgb.g.to_u64()
+    let b = rgb.b.to_u64()
+    let peak = std.num.max(r, std.num.max(g, b))
+    if peak < 54 { return 0 }
+    if peak - std.num.min(r, std.num.min(g, b)) < 35 {
+        if peak < 125 { return 8 }
+        return if peak < 204 { 7 } else { 15 }
+    }
+    let threshold = (peak + std.num.min(r, std.num.min(g, b))) / 2
+    let idx: u64 = if peak > 193 { 8 } else { 0 }
+    if r > threshold { idx += 1 }
+    if g > threshold { idx += 2 }
+    if b > threshold { idx += 4 }
+    idx
+}
+
+priv fn adjusted_color(t: vt.Terminal, c: vt.Color, bg: bool) -> vt.Color {
+    let rgb: Option<vt.Rgb> = match c {
+        .Default => if bg { t.palette.bg_override } else { t.palette.fg_override },
+        .Indexed(n) => if n.to_u64() < t.palette.overrides.len() { t.palette.overrides[n.to_u64()] } else { .None },
+        .Rgb { .. } => return c,
+    }
+    if rgb is .Some(v) { return .Rgb { r: v.r, g: v.g, b: v.b } }
+    terminal_base_color(t, c, bg)
+}
+
+priv fn color_code(mut out: std.bytes.Bytes, t: vt.Terminal, c: vt.Color, bg: bool, console: bool) {
+    let base: u64 = if bg { 40 } else { 30 }
+    let index: u64 = match adjusted_color(t, c, bg) {
+        .Default => return,
+        .Indexed(n) => if n < 16 || !console { n.to_u64() }
+            else { console_index(t.palette_color(.Palette(n))) },
+        .Rgb { r, g, b } => {
+            if !console {
+                out.push_str(if bg { ";48;2;" } else { ";38;2;" })
+                out.push_u64(r.to_u64())
+                out.push_byte(';')
+                out.push_u64(g.to_u64())
+                out.push_byte(';')
+                out.push_u64(b.to_u64())
+                return
+            }
+            console_index(vt.Rgb.new(r, g, b))
+        },
+    }
+    if index >= 16 {
+        out.push_str(if bg { ";48;5;" } else { ";38;5;" })
+        out.push_u64(index)
+    } else {
+        out.push_byte(';')
+        out.push_u64(if index < 8 { base + index } else { base + 60 + index - 8 })
+    }
+}
+
+priv fn attributes(mut out: std.bytes.Bytes, t: vt.Terminal, st: vt.Style, reverse: bool, console: bool) {
+    out.push_str("\x1b[0")
+    if st.has_attr(vt.ATTR_BOLD) { out.push_str(";1") }
+    if st.has_attr(vt.ATTR_DIM) { out.push_str(";2") }
+    if st.has_attr(vt.ATTR_ITALIC) { out.push_str(";3") }
+    if !(st.underline() is .None) {
+        out.push_str(";4")
+        if !console && !(st.underline() is .Single) {
+            out.push_byte(':')
+            out.push_u64(st.underline().to_u64())
+        }
+    }
+    if !console {
+        if st.has_attr(vt.ATTR_BLINK) { out.push_str(";5") }
+        if st.has_attr(vt.ATTR_OVERLINE) { out.push_str(";53") }
+        match st.underline_color() {
+            .Default => (),
+            .Indexed(n) => { out.push_str(";58;5;"); out.push_u64(n.to_u64()) },
+            .Rgb { r, g, b } => {
+                out.push_str(";58;2;")
+                out.push_u64(r.to_u64())
+                out.push_byte(';')
+                out.push_u64(g.to_u64())
+                out.push_byte(';')
+                out.push_u64(b.to_u64())
+            },
+        }
+    }
+    if st.has_attr(vt.ATTR_REVERSE) != reverse { out.push_str(";7") }
+    if st.has_attr(vt.ATTR_STRIKE) { out.push_str(";9") }
+    color_code(mut out, t, st.fg(), false, console)
+    color_code(mut out, t, st.bg(), true, console)
+    out.push_byte('m')
+}
+
+priv fn safe_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 32 || (cp >= 127 && cp < 160) { out.push_byte(' ') }
+    else if cp < 127 { out.push_byte(cp.to_u8()) }
+    else { let _ = out.push_scalar(cp) }
+}
+
+priv fn paint_row(mut out: std.bytes.Bytes, t: vt.Terminal, row: u64, reverse: bool, console: bool) {
+    paint_row_at(mut out, t, row, row, reverse, console)
+}
+
+priv fn paint_row_at(mut out: std.bytes.Bytes, t: vt.Terminal, row: u64, target: u64, reverse: bool, console: bool) {
+    paint_span(mut out, t, row, target, 0, 0, t.cols(), reverse, console, true)
+}
+
+priv fn paint_span(mut out: std.bytes.Bytes, t: vt.Terminal, row: u64, target: u64,
+    x: u64, source: u64, count: u64, reverse: bool, console: bool, trim: bool)
+{
+    position(mut out, target, x)
+    out.push_str("\x1b[0m")
+    let last = source + count
+    let (lo, hi) = selection_span(t, row)
+    if trim && !reverse && t.palette.bg_override is .None && t.palette.base_bg == vt.DEFAULT_BG_DARK {
+        while last > hi && t.cell(row, last - 1).raw() == 0 { last -= 1 }
+    }
+    let previous = vt.Style.default()
+    if reverse || t.palette.fg_override is .Some(_) || t.palette.bg_override is .Some(_) ||
+        t.palette.base_fg != vt.DEFAULT_FG_DARK || t.palette.base_bg != vt.DEFAULT_BG_DARK {
+        attributes(mut out, t, previous, reverse, console)
+    }
+    for col in source..last {
+        let c = t.cell(row, col)
+        if c.width() is .WideTail { if col == source { out.push_byte(' ') }; continue }
+        if c.width() is .Wide && col + 1 == last { out.push_byte(' '); continue }
+        let style = if c.raw() == 0 { vt.Style.default() } else { t.style_at(row, col) }
+        if col >= lo && col < hi { style = selected_style(style, reverse) }
+        if style != previous {
+            attributes(mut out, t, style, reverse, console)
+            previous = style
+        }
+        if style.has_attr(vt.ATTR_HIDDEN) {
+            out.push_byte(' ')
+            if c.width() is .Wide { out.push_byte(' ') }
+        } else if c.tag() is .Grapheme {
+            let cluster = t.grapheme_at(row, col)
+            for scalar in cluster.chars() {
+                if scalar == vt.KITTY_PLACEHOLDER { out.push_byte(' '); break }
+                safe_scalar(mut out, scalar)
+            }
+        } else if c.codepoint() == vt.KITTY_PLACEHOLDER { out.push_byte(' ')
+        } else { safe_scalar(mut out, c.codepoint()) }
+    }
+    out.push_str("\x1b[0m")
+    if trim && last < t.cols() { out.push_str("\x1b[K") }
+}
+
+/// All interface text is printable ASCII, so lengths are also column counts.
+priv fn clipped(mut out: std.bytes.Bytes, s: str, cols: u64) {
+    out.push_str(ui.tokens.fit(action_label(s), cols, .Right))
+}
+
+priv fn status_style(mut out: std.bytes.Bytes, w: Workspace, active: bool) {
+    if w.console {
+        out.push_str(if active { "\x1b[0;30;47m" } else { "\x1b[0;37;40m" })
+    } else {
+        out.push_str(if active { "\x1b[0;1;38;2;14;35;36;48;2;115;225;197m" }
+            else { "\x1b[0;38;2;183;196;212;48;2;30;39;53m" })
+    }
+}
+
+/// Draw and hit-test the same visible slots, including compact window bars.
+priv fn bar_tab(w: Workspace, slot: u64) -> Option<(bool, bool)> {
+    if slot == 0 { return .None }
+    if previewing(w) {
+        if slot > w.sidebar.preview.blocks.len() { return .None }
+        return .Some((slot == selected_slot(w), false))
+    }
+    if slot > w.layout.windows.len() && lookup(w, slot) is .None { return .None }
+    if selected_slot(w) == slot { return .Some((true, false)) }
+    let unread = for p in w.views { if p.slot == slot && p.unread { break true } } else { false }
+    .Some((false, unread))
+}
+
+priv fn footer_slots(w: Workspace) -> (u64, u64) {
+    let width = if w.cols >= 45 { w.cols - 11 } else { w.cols }
+    tab_range(w, std.num.clamp(width/4, 1u64, 9u64))
+}
+
+priv fn tab_at(w: Workspace, col: u64) -> Option<u64> {
+    let start = if w.cols >= 45 { 11u64 } else { 0u64 }
+    let (first, end) = footer_slots(w)
+    for slot in first..end {
+        if bar_tab(w, slot) is .None { continue }
+        let width = 2 + "$slot".len()
+        if col >= start && col < start + width && col < w.cols { return .Some(slot) }
+        start += width
+    }
+    .None
+}
+
+priv fn footer(mut out: std.bytes.Bytes, w: Workspace) -> Option<(u64, u64)> {
+    if (!w.bar || w.rows < 3) && w.notice.is_empty() { return .None }
+    let link = Option<(u64, u64)>.None
+    position(mut out, w.rows - 1, 0)
+    status_style(mut out, w, false)
+    out.push_str("\x1b[K")
+    if !w.notice.is_empty() {
+        clipped(mut out, notice_title(w), w.cols)
+    } else {
+        let preview = previewing(w)
+        let offset = if preview { w.sidebar.preview.screen.viewport_offset() } else { w.views[w.active].term.viewport_offset() }
+        let used: u64 = 0
+        if w.cols >= 45 {
+            out.push_str("\x1b[1m BLOOD-REX ")
+            used = 11
+        }
+        let (first, limit) = footer_slots(w)
+        for slot in first..limit {
+            let .Some((selected, unread)) = bar_tab(w, slot) else { continue }
+            let marker = if unread && !selected { "*" } else { " " }
+            let glyph = if w.rex && !preview { activity_mark(window_activity(w, slot)) } else { " " }
+            let tab = "$marker$slot$glyph"
+            if used >= w.cols { break }
+            status_style(mut out, w, selected)
+            clipped(mut out, tab, w.cols - used)
+            used += tab.len()
+        }
+        let hint = if preview { "Esc Back  " }
+            else if offset != 0 { "History +$offset   Esc live  " }
+            else if w.rex { "Ctrl+] detach  " }
+            else if w.console && !w.native_keys { "Alt / Option + 1-9  " }
+            else { "Super / Meta + 1-9  " }
+        let name = w.session_label.clone()
+        if w.rex && !preview {
+            let p = w.views[w.active]
+            let status = activity_text(p.activity, p.caption.codex)
+            if !status.is_empty() { name = "$status  $name" }
+        }
+        let label = action_label(if preview { w.sidebar.preview.label.clone() } else { remote_title(w, name) })
+        if w.rex && !label.is_empty() && used + hint.len() + 4 < w.cols {
+            let room = std.num.min(w.cols - used - hint.len() - 3, 30u64)
+            let n = std.num.min(room, std.text.str_width(label))
+            status_style(mut out, w, false)
+            out.push_str("  ")
+            clipped(mut out, label, n)
+            used += 2 + n
+        }
+        if offset == 0 {
+            let nav = if w.rex && w.console && w.native_keys { "Cmd+/ sessions   " }
+                else if w.rex { "Super+/ sessions   " }
+                else if w.console && w.native_keys { "Cmd+Up/Down history   " } else { "Shift+PgUp history   " }
+            if used + hint.len() + nav.len() < w.cols {
+                let end = w.cols - hint.len()
+                if w.rex { link = .Some((end - nav.len(), end)) }
+                hint = "$nav$hint"
+            }
+        }
+        if used + hint.len() < w.cols {
+            position(mut out, w.rows - 1, w.cols - hint.len())
+            status_style(mut out, w, false)
+            out.push_str(hint)
+        }
+    }
+    out.push_str("\x1b[0m")
+    link
+}
+
+priv fn paint_terminal(mut w: Workspace, mut out: std.bytes.Bytes, restore: Option<u64>, reverse: bool, images_changed: bool) {
+    let i = w.active
+    let native = w.native_images && !w.sidebar.open
+    if !native && !w.graphics.uploads.is_empty() {
+        clear_host_images(mut out, w.graphics)
+        w.graphics.uploads.clear()
+    }
+    let full = w.redraw || w.views[i].palette_changed || (!native && images_changed)
+        || reverse != w.views[i].previous_reverse || w.views[i].term.viewport_offset() != 0
+    for row in 0..w.views[i].term.rows() {
+        if full || w.views[i].term.is_dirty(row) || restore == .Some(row) {
+            paint_row(mut out, w.views[i].term, row, reverse, w.console)
+        }
+    }
+    if images_changed && native {
+        sync_images(mut out, mut w.graphics, w.views[i].term, w.redraw)
+    }
+    if !native && !w.graphics.draws.is_empty() {
+        canvas_size(mut w.graphics.canvas, w.views[i].term, 1, 2, w.views[i].term.rows())
+        for d in w.graphics.draws { raster_image(mut w.graphics.canvas, w.views[i].term, d, true) }
+        paint_blocks(mut out, w.graphics.canvas, w.views[i].term, w.console)
+    }
+}
+
+/// Return whether there is a new frame. Only a terminal host consumes
+/// escape sequences. The desktop renders the prepared cells into pixels.
+priv fn paint(mut w: Workspace, mut out: std.bytes.Bytes, now: u64) -> bool {
+    out.clear()
+    if pane_mode(w) { return paint_panes(mut w, mut out, now) }
+    let i = w.active
+    let held = w.views[i].hold_since
+    let ready = held == 0 || now >= held + 1_000_000_000u64
+    if ready && w.graphics.deadline != 0 && w.graphics.deadline <= now {
+        if tick_images(mut w.graphics, mut w.views[i].term, now) { w.views[i].changed = true }
+    }
+    let preview = previewing(w)
+    let draw = w.redraw || (w.views[i].changed && ready && !preview)
+    w.graphics.refresh_pixels = draw
+    let pointer_changed = !w.embedded && w.pointer.dirty && (ready || w.redraw)
+    if !draw && !w.status_dirty && !pointer_changed { return false }
+    let restore = if pointer_changed { w.pointer.last_row } else { Option<u64>.None }
+    if !w.embedded {
+        out.push_str("\x1b[?25l")
+        if w.redraw { out.push_str("\x1b[0m\x1b[2J") }
+    }
+    if draw && !preview {
+        let reverse = w.views[i].term.modes().reverse_video
+        let images_changed = update_graphics(mut w.graphics, w.views[i].term, w.redraw)
+        let _ = tick_images(mut w.graphics, mut w.views[i].term, now)
+        if !w.embedded { paint_terminal(mut w, mut out, restore, reverse, images_changed) }
+        else {
+            let t = w.views[i].term
+            let row = t.cursor().row
+            w.graphics.repaint.clear()
+            if !w.redraw && !w.views[i].palette_changed && !images_changed && w.graphics.draws.is_empty() &&
+                reverse == w.views[i].previous_reverse && t.viewport_offset() == 0 &&
+                w.graphics.canvas.owner == t.instance_id() && w.graphics.canvas.width == w.cols*w.cell_width &&
+                w.graphics.canvas.height == w.rows*w.cell_height && t.rows() == w.rows && t.cols() == content_cols(w) &&
+                w.graphics.last_cursor is .Some(previous) {
+                for r in 0..t.rows() { w.graphics.repaint.push(r == previous || r == row || t.is_dirty(r)) }
+            }
+            w.graphics.last_cursor = .Some(row)
+        }
+        w.views[i].palette_changed = false
+        w.views[i].previous_reverse = reverse
+        w.views[i].changed = false
+        w.views[i].term.clear_dirty()
+    } else if !preview && restore is .Some(row) && row < content_rows(w) {
+        paint_row(mut out, w.views[i].term, row, w.views[i].term.modes().reverse_video, w.console)
+        if !w.graphics.draws.is_empty() {
+            paint_blocks(mut out, w.graphics.canvas, w.views[i].term, w.console)
+        }
+    }
+    if !w.embedded {
+        if w.redraw || w.status_dirty || restore == .Some(w.rows - 1) ||
+            w.views[i].term.viewport_offset() != 0 { w.session_link = footer(mut out, w) }
+        if preview { paint_preview(mut out, w) }
+        if w.sidebar.open && sidebar_cols(w) > 0 { draw_sidebar(mut out, w, w.cols - sidebar_cols(w)) }
+        paint_actions(mut out, w)
+        if w.native_keys && w.mouse && (ready || w.redraw) {
+            text_pointer(mut out, mut w)
+            w.pointer.dirty = false
+        }
+        let cursor = w.views[i].term.cursor()
+        if !actions_open(w) && !pane_dialog(w) && !w.sidebar.open && cursor.visible && w.views[i].term.modes().cursor_visible && w.views[i].term.viewport_offset() == 0 {
+            position(mut out, cursor.row, cursor.col)
+            out.push_str("\x1b[?25h")
+        }
+    }
+    w.redraw = false
+    w.status_dirty = false
+    true
+}

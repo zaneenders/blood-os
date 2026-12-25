@@ -1,0 +1,14 @@
+namespace blood_rex
+
+/// Geometry and compositing tests run without loading a system font.
+/// A single marked pixel makes glyph position and foreground observable.
+priv layer TestGlyphs: Glyphs {
+    fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32) {
+        let i = y.to_u64()*stride.to_u64() + x.to_u64()
+        if i < pixels.len { pixels[i] = fg }
+    }
+    fn symbol(mut pixels: [u32], stride: u64, ch: u64, x: u64, y: u64, width: u64, cp: u32, fg: u32) {
+        let i = y*stride + x
+        if i < pixels.len { pixels[i] = fg }
+    }
+}

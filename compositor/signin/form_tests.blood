@@ -1,0 +1,123 @@
+namespace desktop
+
+priv fn click_control(mut s: SignIn, mut field: [u8], item: Choice) needs { PrivateInput, std.test.Asserts } {
+    let b = control(s, item)
+    form_pointer(mut s, mut field, .Motion { x: (b.x + b.w/2).to_f64(), y: (b.y + b.h/2).to_f64(), absolute: true })
+    assert hit(s) == item
+    form_pointer(mut s, mut field, .Button { code: 272, down: true })
+    form_pointer(mut s, mut field, .Button { code: 272, down: false })
+}
+
+test "the two centered fields clear secrets when switching accounts" {
+    provide { PrivateInput } {
+        for width in [640u64, 1280u64, 2560u64] {
+            let s = sign_in(width, width * 5 / 8, "alex")
+            let field = [0u8; 512]
+            assert s.focus == .Password && s.user == "alex"
+            let b = control(s, .Password)
+            assert b.x + b.w / 2 == width / 2
+            append_scalar(mut s, mut field, 'x')
+            let before = std.perf.now_ns()
+            click_control(mut s, mut field, .Username)
+            assert s.touched >= before && s.touched <= std.perf.now_ns()
+            assert field == [0u8; 512] && s.length == 0
+            form_key(mut s, mut field, 'u', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            click_control(mut s, mut field, .Password)
+            assert s.focus == .Username && !s.notice.is_empty()
+            for ch in "riley".chars() { append_scalar(mut s, mut field, ch) }
+            click_control(mut s, mut field, .Password)
+            assert s.user == "riley" && !s.busy && s.focus == .Password
+            form_key(mut s, mut field, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert !s.busy
+            append_scalar(mut s, mut field, 'y')
+            form_key(mut s, mut field, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert s.busy && s.dots == 1
+        }
+    }
+}
+
+test "Command slash does not change the form or enter characters" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc, PrivateInput } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let s = sign_in(1280, 800, "alex")
+                let field = [0u8; 512]
+                let keys = ConsoleKeys {}
+                keys.layout[53] = '/'
+                keys.layout[53+128] = '?'
+                append_scalar(mut s, mut field, 'a')
+                assert key_report(mut s, mut keys, mut field, [125, 53, 53, 253, 53, 181])
+                assert s.length == 1 && field[0] == 'a'
+                assert key_report(mut s, mut keys, mut field, [126, 53, 181, 254])
+                assert s.focus == .Password && s.length == 1
+                assert key_report(mut s, mut keys, mut field, [53, 181])
+                assert field[1] == '/' && s.length == 2
+                assert !key_report(mut s, mut keys, mut field, [29, 56, 1])
+            }
+        }
+    }
+}
+
+test "tab moves between name and password and Escape restores the local account" {
+    provide { PrivateInput } {
+        let s = sign_in(640, 480, "alex")
+        let field = [0u8; 512]
+        form_key(mut s, mut field, terminal.KEY_TAB, 0, terminal.KEY_PRESS, .None)
+        assert s.focus == .Username
+        form_key(mut s, mut field, terminal.KEY_TAB, terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        assert s.focus == .Password
+        click_control(mut s, mut field, .Username)
+        erase_scalar(mut s, mut field)
+        assert s.user == "ale"
+        form_key(mut s, mut field, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert s.user == "alex" && s.focus == .Password
+    }
+}
+
+test "multi-byte input, delete, escape and switching VTs clear all bytes" {
+    provide { PrivateInput } {
+        let s = sign_in(1280, 800, "alex")
+        let field = [0u8; 512]
+        let keys = ConsoleKeys {}
+        for ch in "Aé€🎈".chars() { append_scalar(mut s, mut field, ch) }
+        assert s.dots == 4 && s.length == 10 && field[10] == 0
+        erase_scalar(mut s, mut field)
+        assert s.dots == 3 && s.length == 6 && field[6] == 0 && field[9] == 0
+        form_key(mut s, mut field, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert field == [0u8; 512] && s.dots == 0 && s.user == "alex"
+        for i in 0..520u64 { append_scalar(mut s, mut field, 'x') }
+        assert s.length == 511 && field[511] == 0
+        keys.down[42] = true
+        reset_form(mut s, mut keys, mut field)
+        assert field == [0u8; 512] && s.length == 0 && s.dots == 0 && !keys.down[42]
+    }
+}
+
+test "offscreen login draws the bundled font and shows the same pixels for equal-length secrets" {
+    provide { linuxvt.Fonts, std.Unsafe, PrivateInput } {
+        let .Some(font) = open_font(true) else { assert false; return }
+        defer linuxvt.Typeface.close(move font)
+        let s = sign_in(1280, 800, "alex")
+        let field = [0u8; 512]
+        let wall = screen(s)
+        let a = screen(s)
+        let b = screen(s)
+        paint(mut a, wall, mut font, s, "06:15")
+        let light = 0u64
+        for y in 4..40u64 {
+            for x in 50..130u64 {
+                assert a.pixels[y*a.width + x] == CHROME
+            }
+            for x in 1100..1280u64 {
+                if (a.pixels[y*a.width + x] & 255) > 120 { light += 1 }
+            }
+        }
+        assert light > 40
+        append_scalar(mut s, mut field, 'A')
+        paint(mut a, wall, mut font, s, "06:15")
+        clear_entry(mut s, mut field)
+        append_scalar(mut s, mut field, 'Z')
+        paint(mut b, wall, mut font, s, "06:15")
+        assert a.pixels == b.pixels
+    }
+}

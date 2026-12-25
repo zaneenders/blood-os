@@ -1,0 +1,166 @@
+/// Compute a single cell layout for sizing VTs, rendering and hit testing.
+/// Coordinates are relative to the content, excluding sidebar, title and pad.
+namespace blood_rex
+
+@derive(Copy, Eq)
+priv struct CellRect {
+    priv x: u64 = 0, priv y: u64 = 0,
+    priv cols: u64 = 1, priv rows: u64 = 1,
+}
+
+priv fn covers(r: CellRect, x: u64, y: u64) -> bool {
+    x >= r.x && x < r.x + r.cols && y >= r.y && y < r.y + r.rows
+}
+
+priv fn full_area(w: Workspace) -> CellRect { CellRect { cols: content_cols(w), rows: content_rows(w) } }
+
+priv fn scaled_edge(fraction: f64, span: u64) -> u64 {
+    (std.num.clamp(fraction, 0.0, 1.0)*span.to_f64() + 0.5).to_u64()
+}
+
+priv fn layer_area(b: FractionRect, within: CellRect) -> CellRect {
+    let x = std.num.min(scaled_edge(b.x, within.cols), within.cols - 1)
+    let y = std.num.min(scaled_edge(b.y, within.rows), within.rows - 1)
+    let right = std.num.max(x + 1, scaled_edge(b.x + b.width, within.cols))
+    let bottom = std.num.max(y + 1, scaled_edge(b.y + b.height, within.rows))
+    CellRect { x: x + within.x, y: y + within.y, cols: right - x, rows: bottom - y }
+}
+
+@derive(Eq)
+priv struct PaneDivider {
+    priv id: str,
+    priv parent: CellRect, priv area: CellRect,
+    priv vertical: bool, priv before: str, priv after: str,
+}
+
+priv struct PanePlace {
+    priv block: str,
+    priv heading: bool = false,
+    priv area: CellRect,
+}
+
+priv struct PaneLayer {
+    priv id: str,
+    priv floating: bool,
+    priv area: CellRect,
+    priv panes: Vec<PanePlace> = [],
+    priv borders: Vec<PaneDivider> = [],
+}
+
+priv fn first_leaf(layer: RexLayer, start: u64) -> str {
+    let i = start
+    while layer.nodes[i].before != 0 { i = layer.nodes[i].before }
+    layer.nodes[i].block.clone()
+}
+
+// A one-cell divider is shared by both children. Round only once, then
+// assign the remainder to the second child, even on an odd or nested grid.
+priv fn layout_node(mut frame: PaneLayer, layer: RexLayer, index: u64, end: u64, rect: CellRect, focus: str) {
+    let node = layer.nodes[index]
+    if node.before == 0 {
+        let area = rect
+        let heading = layer.nodes.len() > 1 && area.rows >= 7 && area.cols >= 12
+        if heading { area.y += 1; area.rows -= 1 }
+        frame.panes.push(PanePlace { block: node.block.clone(), area, heading })
+        return
+    }
+    let span = if node.vertical { rect.rows } else { rect.cols }
+    if span < 3 {
+        // On a one- or two-cell axis only the focused subtree fits.
+        let target = node.before
+        for i in node.after..end {
+            if layer.nodes[i].block == focus { target = node.after; break }
+        }
+        layout_node(mut frame, layer, target, if target == node.after { end } else { node.after }, rect, focus)
+        return
+    }
+    let cells = std.num.clamp(scaled_edge(node.ratio, span - 1), 1u64, span - 2)
+    let first = rect
+    let second = rect
+    let gap = rect
+    if node.vertical {
+        first.rows = cells
+        gap.rows = 1
+        gap.y += cells
+        second.y += cells + 1
+        second.rows -= cells + 1
+    } else {
+        first.cols = cells
+        gap.cols = 1
+        gap.x += cells
+        second.x += cells + 1
+        second.cols -= cells + 1
+    }
+    frame.borders.push(PaneDivider { id: node.split.clone(), parent: rect, area: gap,
+        vertical: node.vertical, before: first_leaf(layer, node.before), after: first_leaf(layer, node.after) })
+    layout_node(mut frame, layer, node.before, node.after, first, focus)
+    layout_node(mut frame, layer, node.after, end, second, focus)
+}
+
+priv fn single_layer(block: str, area: CellRect) -> PaneLayer {
+    PaneLayer { id: "", floating: false, area, panes: [PanePlace { block: block.clone(), area }] }
+}
+
+priv fn pane_grid(w: Workspace, slot: u64) -> Vec<PaneLayer> {
+    let full = full_area(w)
+    let layers = Vec.new<PaneLayer>()
+    if slot == 0 || slot > w.layout.windows.len() {
+        if lookup(w, slot) is .Some(i) { layers.push(single_layer(w.views[i].block_id, full)) }
+        return layers
+    }
+    let window = w.layout.windows[slot - 1]
+    if !window.zoomed.is_empty() && window.zoomed != window.tiled_zoomed {
+        // A zoomed float covers even the other floating layers.
+        layers.push(single_layer(window.zoomed, full))
+        return layers
+    }
+    for layer in window.layers {
+        if layer.minimized || layer.nodes.is_empty() { continue }
+        if !layer.floating && !window.tiled_zoomed.is_empty() {
+            layers.push(single_layer(window.tiled_zoomed, full))
+            continue
+        }
+        let area = if layer.floating { layer_area(layer.bounds, full) } else { full }
+        let frame = PaneLayer { id: layer.id.clone(), floating: layer.floating, area }
+        let body = area
+        if layer.floating && area.rows > 1 { body.y += 1; body.rows -= 1 }
+        if layer.nodes.len() > 1 && layer.nodes[0].before == 0 {
+            // Old views without split metadata can still show their focused VT.
+            let selected = first_leaf(layer, 0)
+            for node in layer.nodes { if node.block == window.focused { selected = node.block.clone() } }
+            frame.panes.push(PanePlace { block: selected, area: body })
+        } else { layout_node(mut frame, layer, 0, layer.nodes.len(), body, window.focused) }
+        layers.push(move frame)
+    }
+    layers
+}
+
+priv fn pane_area(layers: Vec<PaneLayer>, id: str) -> Option<CellRect> {
+    for layer in layers {
+        for pane in layer.panes {
+            if pane.block == id { return .Some(pane.area) }
+        }
+    }
+    .None
+}
+
+priv fn pane_areas(w: Workspace) -> Map<str, CellRect> {
+    let areas = Map.new<str, CellRect>()
+    for i in 0..w.layout.windows.len() {
+        let layers = pane_grid(w, i + 1)
+        for layer in layers {
+            for pane in layer.panes { areas.insert(pane.block.clone(), pane.area) }
+        }
+    }
+    areas
+}
+
+priv fn pane_mode(w: Workspace) -> bool {
+    if !w.rex || previewing(w) || w.views.is_empty() { return false }
+    let t = w.views[w.active].term
+    if t.cols() != content_cols(w) || t.rows() != content_rows(w) { return true }
+    let slot = w.views[w.active].slot
+    if slot == 0 || slot > w.layout.windows.len() { return false }
+    let layers = w.layout.windows[slot - 1].layers
+    layers.len() != 1 || layers[0].nodes.len() != 1 || layers[0].floating
+}

@@ -1,0 +1,81 @@
+/// A client cursor is a regular surface with a hot spot. Keep its pixels
+/// separate from the desktop so pointer motion need not recompose a window.
+namespace wayland
+
+pub struct Cursor {
+    priv width: u64 = 0, priv height: u64 = 0,
+    priv x: i64 = 0, priv y: i64 = 0, priv pixels: Vec<u32> = [],
+}
+
+priv fn set_cursor(mut c: Peer, req: Request, data: [u8]) fails { Invalid } {
+    if req.op != 0 { fail bad("invalid pointer request") }
+    exact(data, 4)?
+    let sid = word(data, 1)?
+    let token = word(data, 0)?
+    if c.pointer == 0 || token != c.enter_serial { return }
+    if sid != 0 {
+        let i = index_of(c, sid)?
+        let kind = c.surfaces[i].kind
+        if (kind != .Surface && kind != .Cursor) || c.surfaces[i].xdg != 0 {
+            fail protocol_error(req.id, 0, "invalid cursor surface")
+        }
+        c.surfaces[i].kind = .Cursor
+        c.surfaces[i].x = 0
+        c.surfaces[i].y = 0
+    }
+    c.cursor = .Some(sid)
+    c.hot_x = signed(data, 2)?
+    c.hot_y = signed(data, 3)?
+    c.dirty = true
+}
+
+priv fn cursor_image(c: Peer, sid: u32, hot_x: i64, hot_y: i64) -> Option<Cursor> {
+    if sid == 0 { return .Some(Cursor {}) }
+    let i = index_of(c, sid) ?? return .None
+    let s = c.surfaces[i]
+    let (width, height) = logical_size(s)
+    if width > 512 || height > 512 || s.pixels.is_empty() { return .None }
+    let pixels = Vec.with_capacity<u32>(width*height)
+    for y in 0..height {
+        for x in 0..width {
+            let color = s.pixels[pixel_at(s, x, y)]
+            pixels.push(if s.front.opaque { color | 0xff000000 } else { color })
+        }
+    }
+    .Some(Cursor { width, height, x: s.x-hot_x, y: s.y-hot_y, pixels: move pixels })
+}
+
+pub fn Server.cursor(s: Server) -> Option<Cursor> {
+    for c in s.peers {
+        if c.drag.icon != 0 { return cursor_image(c, c.drag.icon, 0, 0) }
+        if c.pointer != 0 && c.cursor is .Some(sid) { return cursor_image(c, sid, c.hot_x, c.hot_y) }
+    }
+    .None
+}
+
+pub fn Cursor.draw(cursor: Cursor, mut pixels: Vec<u32>, mut under: Vec<u32>, stride: u64, px: u64, py: u64, restore: bool) {
+    if stride == 0 { return }
+    let ox = px.to_i64()+cursor.x
+    let oy = py.to_i64()+cursor.y
+    let left = std.num.max(0i64, ox)
+    let top = std.num.max(0i64, oy)
+    let right = std.num.min(stride.to_i64(), ox+cursor.width.to_i64())
+    let bottom = std.num.min((pixels.len()/stride).to_i64(), oy+cursor.height.to_i64())
+    if !restore { under.clear() }
+    if left >= right || top >= bottom { return }
+    let n = 0u64
+    for y in top..bottom {
+        for x in left..right {
+            let at = y.to_u64()*stride + x.to_u64()
+            if restore {
+                if n >= under.len() { return }
+                pixels[at] = under[n]
+                n += 1
+            } else {
+                let src = (y-oy).to_u64()*cursor.width+(x-ox).to_u64()
+                under.push(pixels[at])
+                pixels[at] = over(cursor.pixels[src], pixels[at])
+            }
+        }
+    }
+}

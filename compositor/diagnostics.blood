@@ -1,0 +1,169 @@
+/// Write fixed event descriptions and measurements to the local journal.
+/// Never pass through a URL, command, window title, server message or input.
+namespace desktop
+
+priv extern service DesktopJournal {
+    fn send(format: std.ffi.CStr, ...text: std.ffi.CStr, field: std.ffi.CStr, event: std.ffi.CStr,
+        tag: std.ffi.CStr, priority: std.ffi.CStr, kind: std.ffi.CStr, end: u64) -> i32 = "sd_journal_send";
+}
+
+@derive(Copy, Eq)
+priv enum LogSource { Desktop, Preview, Nested }
+
+priv struct Diagnostics {
+    priv enabled: bool = false,
+    priv source: LogSource = .Desktop,
+    priv pending: Vec<str> = [],
+    priv until: u64 = 0,
+    priv sent: u64 = 0,
+    priv next_slow: u64 = 0,
+    priv skipped: u64 = 0,
+    priv frames: FrameTimes = FrameTimes {},
+    priv marker: str = "",
+}
+
+// Never fill the real journal with events from a simulated console, a
+// preview or a nested session unless its caller explicitly opts in.
+priv fn diagnostics_enabled(native: bool) -> bool needs { std.sys.Env, std.os.Libc } {
+    let setting = std.sys.Env.var("BLOOD_OS_LOG") ?? ""
+    if setting == "1" { return true }
+    if !native || setting == "0" { return false }
+    let st = std.sys.zero_stat()
+    (std.os.Libc.fstat(0, mut st) ?? -1) == 0 && device_major(std.sys.stat_rdev(st)) == 4
+}
+
+priv enum DesktopEvent {
+    Started { width: u64, height: u64 },
+    Stopped, ScreenLost, WaylandUnavailable, ClipboardUnavailable, KeyboardRootReplaced, RexAttachFailed, RexTransportFailed, RexFrameFailed,
+    Connection(blood_rex.ConnectionEvent),
+    Rejected(wayland.Rejection),
+    Radio { op: RadioOp, success: bool },
+    BrowserStarted { pid: u32 },
+    BrowserFailed,
+    BrowserExit { pid: u32, status: std.sys.Exit, ms: u64 },
+    Busy(WorkPeriod),
+    Slow { total: u64, spaces: u64, rex: u64, wayland_ms: u64, display: u64, skipped: u64 },
+}
+
+priv fn connection_description(event: blood_rex.ConnectionEvent) -> str {
+    match event {
+        .Directory { sessions } => "Rex saved host sessions=$sessions",
+        .DirectoryFailed => "Rex saved host directory unavailable",
+        .Connected => "Rex connected to a saved host",
+        .Returned => "Rex returned to local session",
+        .ConnectFailed => "Rex host connection failed",
+        .CreateFailed => "Rex remote session creation failed",
+        .ReturnFailed => "Rex return to local session failed",
+        .Lost => "Rex connection lost",
+        .Recovered => "Rex connection restored",
+        .Offline => "Rex reconnect attempts exhausted",
+    }
+}
+
+priv fn describe_event(event: DesktopEvent) -> str {
+    match event {
+        .Started { width, height } => "Desktop started ${width}x$height",
+        .Stopped => "Desktop stopped",
+        .ScreenLost => "Display resume failed",
+        .WaylandUnavailable => "Wayland display unavailable",
+        .ClipboardUnavailable => "Local editor clipboard unavailable",
+        .KeyboardRootReplaced => "Replaced missing XKB directory",
+        .RexAttachFailed => "Rex session attachment failed",
+        .RexTransportFailed => "Rex transport failed",
+        .RexFrameFailed => "Rex window presentation failed",
+        .Connection(change) => connection_description(change),
+        .Radio { op, success } => "Radio action=$op success=$success",
+        .Rejected(error) => "Wayland rejected client pid=${error.pid} object=${error.object} code=${error.code} cause=${error.cause}",
+        .BrowserStarted { pid } => "Ladybird started pid=$pid",
+        .BrowserFailed => "Ladybird launch failed",
+        .Busy(period) => "Busy desktop ${work_summary(period)}",
+        .BrowserExit { pid, status, ms } => {
+            let why = match status {
+                .Code { code } => "code=$code",
+                .Signal { number } => "signal=$number",
+                .Unknown => "status=unknown",
+            }
+            "Ladybird exited pid=$pid $why runtime_ms=$ms"
+        },
+        .Slow { total, spaces, rex, wayland_ms, display, skipped } =>
+            "Slow frame total_ms=$total spaces_ms=$spaces rex_ms=$rex wayland_ms=$wayland_ms display_ms=$display suppressed=$skipped",
+    }
+}
+
+// A burst of faulty clients must not turn into sustained disk writes.
+priv fn diagnostic_slot(mut d: Diagnostics, now: u64) -> bool {
+    if !d.enabled { return false }
+    if now >= d.until { d.until = now + 10_000_000_000; d.sent = 0 }
+    if d.sent >= 20 { return false }
+    d.sent += 1
+    true
+}
+
+priv fn log_prefix(w: Workspace) -> str {
+    let mode = match w.diagnostics.source { .Desktop => "", .Preview => "preview ", .Nested => "nested " }
+    "space=${w.space} $mode"
+}
+
+priv fn log_view(w: Workspace) -> str {
+    let view = if w.way.shown { if w.way.browser { "Ladybird" } else { "Wayland" } }
+        else if w.home { "desktop" } else if w.rex { "Rex" } else { "terminal" }
+    let recording = w.capture == .Recording
+    "view=$view recording=$recording"
+}
+
+priv fn diagnose(mut w: Workspace, event: DesktopEvent) {
+    if !w.diagnostics.enabled || w.diagnostics.pending.len() >= 20 { return }
+    if !diagnostic_slot(mut w.diagnostics, std.perf.now_ns()) { return }
+    let message = "${log_prefix(w)}${describe_event(event)}"
+    if event is .Slow { .. } { message.push(" ${log_view(w)}") }
+    w.diagnostics.pending.push(move message)
+}
+
+// Keep an explicit user marker separate from the automatic event budget.
+// Only the fixed app category and aggregate timings enter the message.
+priv fn mark_issue(mut w: Workspace) {
+    if !w.diagnostics.enabled || !w.diagnostics.marker.is_empty() { return }
+    let note = "${log_prefix(w)}Issue marked ${log_view(w)}"
+    let recent = recent_work(w.diagnostics.frames)
+    if recent.end > 0 { note.push(" ${work_summary(recent)}") }
+    w.diagnostics.marker = move note
+}
+
+priv fn send_diagnostic(message: str, marker: bool) -> bool needs { DesktopJournal, std.mem.Arena } {
+    let text = std.ffi.CStr.from_str(message) ?? return false
+    let kind = if marker { c"BLOOD_OS_MARK=1" } else { c"BLOOD_OS_MARK=0" }
+    DesktopJournal.send(c"MESSAGE=%s", text, c"BLOOD_OS_EVENT=%s", text,
+        c"SYSLOG_IDENTIFIER=blood-os", c"PRIORITY=5", kind, 0) >= 0
+}
+
+priv fn flush_diagnostics(mut d: Diagnostics) needs { DesktopJournal, std.mem.Arena } {
+    if d.pending.is_empty() { return }
+    for message in move std.mem.take(mut d.pending) {
+        let _ = send_diagnostic(message, false)
+    }
+}
+
+priv fn flush_workspace(mut w: Workspace) needs { DesktopJournal, std.mem.Arena } {
+    flush_diagnostics(mut w.diagnostics)
+    if w.diagnostics.marker.is_empty() { return }
+    let ok = send_diagnostic(std.mem.take(mut w.diagnostics.marker), true)
+    // A capture notice would stop an active recording.
+    if w.capture == .Idle { capture_notice(mut w, if ok { "Saved log marker" } else { "Log marker failed" }) }
+}
+
+priv fn flush_desktop(mut w: Workspace, mut spaces: Vec<Space>) needs { DesktopJournal, std.mem.Arena } {
+    if !w.diagnostics.enabled { return }
+    flush_workspace(mut w)
+    for entry in mut spaces { flush_workspace(mut entry.desktop) }
+}
+
+// Times exclude waiting for input and the next frame. One slow frame is
+// reported immediately, with a count of suppressed frames in the next report.
+priv fn slow_frame(mut d: Diagnostics, start: u64, active: u64, rendered: u64, composed: u64, end: u64) -> Option<DesktopEvent> {
+    if !d.enabled || end-start < 50_000_000 { return .None }
+    if end < d.next_slow { d.skipped += 1; return .None }
+    d.next_slow = end + 30_000_000_000
+    .Some(.Slow { total: (end-start)/1_000_000, spaces: (active-start)/1_000_000,
+        rex: (rendered-active)/1_000_000, wayland_ms: (composed-rendered)/1_000_000,
+        display: (end-composed)/1_000_000, skipped: std.mem.replace(mut d.skipped, 0) })
+}

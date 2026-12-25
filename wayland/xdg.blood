@@ -1,0 +1,262 @@
+/// Stable xdg-shell. The desktop stacks toplevels within one work area.
+/// The active window can switch between maximized and client-selected size.
+namespace wayland
+
+// Unmapping resets the toplevel role, not the underlying wl_surface or
+// xdg_surface. Child dialogs adopt the old parent and stay independent
+// when the client later maps this toplevel again.
+priv fn unmap_toplevel(mut c: Peer, i: u64) {
+    let role = c.surfaces[i].role
+    let parent = c.surfaces[i].transient
+    if role != 0 {
+        for child in mut c.surfaces {
+            if child.transient == role { child.transient = parent }
+        }
+    }
+    c.surfaces[i].transient = 0
+    c.surfaces[i].title = ""
+    c.surfaces[i].app_id = ""
+    c.surfaces[i].min_w = 0
+    c.surfaces[i].min_h = 0
+    c.surfaces[i].max_w = 0
+    c.surfaces[i].max_h = 0
+    c.surfaces[i].activated = true
+    c.surfaces[i].maximized = true
+    c.surfaces[i].fullscreen = false
+    c.surfaces[i].x = 0
+    c.surfaces[i].y = 0
+    let sid = c.surfaces[i].id
+    dismiss_children(mut c, sid)
+}
+
+priv fn configure(mut c: Peer, i: u64) fails { Invalid } {
+    let s = c.surfaces[i]
+    if s.configures.len() >= 64 { fail bad("unacknowledged configure limit") }
+    let popup = s.kind == .Popup
+    if s.kind == .Top {
+        if !s.configured {
+            if s.version >= 5 { event(mut c.io, s.role, 3, [8, 2, 3]) }
+            if s.version >= 4 { event(mut c.io, s.role, 2, [c.width, c.height]) }
+        }
+        let states = Vec.new<u32>()
+        if s.fullscreen { states.push(2) } else if s.maximized { states.push(1) }
+        if s.activated { states.push(4) } else if s.version >= 6 { states.push(9) }
+        if s.version >= 7 && (s.fullscreen || s.maximized) {
+            // The work area constrains all four edges of a filled window.
+            for edge in 10..14u32 { states.push(edge) }
+        }
+        let b = std.bytes.Bytes.new()
+        if s.fullscreen || s.maximized { put_words(mut b, [c.width, c.height]) }
+        else { put_words(mut b, [0, 0]) }
+        b.push_u32_le(states.len().to_u32()*4)
+        put_words(mut b, states.view_of())
+        packet(mut c.io, s.role, 0, b)
+    } else if popup {
+        let r = s.desired
+        event(mut c.io, s.role, 0, [bits(r.x), bits(r.y), bits(r.w), bits(r.h)])
+    } else { fail bad("missing xdg role") }
+    let xdg = s.xdg
+    let token = serial(mut c)
+    event(mut c.io, xdg, 0, [token])
+    if popup { c.surfaces[i].popup_serial = token }
+    c.surfaces[i].configured = true
+    c.surfaces[i].configures.push(token)
+}
+
+priv fn shell_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    let version = obj.version
+    if req.op == 1 {
+        exact(data, 1)?
+        let id = word(data, 0)?
+        create(mut c, id, Object { kind: .Positioner, version })?
+        c.positions.insert(id, Position {})
+    } else if req.op == 2 {
+        exact(data, 2)?
+        let id = word(data, 0)?
+        let surface = word(data, 1)?
+        let i = index_of(c, surface)?
+        let s = c.surfaces[i]
+        // Qt keeps a tooltip's wl_surface after destroying both xdg objects.
+        // Permit a fresh wrapper only once the old role object has gone.
+        // Keep kind intact so get_popup/get_toplevel cannot change the role.
+        if s.xdg != 0 || s.role != 0 || (s.kind != .Surface && s.kind != .Popup && s.kind != .Top) {
+            fail protocol_error(req.id, 0, "surface already has a role")
+        }
+        if s.front.w != 0 || (s.pending ?? 0) != 0 { fail protocol_error(req.id, 0, "surface already has a buffer") }
+        create(mut c, id, Object { kind: .Xdg, surface, version })?
+        c.surfaces[i].xdg = id
+        c.surfaces[i].wm = req.id
+        c.surfaces[i].version = version
+    } else if req.op == 3 { exact(data, 1)? }
+    else { fail bad("invalid wm_base request") }
+}
+
+priv fn xdg_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    let i = index_of(c, obj.surface)?
+    if req.op > 2 && c.surfaces[i].role == 0 { fail protocol_error(req.id, 1, "missing role") }
+    match req.op {
+        1 | 2 => {
+            let kind: Kind = if req.op == 1 { .Top } else { .Popup }
+            exact(data, if req.op == 1 { 1 } else { 3 })?
+            let id = word(data, 0)?
+            if c.surfaces[i].role != 0 || (c.surfaces[i].kind != .Surface && c.surfaces[i].kind != kind) {
+                fail protocol_error(req.id, 2, "duplicate xdg role")
+            }
+            if kind == .Popup {
+                let parent = object(c, word(data, 1)?, .Xdg)?.surface
+                let k = index_of(c, parent)?
+                if parent == obj.surface || c.surfaces[k].role == 0 || c.surfaces[k].dismissed {
+                    fail protocol_error(c.surfaces[i].wm, 3, "invalid popup parent")
+                }
+                c.surfaces[i].parent = parent
+                position_popup(mut c, i, word(data, 2)?)?
+            }
+            create(mut c, id, Object { kind, surface: obj.surface, version: obj.version })?
+            c.surfaces[i].kind = kind
+            c.surfaces[i].role = id
+            c.surfaces[i].dismissed = false
+            c.surfaces[i].grabbed = false
+        },
+        3 => {
+            exact(data, 4)?
+            if signed(data, 2)? < 1 || signed(data, 3)? < 1 { fail protocol_error(req.id, 5, "invalid geometry") }
+            c.surfaces[i].pending_geometry = .Some(Rect { x: signed(data, 0)?, y: signed(data, 1)?,
+                w: signed(data, 2)?, h: signed(data, 3)? })
+        },
+        4 => {
+            exact(data, 1)?
+            let token = word(data, 0)?
+            let tokens = c.surfaces[i].configures
+            if !tokens.contains(token) { fail protocol_error(req.id, 4, "unknown configure serial") }
+            for j in 0..tokens.len() {
+                if tokens[j] == token {
+                    c.surfaces[i].configures = tokens.slice(j+1, tokens.len())
+                    break
+                }
+            }
+            if token == c.surfaces[i].popup_serial { c.surfaces[i].popup_apply = true }
+            c.surfaces[i].acked = true
+        },
+        _ => fail bad("invalid xdg_surface request"),
+    }
+}
+
+priv fn top_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    let i = index_of(c, obj.surface)?
+    match req.op {
+        1 => {
+            exact(data, 1)?
+            let parent = word(data, 0)?
+            let next = parent
+            for n in 0..c.surfaces.len() {
+                if next == 0 { break }
+                if next == req.id { fail protocol_error(req.id, 1, "cyclic toplevel parent") }
+                let ancestor = object(c, next, .Top)?.surface
+                let k = index_of(c, ancestor)?
+                if next == parent && c.surfaces[k].order == 0 { parent = 0; break }
+                next = c.surfaces[k].transient
+            }
+            c.surfaces[i].transient = parent
+            if parent != 0 && !c.surfaces[i].configured { c.surfaces[i].maximized = false }
+        },
+        2 | 3 => {
+            let (value, end) = string_at(data, 0)?
+            if end != data.len { fail bad("trailing string data") }
+            let text = value[0..value.floor_char_boundary(std.num.min(256u64, value.len()))].clone()
+            if req.op == 2 { c.surfaces[i].title = move text }
+            else { c.surfaces[i].app_id = move text }
+            c.dirty = true
+        },
+        4 | 5 | 6 => {
+            exact(data, if req.op == 4 { 4 } else if req.op == 5 { 2 } else { 3 })?
+            let _ = object(c, word(data, 0)?, .Seat)?
+            if req.op == 6 {
+                let edge = word(data, 2)?
+                if edge > 10 || (edge & 3) == 3 { fail protocol_error(req.id, 0, "invalid edge") }
+            }
+            // This shell uses one work area and can decline interactive moves.
+        },
+        7 | 8 => {
+            exact(data, 2)?
+            let w = signed(data, 0)?
+            let h = signed(data, 1)?
+            if w < 0 || h < 0 { fail protocol_error(req.id, 2, "negative size hint") }
+            if req.op == 7 {
+                c.surfaces[i].max_w = w
+                c.surfaces[i].max_h = h
+            } else {
+                c.surfaces[i].min_w = w
+                c.surfaces[i].min_h = h
+            }
+        },
+        9 | 10 | 11 | 12 => {
+            exact(data, if req.op == 11 { 1 } else { 0 })?
+            if req.op == 11 && word(data, 0)? != 0 { let _ = object(c, word(data, 0)?, .Output)? }
+            if req.op <= 10 { c.surfaces[i].maximized = req.op == 9 }
+            else { c.surfaces[i].fullscreen = req.op == 11 }
+            if c.surfaces[i].configured { configure(mut c, i)? }
+        },
+        13 => exact(data, 0)?,
+        _ => fail bad("invalid toplevel request"),
+    }
+}
+
+priv fn sub_request(mut c: Peer, req: Request, obj: Object, data: [u8], mut sequence: u64) fails { Invalid } {
+    if obj.kind == .Subcompositor {
+        exact(data, 3)?
+        let id = word(data, 0)?
+        let sid = word(data, 1)?
+        let parent = word(data, 2)?
+        let i = index_of(c, sid)?
+        if req.op != 1 { fail bad("invalid subcompositor request") }
+        if (c.surfaces[i].kind != .Surface && c.surfaces[i].kind != .Subsurface) ||
+            c.surfaces[i].role != 0 || c.surfaces[i].xdg != 0 {
+            fail protocol_error(req.id, 0, "invalid subsurface role")
+        }
+        let ancestor = parent
+        for j in 0..c.surfaces.len() {
+            if ancestor == sid { fail protocol_error(req.id, 1, "cyclic subsurface") }
+            let k = index_of(c, ancestor)?
+            ancestor = c.surfaces[k].parent
+            if ancestor == 0 { break }
+        }
+        if ancestor != 0 { fail bad("invalid subsurface hierarchy") }
+        create(mut c, id, Object { kind: .Subsurface, surface: sid })?
+        c.surfaces[i].kind = .Subsurface
+        c.surfaces[i].role = id
+        c.surfaces[i].parent = parent
+        c.surfaces[i].sync = true
+        let k = index_of(c, parent)?
+        c.surfaces[k].pending_stack.push(Placement { id: sid })
+    } else {
+        let i = index_of(c, obj.surface)?
+        let k = index_of(c, c.surfaces[i].parent)?
+        match req.op {
+            1 => {
+                exact(data, 2)?
+                for p in mut c.surfaces[k].pending_stack {
+                    if p.id == obj.surface { p.x = signed(data, 0)?; p.y = signed(data, 1)? }
+                }
+            },
+            2 | 3 => {
+                exact(data, 1)?
+                let sibling = word(data, 0)?
+                restack(mut c.surfaces[k], obj.surface, sibling, req.op == 2)
+                    ?? fail protocol_error(req.id, 0, "not a sibling or parent")
+            },
+            4 | 5 => {
+                exact(data, 0)?
+                c.surfaces[i].sync = req.op == 4
+                if req.op == 5 {
+                    for j in 0..c.surfaces.len() {
+                        if !synchronized(c, j) {
+                            let root = c.surfaces[j].id
+                            flush_updates(mut c, root, mut sequence)?
+                        }
+                    }
+                }
+            },
+            _ => fail bad("invalid subsurface request"),
+        }
+    }
+}

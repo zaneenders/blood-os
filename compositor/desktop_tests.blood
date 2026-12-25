@@ -1,0 +1,393 @@
+namespace desktop
+
+priv fn sample() -> Workspace { layout(1280, 800, 10, 19, true) }
+
+// Simulate a display that keeps every pixel outside the presented regions.
+priv fn check_present(mut scanout: Vec<u32>, mut frame: Canvas, wall: Canvas, w: Workspace, count: u64) needs { Display } {
+    let reference = canvas(w)
+    compose(mut reference, wall, w)
+    if w.redraw { compose(mut frame, wall, w, true) }
+    if w.launcher.open { draw_launcher(mut frame, w); draw_launcher(mut reference, w) }
+    paint_pointer(mut reference, w)
+    paint_pointer(mut frame, w)
+    let regions = changed_regions(mut frame, w)
+    assert regions.len() == count
+    if regions.is_empty() { scanout = frame.pixels.clone() }
+    for area in regions {
+        let end = std.num.min(area.x+area.w, frame.width)
+        for y in area.y..std.num.min(area.y+area.h, frame.height) {
+            let start = y*frame.width + area.x
+            scanout.items.copy_from_slice(start, frame.pixels.view_of(), start, end-area.x)
+        }
+    }
+    assert scanout == reference.pixels
+    restore_pointer(mut frame, w)
+    restore_pointer(mut reference, w)
+    assert frame.pixels == reference.pixels
+}
+
+test "partial Rex and cursor updates match full frames including edges, overlays and space changes" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let grid = [0u32; 4]
+                assert linuxvt.Console.offscreen(mut grid, 1280, 800, 16)
+                defer linuxvt.Console.close()
+                let w = layout(1280, 800, grid[2].to_u64(), grid[3].to_u64(), true)
+                w.native_desktop = true
+                toggle_size(mut w)
+                let content = client_bounds(w)
+                w.way.local_pixels = Vec.filled<u32>(content.w*content.h, 0xff112233)
+                let wall = canvas(w)
+                let frame = canvas(w)
+                let scanout = Vec.new<u32>()
+                check_present(mut scanout, mut frame, wall, w, 0)
+                w.redraw = false
+                w.px = 1279.0
+                w.py = 798.0
+                check_present(mut scanout, mut frame, wall, w, 2)
+                w.redraw = true
+                w.px = (content.x+5).to_f64()
+                w.py = (content.y+3).to_f64()
+                w.status.clock = "12:34"
+                w.way.local_pixels[3*content.w+5] = 0xffaa0099
+                w.way.local_damage = .Some((3, 4))
+                check_present(mut scanout, mut frame, wall, w, 4)
+                w.px = 200.0
+                w.way.local_damage = .Some((0, 0))
+                check_present(mut scanout, mut frame, wall, w, 4)
+                launch_search(mut w, "", false)
+                check_present(mut scanout, mut frame, wall, w, 0)
+                w.launcher.open = false
+                check_present(mut scanout, mut frame, wall, w, 0)
+                w.space = 2
+                w.way.local_pixels[0] = 0xffedef23
+                check_present(mut scanout, mut frame, wall, w, 0)
+            }
+        }
+    }
+}
+
+test "the terminal origin follows its margin when maximizing and restoring" {
+    let w = sample()
+    w.client.feed(b"\x1b[?1000h\x1b[?1006h")
+    for pad in [1u64, 2u64, 1u64] {
+        let area = client_bounds(w)
+        assert area.x == w.frame.x + pad*w.cell_width
+        assert area.w == w.client.cols()*w.cell_width
+        click_at(mut w, area.x+1, area.y+1)
+        assert (w.client.take_input().to_str() ?? "") == "\x1b[<0;1;1M\x1b[<0;1;1m"
+        toggle_size(mut w)
+    }
+}
+
+test "the render node draws the skyline top down when available" {
+    provide { graphics.Gpu, std.mem.Arena, std.os.Libc } {
+        let w = sample()
+        let a = canvas(w)
+        let _ = try { graphics.render_rgba(w.width, w.height, WALLPAPER, mut a.pixels.view_of_mut())? } catch {
+            graphics.Error.Unavailable => return,
+            _ => ?,
+        }
+        assert a.pixels[0] == 0xff211831
+        let hill = a.pixels[400 * w.width]
+        assert (hill >> 16 & 255) > 200 && (hill & 255) < 110
+    }
+}
+
+test "the desktop keeps input out of the hidden PTY while it receives output" {
+    let w = sample()
+    w.rex = false
+    w.native_desktop = true
+    w.home = true
+    w.redraw = false
+    handle_key(mut w, terminal.KEY_RIGHT, 0, terminal.KEY_PRESS, .None)
+    assert !w.redraw
+    handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+    assert w.client.take_input().is_empty()
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.home && w.client.take_input().is_empty()
+    handle_key(mut w, ' ', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+    assert w.home
+    w.redraw = false
+    w.client.feed(b"background")
+    assert !w.redraw && w.client.line(0).contains("background")
+    pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+    pointer_report(mut w, .Motion { x: 640.0, y: 760.0, absolute: true }, 0)
+    assert w.home && !w.redraw
+    pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
+    pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+    assert !w.home && w.client.take_input().is_empty()
+}
+
+test "capture shortcut stays local to the desktop and ignores repeats" {
+    let w = sample()
+    let edge = Nested {}
+    w.redraw = false
+    let mods = terminal.MOD_SHIFT | terminal.MOD_SUPER
+    assert !owns_shortcut(w, '3', mods) && owns_shortcut(w, '5', mods)
+    nested_input(mut edge, mut w, b"\x1b[53;10u", false, 1)
+    assert w.capture == .Toolbar && w.redraw && w.client.take_input().is_empty()
+    handle_key(mut w, '5', mods, terminal.KEY_REPEAT, .None)
+    desktop_paste(mut w, "r")
+    assert w.capture == .Toolbar && w.client.take_input().is_empty()
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert w.capture == .Idle
+    handle_key(mut w, '5', 0, terminal.KEY_PRESS, .None)
+    assert (w.client.take_input().to_str() ?? "") == "5"
+    nested_input(mut edge, mut w, b"\x1b[53;10;37u\r", false, 2)
+    assert w.capture == .Screenshot && w.client.take_input().is_empty()
+}
+
+priv fn click_capture(mut w: Workspace, b: Bounds) {
+    pointer_report(mut w, .Motion { x: (b.x + b.w/2).to_f64(), y: (b.y + b.h/2).to_f64(), absolute: true }, 0)
+    pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+    pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
+}
+
+test "capture controls take precedence over Rex search and return focus" {
+    let w = sample()
+    open_picker(mut w)
+    w.picker.refresh_at = 1
+    let bar = capture_bar_button(w)
+    click_capture(mut w, bar)
+    assert w.capture == .Toolbar
+    let record = capture_control(w, .Record)
+    click_capture(mut w, record)
+    assert w.capture == .Recording
+    handle_key(mut w, 'a', 0, terminal.KEY_PRESS, .None)
+    assert w.picker.query == "a"
+    click_capture(mut w, bar)
+    assert w.capture == .Idle && w.picker.open
+    click_capture(mut w, bar)
+    let close = capture_control(w, .Close)
+    click_capture(mut w, close)
+    assert w.capture == .Idle
+    click_capture(mut w, bar)
+    let shot = capture_control(w, .Screenshot)
+    click_capture(mut w, shot)
+    assert w.capture == .Screenshot && w.client.take_input().is_empty()
+}
+
+test "screenshots preserve earlier files on timestamp collisions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("screenshots")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let frame = canvas(layout(80, 48, 2, 2, true))
+        let a = save_screenshot(frame, home, "test")?
+        frame.pixels[0] = 0xffffffff
+        let b = save_screenshot(frame, home, "test")?
+        assert a == "test.png" && b == "test-1.png"
+        let first = std.sys.Fs.read("$home/Pictures/Screenshots/$a")?
+        let second = std.sys.Fs.read("$home/Pictures/Screenshots/$b")?
+        assert !std.bytes.eq(first, second)
+    }
+}
+
+test "maximize and restore keep the terminal and PTY grids aligned" {
+    let w = sample()
+    let original = w.frame
+    w.client.feed(b"Blood Rex")
+    handle_key(mut w, terminal.KEY_ENTER, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.maximized && w.redraw && w.frame.y == 38
+    assert w.client.cols() == 126 && w.client.rows() == 38
+    assert w.client.line(0).contains("Blood Rex")
+    handle_key(mut w, terminal.KEY_ENTER, terminal.MOD_SUPER, terminal.KEY_REPEAT, .None)
+    assert w.maximized
+    toggle_size(mut w)
+    assert w.frame.w == original.w && w.frame.h == original.h
+    assert w.frame.x == original.x && w.frame.y == original.y
+    assert (w.client.cols() + 2) * w.cell_width == w.frame.w
+    assert (w.client.rows() + 2) * w.cell_height + 2 * w.cell_width == w.frame.h
+}
+
+test "drag clamps to the desktop and never reaches the client" {
+    let w = sample()
+    w.px = (w.frame.x + 10).to_f64()
+    w.py = (w.frame.y + 5).to_f64()
+    pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+    pointer_report(mut w, .Motion { x: -55.0, y: -25.0, absolute: true }, 0)
+    assert w.frame.x == 0 && w.frame.y == 38
+    pointer_report(mut w, .Motion { x: 10000.0, y: 10000.0, absolute: true }, 0)
+    assert w.frame.x + w.frame.w == w.width && w.frame.y + w.frame.h == w.height
+    pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
+    assert w.drag is .None && w.client.take_input().is_empty()
+}
+
+test "VT keycodes and terminal queries produce child input, emergency exit stays local" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let w = sample()
+                let k = ConsoleKeys {}
+                k.layout[30] = 0x0b61
+                k.layout[158] = 'A'
+                console_input(mut k, mut w, b"\x1e\x9e\x1c\x9c")
+                assert (w.client.take_input().to_str() ?? "") == "a\r"
+                w.client.feed(b"\x1b[6n")
+                assert (w.client.take_input().to_str() ?? "") == "\x1b[1;1R"
+                console_input(mut k, mut w, b"\x1d\x38\x01")
+                assert w.done && w.client.take_input().is_empty()
+            }
+        }
+    }
+}
+
+test "Command slash opens the native picker once and never reaches the shell" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let w = sample()
+                let k = ConsoleKeys {}
+                k.layout[53] = '/'
+                w.client.feed(b"\x1b[>1u")
+                console_input(mut k, mut w, b"\x7d\x35\x35\xfd\x35\xb5\x35\xb5")
+                assert w.picker.open && w.client.take_input().is_empty()
+                assert w.waiting.events.len() == 1
+                console_input(mut k, mut w, b"\x7e\x35\xb5\xfe")
+                assert !w.picker.open && w.waiting.events.is_empty()
+                k.layout[38] = 'l'
+                console_input(mut k, mut w, b"\x7d\x26\xa6\xfd")
+                assert !w.picker.open && !w.client.sidebar_open()
+                assert (w.client.take_input().to_str() ?? "") == "\x1b[108;9u"
+            }
+        }
+    }
+}
+
+test "mouse reports are relative to client content and release outside its bounds" {
+    let w = sample()
+    w.client.feed(b"\x1b[?1000h\x1b[?1006h")
+    w.px = w.frame.x.to_f64()
+    w.py = (w.frame.y + 2 * w.cell_height).to_f64()
+    pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+    assert (w.client.take_input().to_str() ?? "") == "\x1b[<0;1;1M"
+    w.px = 0.0
+    pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
+    assert (w.client.take_input().to_str() ?? "") == "\x1b[<0;1;1m"
+    assert w.held is .None
+}
+
+test "nested resize fits the display and terminal input survives split packets" {
+    let area = viewport(terminal.winsize_cells(100, 30))
+    assert area.x == 2 && area.y == 0 && area.w == 96 && area.h == 30
+    let w = sample()
+    let edge = Nested {}
+    nested_input(mut edge, mut w, b"x\x1b[", false, 1)
+    nested_input(mut edge, mut w, b"A", false, 2)
+    assert (w.client.take_input().to_str() ?? "") == "x\x1b[A"
+    nested_input(mut edge, mut w, b"\x1b[24~", false, 3)
+    assert w.done
+}
+
+priv fn read_frame(mut job: pty.Pty, mut screen: vt.Terminal, after: u64) -> u64
+    needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    let buf = std.bytes.Bytes.new()
+    while std.perf.now_ns() < deadline {
+        buf.clear()
+        let n = try { job.read_within(mut buf, std.time.millis(200))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 { break }
+        screen.feed(buf.view_of())
+        if screen.kitty_image_count() == 1 && screen.kitty_placement_count() == 1 &&
+            !screen.kitty_has_pending() && screen.sink.kitty.images[0].root_gen > after {
+            return screen.sink.kitty.images[0].root_gen
+        }
+    }
+    std.sys.Stdio.eprintln("frame after $after, revision ${screen.kitty_revision()}, images ${screen.kitty_image_count()}, placements ${screen.kitty_placement_count()}")
+    for row in 0..screen.rows() {
+        let text = screen.row_text(row)
+        if !text.is_empty() { std.sys.Stdio.eprintln(text) }
+    }
+    fail std.sys.io(.TimedOut, "nested frame")
+}
+
+test "built desktop opens real Blood Rex, accepts input, resizes and retires its image" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let root = std.sys.Fs.resolve(".")?
+        let dir = std.test.TempDir.with_prefix("nested")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.write_text("$home/.bashrc", "PS1='ready> '\n")?
+        let user = std.sys.Env.var("HOME") ?? ""
+        let env: Vec<(str, str)> = [("HOME", home.clone()), ("TERM", "xterm-kitty"), ("LANG", "C.UTF-8"),
+            ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin")]
+        let job = pty.Pty.spawn("$root/bin/blood-os", ["--nested", "--standalone"],
+            pty.SpawnOptions { env: .Clear(move env), cwd: home.clone(), size: pty.WinSize.new(32, 100) })?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        let screen = vt.Terminal.new(32, 100)
+        let seq = read_frame(mut job, mut screen, 0)?
+        seq = read_frame(mut job, mut screen, seq)?
+        let first = frame_checksum(screen)
+        job.write_all(b"printf 'hello from Blood Rex\\n' > typed; cat typed\r")?
+        seq = read_frame(mut job, mut screen, seq)?
+        let until = std.perf.now_ns() + 3_000_000_000
+        while (!std.sys.Fs.exists("$home/typed")? || frame_checksum(screen) == first) && std.perf.now_ns() < until {
+            seq = read_frame(mut job, mut screen, seq)?
+        }
+        assert std.sys.Fs.read_text("$home/typed")? == "hello from Blood Rex\n"
+        assert frame_checksum(screen) != first
+        if screen.sink.kitty.images[0].root is .Png { bytes, .. } {
+            let frame = image.png_decode(bytes.view_of(), image.Caps {}, .Libpng)?
+            assert frame.w == 1280 && frame.h == 800
+        } else { assert false }
+        // An unwritable destination must leave the terminal usable for a retry.
+        std.sys.write_text("$home/Pictures", "occupied")?
+        job.write_all(b"\x1b[53;10u\r")?
+        seq = read_frame(mut job, mut screen, seq)?
+        assert std.sys.Fs.read_text("$home/Pictures")? == "occupied"
+        std.sys.Fs.remove("$home/Pictures")?
+        job.write_all(b"\x1b[53;10;37u\r")?
+        seq = read_frame(mut job, mut screen, seq)?
+        let dir_path = "$home/Pictures/Screenshots"
+        let files = std.sys.Fs.list(dir_path)?
+        assert files.len() == 1
+        let name = files[0].name
+        let shot = std.sys.Fs.read("$dir_path/$name")?
+        let saved = image.png_decode(shot.view_of(), image.Caps {}, .Libpng)?
+        assert saved.w == 1280 && saved.h == 800
+        job.resize(pty.WinSize.new(28, 90))?
+        seq = read_frame(mut job, mut screen, seq)?
+        // A normal exit while recording must still finalize the movie.
+        job.write_all(b"\x1b[53;10ur")?
+        let videos = "$home/Videos/Recordings"
+        // A second resize frame may already be in the PTY.
+        let deadline = std.perf.now_ns() + 5_000_000_000
+        loop {
+            seq = read_frame(mut job, mut screen, seq)?
+            if std.sys.Fs.exists(videos)? && !std.sys.Fs.list(videos)?.is_empty() { break }
+            if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, videos) }
+        }
+        let movies = std.sys.Fs.list(videos)?
+        assert movies.len() == 1
+        let filename = movies[0].name
+        let video = "$videos/$filename"
+        assert std.sys.Fs.read(video)?.len() > 36
+        job.write_all(b"\x1b[24~")?
+        let buf = std.bytes.Bytes.new()
+        while !job.is_eof() {
+            buf.clear()
+            if job.read_within(mut buf, std.time.millis(3000))? == 0 { break }
+            screen.feed(buf.view_of())
+        }
+        assert screen.kitty_image_count() == 0
+        let end = std.perf.now_ns() + 500_000_000
+        while job.try_wait() is .None && std.perf.now_ns() < end { let _ = std.sys.SleepSys.usleep(1000) }
+        assert job.try_wait() is .Some(.Exited(0))
+        let clip = std.sys.Fs.read(video)?
+        assert std.bytes.load_u64_be(clip.view_of(), 28) > 16
+    }
+}
+
+priv fn frame_checksum(screen: vt.Terminal) -> u32 {
+    match screen.sink.kitty.images[0].root {
+        .Png { bytes, .. } => std.hash.crc32(bytes.view_of()),
+        .Rgb(data) | .Rgba(data) => std.hash.crc32(data.view_of()),
+    }
+}

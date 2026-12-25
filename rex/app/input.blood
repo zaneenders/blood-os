@@ -1,0 +1,281 @@
+/// Read keys in the outer terminal's protocol. Encode them again using the focused child's modes.
+namespace blood_rex
+
+priv fn key_name(code: u32) -> vt.Key {
+    if code == terminal.KEY_ENTER { return .Enter }
+    if code == terminal.KEY_TAB { return .Tab }
+    if code == terminal.KEY_BACKSPACE { return .Backspace }
+    if code == terminal.KEY_ESCAPE { return .Escape }
+    if code == terminal.KEY_LEFT { return .Left }
+    if code == terminal.KEY_RIGHT { return .Right }
+    if code == terminal.KEY_DOWN { return .Down }
+    if code == terminal.KEY_UP { return .Up }
+    if code == terminal.KEY_HOME { return .Home }
+    if code == terminal.KEY_END { return .End }
+    if code == terminal.KEY_PAGE_DOWN { return .PageDown }
+    if code == terminal.KEY_PAGE_UP { return .PageUp }
+    if code == terminal.KEY_DELETE { return .Delete }
+    if code == terminal.KEY_INSERT { return .Insert }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 35 {
+        return .F((code - terminal.KEY_F1 + 1).to_u8())
+    }
+    .Char(code)
+}
+
+/// Kitty reports Super (Command on Apple keyboards) and Meta separately.
+/// Legacy terminals send Meta as an Escape prefix, decoded here as Alt.
+priv const KEYBOARD_META: u8 = 32
+
+priv fn window_modifier(mods: u8) -> bool {
+    mods == terminal.MOD_SUPER || mods == KEYBOARD_META || mods == terminal.MOD_ALT
+}
+
+priv enum PendingInput {
+    Key { code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin = KeyOrigin {} },
+    Paste(str),
+}
+
+// Delayed input belongs to one pending operation. Drop the whole batch
+// on overflow so a truncated command is never sent to the new target.
+priv struct DeferredInput {
+    priv events: Vec<PendingInput> = [],
+    priv bytes: u64 = 0,
+    priv overflow: bool = false,
+}
+
+priv fn has_deferred(q: DeferredInput) -> bool { q.overflow || !q.events.is_empty() }
+
+priv fn defer_input(mut q: DeferredInput, move event: PendingInput) {
+    if q.overflow { return }
+    let bytes = match event { .Paste(text) => text.len(), .Key { .. } => 0u64 }
+    if q.events.len() >= 4096 || bytes + q.bytes > 4_194_304 {
+        q.overflow = true
+        q.events.clear()
+        return
+    }
+    q.bytes += bytes
+    q.events.push(move event)
+}
+
+priv fn replay_deferred(mut w: Workspace, move q: DeferredInput) {
+    if q.overflow {
+        w.notice = "Input too long. Batch cancelled."
+        w.redraw = true
+        return
+    }
+    replay_input(mut w, q.events)
+}
+
+priv fn owns_shortcut(w: Workspace, code: u32, mods: u8, origin: KeyOrigin = KeyOrigin {}) -> bool {
+    w.rex && (sidebar_shortcut(code, mods) || pane_binding(code, mods) || action_shortcut(w, code, mods, origin))
+}
+
+priv fn selecting_session(panel: Sidebar) -> bool {
+    if panel.target is .Some(_) || panel.context.operation == "new" { return true }
+    if panel.deferred.is_empty() { return false }
+    let last = panel.deferred[panel.deferred.len() - 1]
+    last == terminal.KEY_ENTER || last == terminal.KEY_RIGHT
+}
+
+priv fn handle_paste(mut w: Workspace, text: str) {
+    if remote_blocked(w) || action_paste(mut w, text) { return }
+    if pane_pending(w) { defer_input(mut w.panes.deferred, .Paste(text.clone())); return }
+    if w.panes.empty || !w.panes.confirm.is_empty() { return }
+    if selecting_session(w.sidebar) {
+        defer_input(mut w.sidebar.after_selection, .Paste(text.clone()))
+        return
+    }
+    if !w.sidebar.rename.id.is_empty() {
+        insert_name(mut w, text)
+        return
+    }
+    if searching(w) {
+        let query = append_query(w.sidebar.query, text)
+        set_query(mut w, query)
+        return
+    }
+    if sidebar_focused(w) || w.active >= w.views.len() { return }
+    if w.rex {
+        if !text.is_empty() { paste_terminal(mut w, text) }
+        return
+    }
+    let i = w.active
+    clear_selection(mut w.views[i])
+    if w.views[i].term.viewport_offset() != 0 { scroll_active(mut w, .Bottom) }
+    let bytes = w.views[i].term.encode_paste(text)
+    if !enqueue(mut w.views[i], bytes.view_of()) { w.notice = "Paste too large" }
+    w.redraw = true
+}
+
+// Input queued for one prompt ends there, even when pressing Return
+// opens another prompt, such as a pane-close confirmation.
+@derive(Copy, Eq)
+pub enum InputPrompt { None, Action, Rename, Pane }
+
+priv fn input_prompt(w: Workspace) -> InputPrompt {
+    if actions_open(w) { return .Action }
+    if !w.sidebar.rename.id.is_empty() { return .Rename }
+    if pane_dialog(w) { return .Pane }
+    .None
+}
+
+pub fn Client.input_prompt(c: Client) -> InputPrompt { input_prompt(c.state) }
+
+priv fn replay_input(mut w: Workspace, events: Vec<PendingInput>) {
+    for event in events {
+        // A reply or shortcut can open a picker in the middle of a batch.
+        // Input following its dismissal must never spill into the shell.
+        if w.done || !w.actions.menu.reply.is_empty() { return }
+        let prompt = input_prompt(w)
+        match event {
+            .Key { code, mods, kind, shifted, origin } => handle_key(mut w, code, mods, kind, shifted, origin),
+            .Paste(text) => handle_paste(mut w, text),
+        }
+        if prompt != .None && input_prompt(w) != prompt { return }
+    }
+}
+
+priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin = KeyOrigin {}) {
+    if kind == terminal.KEY_RELEASE { key_up(mut w, code, mods, shifted, origin); return }
+    if !w.sidebar.closing.block.is_empty() { w.sidebar.closing = ContextTarget {} }
+    if !remote_blocked(w) && actions_open(w) && action_key(mut w, code, mods, kind, shifted, origin) { return }
+    if remote_key(mut w, code, mods, kind) { return }
+    if pane_modal(mut w, code, mods, kind, shifted, origin) { return }
+    if selecting_session(w.sidebar) {
+        defer_input(mut w.sidebar.after_selection, .Key { code, mods, kind, shifted, origin })
+        return
+    }
+    if kind == terminal.KEY_PRESS {
+        hide_pointer(mut w.pointer)
+        if w.sidebar.open && (w.sidebar.hover is .Some(_) || w.sidebar.action != .None) {
+            w.sidebar.hover = .None
+            w.sidebar.action = .None
+            w.status_dirty = true
+        }
+    }
+    if kind == terminal.KEY_PRESS && !w.notice.is_empty() { w.notice = ""; w.redraw = true }
+    if w.rex && (code == 29 || (mods == terminal.MOD_CTRL && code == ']')
+        || (!w.embedded && mods == terminal.MOD_SUPER && code == 'd')) {
+        w.detach_requested = true
+        w.done = true
+        return
+    }
+    // Keep sidebar edits in order with pastes queued behind a Lua action.
+    if w.actions.waiting && action_key(mut w, code, mods, kind, shifted, origin) { return }
+    if w.rex && sidebar_shortcut(code, mods) {
+        if kind == terminal.KEY_PRESS { toggle_sidebar(mut w) }
+        return
+    }
+    if !w.sidebar.rename.id.is_empty() { rename_key(mut w, code, mods, kind, shifted); return }
+    if w.embedded && w.rex && (rename_shortcut(code, mods) ||
+        (searching(w) && mods == 0 && code == terminal.KEY_F1 + 1)) {
+        if kind == terminal.KEY_PRESS {
+            if searching(w) { rename_row(mut w, w.sidebar.selected) }
+            else if w.sidebar.host.is_empty() {
+                let id = w.session_id.clone()
+                let name = w.session_label.clone()
+                start_rename(mut w, id, name)
+            }
+        }
+        return
+    }
+    if w.rex && (w.embedded || !w.sidebar.host.is_empty()) && mods == terminal.MOD_SUPER && (code == 'n' || code == 'N') {
+        if kind == terminal.KEY_PRESS {
+            if !w.sidebar.host.is_empty() { new_remote_session(mut w); return }
+            let keep_open = w.sidebar.open
+            new_sidebar_session(mut w, keep_open)
+        }
+        return
+    }
+    if action_key(mut w, code, mods, kind, shifted, origin) { return }
+    if !w.actions.keys.loaded && pane_key(mut w, code, mods, kind) { return }
+    if searching(w) { search_key(mut w, code, mods, kind, shifted); return }
+    if sidebar_focused(w) { sidebar_key(mut w, code, mods, kind); return }
+    if selection_key(mut w, code, mods, kind) { return }
+    if window_modifier(mods) && code >= '0' && code <= '9' {
+        if kind != terminal.KEY_PRESS { return }
+        if code == '0' {
+            if w.sidebar.open { toggle_sidebar(mut w) }
+            w.bar = !w.bar
+            w.resize = true
+            w.redraw = true
+        } else {
+            choose(mut w, code.to_u64() - 48)
+        }
+        return
+    }
+    // On the alternate screen the application owns its own scrollback.
+    let command_page = (mods == terminal.MOD_SUPER || mods == KEYBOARD_META)
+        && (code == terminal.KEY_UP || code == terminal.KEY_DOWN)
+    let shift_page = mods == terminal.MOD_SHIFT
+        && (code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN)
+    if command_page || shift_page {
+        let up = code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP
+        if w.views[w.active].term.is_alt_screen() {
+            send_key(mut w, if up { terminal.KEY_PAGE_UP } else { terminal.KEY_PAGE_DOWN }, 0, .None, kind, origin)
+        } else {
+            scroll_active(mut w, if up { .PageUp } else { .PageDown })
+        }
+        return
+    }
+    let history = w.views[w.active].term.viewport_offset()
+    if history != 0 && mods == 0 {
+        if code == terminal.KEY_ESCAPE || code == 'q' || code == terminal.KEY_END {
+            scroll_active(mut w, .Bottom)
+            return
+        }
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+            scroll_active(mut w, .Delta(if code == terminal.KEY_UP { 1 } else { -1 }))
+            return
+        }
+        if code == terminal.KEY_HOME { scroll_active(mut w, .Top); return }
+        if code == terminal.KEY_PAGE_UP { scroll_active(mut w, .PageUp); return }
+        if code == terminal.KEY_PAGE_DOWN { scroll_active(mut w, .PageDown); return }
+    }
+    send_key(mut w, code, mods, shifted, kind, origin)
+}
+
+priv struct Keyboard {
+    priv stream: terminal.InputStream = terminal.input_stream(),
+    priv modes: terminal.Modes = terminal.Modes { kitty: 7 },
+    priv events: Option<bool> = .None,
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn input_bytes(mut k: Keyboard, mut w: Workspace, data: [u8], report: bool, now: u64) {
+    k.buf.push_bytes(data)
+    loop {
+        let start = k.stream.cursor.at
+        let ev = if report { terminal.decode_host_report(mut k.stream, k.buf.view_of(), now) }
+            else { terminal.decode(mut k.stream, k.buf.view_of(), now) }
+        match ev {
+            .None => break,
+            .Key { code, mods, kind, key, us_key } => {
+                let origin = KeyOrigin.decoded(key, us_key, k.events, k.buf.view_of(), start, k.stream.cursor.at)
+                handle_key(mut w, code, mods, kind, .None, origin)
+            },
+            .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
+                if w.mouse { mouse_input(mut w, kind, button, col.to_u64(), row.to_u64(), mods, sub_x, sub_y) }
+            },
+            .Resize { cols, rows, width, height, .. } => {
+                if !w.embedded { display_size(mut w, cols.to_u64(), rows.to_u64(), width.to_u64(), height.to_u64()) }
+            },
+            .Focus { gained } => {
+                let i = w.active
+                if !sidebar_focused(w) { focus_event(mut w.views[i], gained) }
+                if gained { w.redraw = true }
+            },
+            .Paste { span } => {
+                let text = std.text.from_utf8_slice(k.buf.view_span(span)) ?? ""
+                handle_paste(mut w, text)
+            },
+            .KittyFlags { flags } => {
+                k.events = .Some((flags & 2) != 0)
+                k.modes.hear(ev, k.stream.cursor.form)
+            },
+            _ => (),
+        }
+        if w.done { break }
+    }
+    terminal.compact_input(mut k.stream, mut k.buf)
+}

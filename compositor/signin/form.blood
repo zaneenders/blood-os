@@ -1,0 +1,177 @@
+/// Only the front end handles input. There is no connection to a Rex server
+/// until the system has opened the user's session.
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum Choice { None, Username, Password }
+
+priv struct SignIn {
+    priv width: u64, priv height: u64, priv scale: u64,
+    priv local: str, priv user: str,
+    priv focus: Choice = .Password, priv down: Choice = .None,
+    priv x: f64, priv y: f64, priv pointer: bool = false,
+    priv length: u64 = 0, priv dots: u64 = 0, priv touched: u64 = 0,
+    priv notice: str = "", priv busy: bool = false, priv caps: bool = false,
+    priv redraw: bool = true, priv moved: bool = true,
+}
+
+priv fn sign_in(width: u64, height: u64, local: str) -> SignIn {
+    let scale = std.num.max(1u64, std.num.min(3u64, std.num.min(width / 900, height / 640)))
+    SignIn { width, height, scale, local: local.clone(), user: local.clone(),
+        x: width.to_f64() * 0.66, y: height.to_f64() * 0.61 }
+}
+
+priv fn box(x: u64, y: u64, w: u64, h: u64) -> Bounds { Bounds { x, y, w, h } }
+
+priv fn control(s: SignIn, item: Choice) -> Bounds {
+    let m = s.scale
+    let y = if item == .Username { s.height / 2 - 62*m } else { s.height / 2 }
+    box(s.width / 2 - 160*m, y, 320*m, 48*m)
+}
+
+priv fn hit(s: SignIn) -> Choice {
+    let x = s.x.to_u64()
+    let y = s.y.to_u64()
+    for item in [Choice.Username, Choice.Password] {
+        let b = control(s, item)
+        if x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h { return item }
+    }
+    .None
+}
+
+priv fn account_char(cp: u32) -> bool {
+    (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') ||
+        cp == '_' || cp == '-' || cp == '.'
+}
+
+priv fn valid_account(user: str) -> bool {
+    if user.is_empty() || user.len() > 32 || user == "root" || user.starts_with("-") || user.starts_with(".") { return false }
+    for cp in user.chars() { if !account_char(cp) { return false } }
+    true
+}
+
+priv extern service PrivateInput {
+    fn erase(mut bytes: [u8]) = "explicit_bzero";
+    fn lock(mut bytes: [u8]) -> i32 = "mlock";
+    fn unlock(mut bytes: [u8]) -> i32 = "munlock";
+}
+
+priv fn clear_entry(mut s: SignIn, mut field: [u8]) needs { PrivateInput } {
+    PrivateInput.erase(mut field)
+    if s.focus == .Username { s.user = "" }
+    s.length = 0
+    s.dots = 0
+    s.busy = false
+    s.notice = ""
+    s.redraw = true
+}
+
+/// Keep secrets out of strings and allocations. The only copy outside the
+/// fixed field is the response owned by PAM. Allow room for its final NUL.
+priv fn append_scalar(mut s: SignIn, mut field: [u8], cp: u32) {
+    if cp < 32 || cp == 127 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { return }
+    if s.focus == .Username {
+        if account_char(cp) && cp <= 127 && s.user.len() < 32 { s.user.push_ascii(std.text.Ascii(cp.to_u8())) }
+        return
+    }
+    let n = if cp < 128 { 1u64 } else if cp < 2048 { 2u64 } else if cp < 65536 { 3u64 } else { 4u64 }
+    if s.length + n >= field.len {
+        s.notice = "Password is too long"
+        return
+    }
+    let x = cp
+    for i in 1..n {
+        field[s.length + n - i] = (128 | (x & 63)).to_u8()
+        x = x >> 6
+    }
+    let prefix: u32 = match n { 1 => 0, 2 => 192, 3 => 224, _ => 240 }
+    field[s.length] = (prefix | x).to_u8()
+    s.dots += 1
+    s.length += n
+}
+
+priv fn erase_scalar(mut s: SignIn, mut field: [u8]) {
+    if s.focus == .Username {
+        if s.user.is_empty() { return }
+        s.user = s.user[0..s.user.len() - 1].clone()
+    } else if s.length > 0 {
+        s.dots -= 1
+        loop {
+            s.length -= 1
+            let last = (field[s.length] & 192) != 128
+            field[s.length] = 0
+            if last || s.length == 0 { break }
+        }
+    }
+}
+
+priv fn choose(mut s: SignIn, item: Choice, mut field: [u8]) needs { PrivateInput } {
+    s.redraw = true
+    s.down = .None
+    if item == s.focus { return }
+    if item == .Username {
+        // Erase the password before editing the account it belongs to.
+        clear_entry(mut s, mut field)
+        s.focus = .Username
+        // A pointer click may be the first input after a long idle period.
+        s.touched = std.perf.now_ns()
+    } else if valid_account(s.user) {
+        s.notice = ""
+        s.focus = .Password
+    } else { s.notice = "Enter a local username" }
+}
+
+priv fn form_key(mut s: SignIn, mut field: [u8], code: u32, mods: u8, kind: u8, shifted: Option<u32>)
+    needs { PrivateInput }
+{
+    s.pointer = false
+    s.redraw = true
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    if (mods & (terminal.MOD_SUPER | terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 {
+        if mods == terminal.MOD_CTRL && (code == 'u' || code == 'U') { clear_entry(mut s, mut field) }
+        return
+    }
+    if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS {
+        clear_entry(mut s, mut field)
+        if s.focus == .Username { s.user = s.local.clone(); s.focus = .Password }
+    } else if code == terminal.KEY_TAB && kind == terminal.KEY_PRESS {
+        choose(mut s, if s.focus == .Password { .Username } else { .Password }, mut field)
+    } else if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS {
+        if s.focus == .Username { choose(mut s, .Password, mut field) }
+        else if s.length > 0 { s.busy = true; s.notice = "" }
+        else { s.notice = "Enter your password" }
+    } else if code == terminal.KEY_BACKSPACE {
+        s.notice = ""
+        erase_scalar(mut s, mut field)
+    } else if code < 0xe000 || code >= 0xf900 {
+        s.notice = ""
+        append_scalar(mut s, mut field, if shift { shifted ?? code } else { code })
+    }
+}
+
+priv fn form_pointer(mut s: SignIn, mut field: [u8], report: PointerReport) needs { PrivateInput } {
+    match report {
+        .Reset => { s.down = .None; s.redraw = true },
+        .Motion { x, y, absolute } => {
+            let old = hit(s)
+            let dx = if absolute { x } else { s.x + x * s.scale.to_f64() }
+            let dy = if absolute { y } else { s.y + y * s.scale.to_f64() }
+            s.x = std.num.max(0.0, std.num.min(dx, (s.width - 1).to_f64()))
+            s.y = std.num.max(0.0, std.num.min(dy, (s.height - 1).to_f64()))
+            if !s.pointer || hit(s) != old { s.redraw = true }
+            s.pointer = true
+            s.moved = true
+        },
+        .Button { code: 272, down } => {
+            s.pointer = true
+            s.redraw = true
+            let target = hit(s)
+            if down { s.down = target }
+            else {
+                if s.down == target && target != .None { choose(mut s, target, mut field) }
+                s.down = .None
+            }
+        },
+        _ => (),
+    }
+}

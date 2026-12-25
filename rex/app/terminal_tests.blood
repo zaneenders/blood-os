@@ -1,0 +1,214 @@
+namespace blood_rex
+
+priv fn choose_terminal_command(mut w: Workspace, name: str, word: str = "") needs { std.test.Asserts } {
+    assert open_palette(mut w)
+    handle_paste(mut w, name)
+    assert w.actions.menu.matches.len() > 0
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    if !word.is_empty() {
+        assert w.actions.menu.kind == .Argument && w.actions.menu.query.is_empty()
+        for cp in word.chars() { handle_key(mut w, cp, 0, terminal.KEY_PRESS, .None) }
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    }
+}
+
+test "terminal maintenance requires local intent, confirmation and the same live terminal" {
+    let w = action_workspace()
+    w.actions.keys = parse_keymap(std.json.Value.parse(r#"{
+        "actions":[
+            {"kind":"block","name":"com.superlogical.terminal.clear","title":"Clear Terminal"},
+            {"kind":"block","name":"com.superlogical.terminal.reset","title":"Reset Terminal"},
+            {"kind":"block","name":"com.superlogical.terminal.set_theme","title":"Set Theme"}],
+        "bindings":[{"keys":["cmd+k"],"action":"com.superlogical.terminal.clear"},
+            {"keys":["super+j"],"action":"reset","block_type":"com.superlogical.terminal"}]
+    }"#)?)
+    assert !action_shortcut(w, 'k', terminal.MOD_SUPER)
+    assert !action_shortcut(w, 'j', terminal.MOD_SUPER)
+    assert run_client_action(mut w, "client.palette", .Null, false)
+    for item in w.actions.menu.items {
+        assert !terminal_operation(item.id) && !item.id.starts_with("com.superlogical.terminal.")
+    }
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    for id in ["terminal.clear", "terminal.reset", "terminal.theme.dark"] {
+        assert !run_client_action(mut w, id, .Null, false)
+        assert !run_client_action(mut w, id, .Null, true)
+    }
+    for (name, wrong) in [("Clear Screen and Scrollback", "reset"), ("Reset Terminal", "clear")] {
+        choose_terminal_command(mut w, name, wrong)
+        assert !w.files.busy && w.notice.contains("Confirmation")
+        choose_terminal_command(mut w, name)
+        assert w.actions.menu.kind == .Argument && !w.actions.menu.hint.is_empty()
+        handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert !w.files.busy && w.views[0].tx.is_empty()
+    }
+    choose_terminal_command(mut w, "Reset Terminal")
+    w.views[0].block_id = "block:other"
+    handle_paste(mut w, "reset")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.files.busy && w.notice.contains("target changed")
+    w.views[0].creator = "com.superlogical.viewer"
+    files_action(mut w, "terminal.reset", "reset", "")
+    assert !w.files.busy && w.views[0].tx.is_empty()
+    assert open_palette(mut w)
+    for item in w.actions.menu.items { assert !terminal_operation(item.id) }
+}
+
+test "terminal details keep known mode flags and never display unknown fields" {
+    let flags = std.json.Value.parse(r#"{"screen":"alternate","modes":[
+        {"number":2004,"set":true,"name":"private"},
+        {"number":25,"set":false},
+        {"number":1000,"ansi":true,"set":true},
+        {"number":2026,"set":true},
+        {"number":65000,"set":true,"name":"private"}
+    ]}"#)?
+    let typed = std.json.Value.parse(r#"{"echo":false,"canonical":false,"signals":false,"password":"private"}"#)?
+    let info = TerminalInfo { input_mode: input_mode_info(typed), modes: terminal_modes(flags) }
+    let summary = info_summary(info)
+    assert summary.contains("alternate") && summary.contains("bracketed paste") && summary.contains("sync output")
+    assert summary.contains("hidden cursor") && summary.contains("echo off") && summary.contains("char input")
+    assert !summary.contains("private") && !summary.contains("mouse")
+    assert input_mode_info(.Null) is .None && input_mode_info(flags) is .None
+    assert terminal_modes(.Null) is .None && terminal_modes(typed) is .None
+}
+
+test "theme events validate colors as data, preserve OSC changes and render nested defaults without changing the host palette" {
+    let w = action_workspace()
+    let p = w.views[0]
+    p.term.feed_str("\x1b]4;1;#001122\x07\x1b]11;#334455\x07\x1b[?2031h\x1b[31mtest")
+    let dark = std.json.Value.parse(blood_theme_args())?
+    assert field(dark, "palette").len() == 16
+    assert terminal_theme(mut p, dark)
+    assert p.term.palette_color(.Background) == vt.Rgb.new(51, 68, 85)
+    assert p.term.palette_color(.Palette(1)) == vt.Rgb.new(0, 17, 34)
+    p.term.feed_str("\x1b]104;1\x07\x1b]111\x07")
+    let palette = graphical_palette()
+    assert p.term.palette_color(.Background) == palette.base_bg && p.term.palette_color(.Palette(1)) == palette.base_ansi[1]
+    assert p.term.palette_color(.Cursor) == palette.base_cursor && p.term.palette_color(.Foreground) == palette.base_fg
+    for malformed in [
+        r#"{"background":"112233","palette":["0=445566","1=bad"]}"#,
+        r#"{"background":"112233","palette":["256=445566"]}"#,
+        r#"{"background":"\u001b[2J"}"#,
+        r#"{"palette":{"name":true}}"#,
+        r#"{"scheme":"invalid"}"#,
+        r#"{"scheme":false}"#,
+    ] {
+        assert !terminal_theme(mut p, std.json.Value.parse(malformed)?)
+        assert p.term.palette_color(.Background) == palette.base_bg
+    }
+    let out = std.bytes.Bytes.new()
+    paint_row(mut out, p.term, 0, false, false)
+    assert !(out.to_str() ?? "").contains("\x1b]")
+    let host = vt.Terminal.new(p.term.rows(), p.term.cols())
+    host.feed(out.view_of())
+    assert host.style_at(0, 0).fg() == vt.Color.Rgb { r: 245, g: 111, b: 139 }
+    assert host.style_at(0, p.term.cols()-1).bg() == vt.Color.Rgb { r: 20, g: 16, b: 31 }
+    assert terminal_theme(mut p, std.json.Value.parse(r#"{"scheme":"light","background":"EEEEEE"}"#)?)
+    assert p.term.modes().color_scheme is .Light && p.tx.is_empty()
+}
+
+priv fn wait_terminal_output(mut stream: RexStream, mut p: View, expected: str)
+    needs { std.os.Libc, std.sys.Random, std.sys.SleepSys } fails { RexError }
+{
+    let deadline = std.perf.now_ns()+4_000_000_000
+    loop {
+        let _ = pump_rex(mut stream, mut p, std.perf.now_ns(), .None)?
+        let ready = match expected {
+            "dark" => p.term.palette.base_bg == graphical_palette().base_bg,
+            "clear" => p.term.scrollback_len() == 0 && p.term.row_text(0) == "here!",
+            "alternate" => p.term.is_alt_screen(),
+            "reset" => !p.term.is_alt_screen() && p.term.row_text(0).is_empty() && !p.term.modes().bracketed_paste,
+            _ => p.term.row_text(0) == expected,
+        }
+        if ready { return }
+        if std.perf.now_ns() >= deadline { fail rex_error("Timed out waiting for $expected") }
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+}
+
+test "real Rex resyncs clear, reset and default theme over the focused terminal stream" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, pty.PtySys } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-terminal")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let socket = "$home/rex.sock"
+        for file in [".bash_profile", ".bashrc"] {
+            std.sys.write_text("$home/$file", "/bin/stty -echo\n/bin/cat fixture\nexec /bin/cat\n")?
+        }
+        let content = ""
+        for n in 0..40u64 { content.push("history$n\n") }
+        content.push("\x1b[?2004h\x1b[?1003hhere!\x1b[?25l\x1b]7;file:///private\x07")
+        std.sys.write_text("$home/fixture", content)?
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let c = connect_app(socket)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = Workspace { cols: 72, rows: 16 }
+        begin_session(mut c, mut w, RexOptions { create: true, selection: "terminal test", cwd: home.clone() })?
+        let id = active_block(w)
+        let deadline = std.perf.now_ns()+4_000_000_000
+        while text_field(terminal_rpc(mut c, id, "pwd", "{}")?, "pwd") != "file:///private" {
+            if deadline < std.perf.now_ns() { fail rex_error("Timed out waiting for fixture") }
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        sync_rex(mut c, mut w, mut streams, home)?
+        let i = w.active
+        assert w.views[i].term.scrollback_len() > 0
+        choose_terminal_command(mut w, "Show Terminal Info")
+        assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+        assert w.actions.menu.kind == .Details && w.actions.menu.title == "Terminal Info"
+        assert w.actions.menu.items[0].title == "file:///private"
+        assert w.actions.menu.items[1].title.contains("bracketed paste") && w.actions.menu.items[1].title.contains("mouse")
+        assert w.actions.menu.items[2].title.contains("echo off")
+        handle_paste(mut w, id)
+        assert w.actions.menu.matches.len() == 1
+        handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        choose_terminal_command(mut w, "Apply Blood Dark Theme")
+        finish_file_test(mut w, mut c)?
+        wait_terminal_output(mut streams[i], mut w.views[i], "dark")?
+        assert w.views[i].term.palette.base_ansi == graphical_palette().base_ansi
+        // A second client gets the theme following its initial snapshot.
+        // Its independent VT must replay subsequent clear and reset too.
+        let peer = connect_app(socket)?
+        defer close_control(move peer)
+        let second = Vec.new_linear<RexStream>()
+        defer close_streams(move second)
+        let other = Workspace { cols: 72, rows: 16 }
+        begin_session(mut peer, mut other, RexOptions { exact: true, selection: c.session.clone() })?
+        let j = other.active
+        other.views[j].follow_size = true
+        sync_rex(mut peer, mut other, mut second, home)?
+        wait_terminal_output(mut second[j], mut other.views[j], "dark")?
+        assert other.views[j].term.scrollback_len() > 0
+        let prior = c.seq
+        files_action(mut w, "terminal.reset", "reset", "")
+        w.remote.paused = true
+        finish_file_test(mut w, mut c)?
+        w.remote.paused = false
+        assert prior == c.seq && !w.files.busy
+        scroll_active(mut w, .Top)
+        choose_terminal_command(mut w, "Clear Screen and Scrollback", "clear")
+        finish_file_test(mut w, mut c)?
+        wait_terminal_output(mut streams[i], mut w.views[i], "clear")?
+        wait_terminal_output(mut second[j], mut other.views[j], "clear")?
+        assert w.views[i].term.cursor().row == 0 && w.views[i].term.modes().bracketed_paste
+        assert w.views[i].term.viewport_offset() == 0 && w.views[i].term.row_text(1).is_empty()
+        let _ = terminal_rpc(mut c, id, "write", r#"{"data":"\u001b[?1049hfull-screen\n"}"#)?
+        wait_terminal_output(mut streams[i], mut w.views[i], "alternate")?
+        let before = c.seq
+        choose_terminal_command(mut w, "Clear Screen and Scrollback", "clear")
+        finish_file_test(mut w, mut c)?
+        assert w.notice.contains("full-screen") && c.seq == before
+        choose_terminal_command(mut w, "Reset Terminal", "reset")
+        finish_file_test(mut w, mut c)?
+        wait_terminal_output(mut streams[i], mut w.views[i], "reset")?
+        wait_terminal_output(mut second[j], mut other.views[j], "reset")?
+        assert w.views[i].term.modes().cursor_visible && w.views[i].term.modes().mouse_tracking is .None
+        assert w.views[i].term.palette.base_fg == graphical_palette().base_fg
+        assert w.views[i].term.scrollback_len() == 0 && w.views[i].tx.is_empty()
+        let _ = terminal_rpc(mut c, id, "write", r#"{"data":"still running\n"}"#)?
+        wait_terminal_output(mut streams[i], mut w.views[i], "still running")?
+    }
+}

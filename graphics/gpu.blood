@@ -1,0 +1,154 @@
+/// Surfaceless OpenGL ES 3 on Linux render nodes. The caller supplies a
+/// fragment shader and storage. No modeset, window system or DRM master.
+namespace graphics
+
+pub extern service Gpu {
+    priv fn device(fd: i32) -> u64 = "gbm_create_device";
+    priv fn destroy(device: u64) = "gbm_device_destroy";
+    priv fn display(platform: u32, native: u64, attrs: u64) -> u64 = "eglGetPlatformDisplay";
+    priv fn initialize(d: u64, major: u64, minor: u64) -> u32 = "eglInitialize";
+    priv fn terminate(d: u64) -> u32 = "eglTerminate";
+    priv fn bind(api: u32) -> u32 = "eglBindAPI";
+    priv fn create(d: u64, config: u64, shared: u64, @ptr attrs: [i32]) -> u64 = "eglCreateContext";
+    priv fn current(d: u64, draw: u64, read: u64, context: u64) -> u32 = "eglMakeCurrent";
+    priv fn destroy_context(d: u64, context: u64) -> u32 = "eglDestroyContext";
+    priv fn release() -> u32 = "eglReleaseThread";
+    priv fn info(key: u32) -> Option<std.ffi.CStr> = "glGetString";
+    priv fn program() -> u32 = "glCreateProgram";
+    priv fn shader(kind: u32) -> u32 = "glCreateShader";
+    priv fn source(id: u32, count: i32, mut address: u64, lengths: u64) = "glShaderSource";
+    priv fn compile(id: u32) = "glCompileShader";
+    priv fn shader_status(id: u32, key: u32, mut value: i32) = "glGetShaderiv";
+    priv fn shader_log(id: u32, size: i32, mut n: i32, @ptr mut text: [u8]) = "glGetShaderInfoLog";
+    priv fn attach(program: u32, shader: u32) = "glAttachShader";
+    priv fn delete_shader(id: u32) = "glDeleteShader";
+    priv fn link(id: u32) = "glLinkProgram";
+    priv fn program_status(id: u32, key: u32, mut value: i32) = "glGetProgramiv";
+    priv fn program_log(id: u32, size: i32, mut n: i32, @ptr mut text: [u8]) = "glGetProgramInfoLog";
+    priv fn use_program(id: u32) = "glUseProgram";
+    priv fn framebuffer(n: i32, mut id: u32) = "glGenFramebuffers";
+    priv fn bind_framebuffer(kind: u32, id: u32) = "glBindFramebuffer";
+    priv fn renderbuffer(n: i32, mut id: u32) = "glGenRenderbuffers";
+    priv fn bind_renderbuffer(kind: u32, id: u32) = "glBindRenderbuffer";
+    priv fn storage(kind: u32, format: u32, w: i32, h: i32) = "glRenderbufferStorage";
+    priv fn attach_color(target: u32, attachment: u32, kind: u32, id: u32) = "glFramebufferRenderbuffer";
+    priv fn status(target: u32) -> u32 = "glCheckFramebufferStatus";
+    priv fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport";
+    priv fn location(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation";
+    priv fn uniform(location: i32, x: f32, y: f32) = "glUniform2f";
+    priv fn draw(mode: u32, first: i32, count: i32) = "glDrawArrays";
+    priv fn read(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr mut pixels: [u32]) = "glReadPixels";
+    priv fn error() -> u32 = "glGetError";
+}
+
+pub enum Error {
+    InvalidSize,
+    Unavailable,
+    Shader(str),
+    Framebuffer,
+    Readback,
+}
+
+priv const VERTEX: str = """
+#version 300 es
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(2.0 * p - 1.0, 0.0, 1.0);
+}
+"""
+
+priv fn log(id: u32, program: bool) -> str needs { Gpu } {
+    let text = [0u8; 2048]
+    let n = 0i32
+    if program { Gpu.program_log(id, 2048, mut n, mut text) }
+    else { Gpu.shader_log(id, 2048, mut n, mut text) }
+    std.text.from_utf8_lossy(text[0..n.to_u64()])
+}
+
+priv fn compile(program: u32, kind: u32, source: str)
+    needs { Gpu, std.mem.Arena } fails { Error }
+{
+    let text = std.ffi.CStr.from_str(source) ?? fail Error.Shader("Invalid source")
+    let id = Gpu.shader(kind)
+    if id == 0 { fail Error.Shader("Cannot allocate shader") }
+    defer Gpu.delete_shader(id)
+    // glShaderSource takes a pointer to a native char*, not a Blood string.
+    let address = text.as_ptr()
+    Gpu.source(id, 1, mut address, 0)
+    Gpu.compile(id)
+    let ok = 0i32
+    Gpu.shader_status(id, 0x8b81, mut ok) // GL_COMPILE_STATUS
+    if ok == 0 { fail Error.Shader("Compilation failed: ${log(id, false)}") }
+    Gpu.attach(program, id)
+}
+
+priv const FRAMEBUFFER: u32 = 0x8d40
+priv const RENDERBUFFER: u32 = 0x8d41
+
+priv fn render(w: i32, h: i32, source: str, mut pixels: [u32])
+    needs { Gpu, std.mem.Arena } fails { Error }
+{
+    let program = Gpu.program()
+    if program == 0 { fail Error.Shader("Cannot allocate program") }
+    compile(program, 0x8b31, VERTEX)?
+    compile(program, 0x8b30, source)?
+    Gpu.link(program)
+    let ok = 0i32
+    Gpu.program_status(program, 0x8b82, mut ok) // GL_LINK_STATUS
+    if ok == 0 { fail Error.Shader("Link failed: ${log(program, true)}") }
+    Gpu.use_program(program)
+
+    let fb = 0u32
+    let color = 0u32
+    Gpu.framebuffer(1, mut fb)
+    Gpu.bind_framebuffer(FRAMEBUFFER, fb)
+    Gpu.renderbuffer(1, mut color)
+    Gpu.bind_renderbuffer(RENDERBUFFER, color)
+    Gpu.storage(RENDERBUFFER, 0x8058, w, h) // GL_RGBA8
+    Gpu.attach_color(FRAMEBUFFER, 0x8ce0, RENDERBUFFER, color)
+    if Gpu.status(FRAMEBUFFER) != 0x8cd5 { fail Error.Framebuffer }
+    Gpu.viewport(0, 0, w, h)
+    Gpu.uniform(Gpu.location(program, c"resolution"), w.to_f32(), h.to_f32())
+    if Gpu.error() != 0 { fail Error.Framebuffer }
+    Gpu.draw(4, 0, 3) // GL_TRIANGLES
+    Gpu.read(0, 0, w, h, 0x1908, 0x1401, mut pixels) // GL_RGBA, GL_UNSIGNED_BYTE
+    if Gpu.error() != 0 { fail Error.Readback }
+}
+
+/// Run on a thread with no current EGL context. Each call owns its entire
+/// context, including the shader program, framebuffer and renderbuffer.
+/// Pixels are raw RGBA bytes in GL row order. The shader chooses orientation.
+pub fn render_rgba(width: u64, height: u64, source: str, mut pixels: [u32]) -> str
+    needs { Gpu, std.os.Libc, std.mem.Arena } fails { Error }
+{
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || pixels.len != width * height {
+        fail Error.InvalidSize
+    }
+    for index in 128..192u64 {
+        let path = "/dev/dri/renderD$index"
+        let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CLOEXEC, 0) ?? continue
+        defer std.os.close_quiet(move fd)
+        let device = Gpu.device(fd.borrow().raw_fd())
+        if device == 0 { continue }
+        defer Gpu.destroy(device)
+        let d = Gpu.display(0x31d7, device, 0) // EGL_PLATFORM_GBM_KHR
+        if d == 0 { continue }
+        defer { let _ = Gpu.release() }
+        if Gpu.initialize(d, 0, 0) == 0 { continue }
+        defer { let _ = Gpu.terminate(d) }
+        if Gpu.bind(0x30a0) == 0 { continue } // EGL_OPENGL_ES_API
+        let attrs: [i32; 3] = [0x3098, 3, 0x3038]
+        let ctx = Gpu.create(d, 0, 0, attrs)
+        if ctx == 0 { continue }
+        defer { let _ = Gpu.destroy_context(d, ctx) }
+        if Gpu.current(d, 0, 0, ctx) == 0 { continue }
+        defer { let _ = Gpu.current(d, 0, 0, 0) }
+        let .Some(renderer) = Gpu.info(0x1f01) else { continue }
+        let name = renderer.to_str() ?? continue
+        if name.contains("llvmpipe") || name.contains("softpipe") || name.contains("Software Rasterizer") { continue }
+        let version = if Gpu.info(0x1f02) is .Some(v) { v.to_str() ?? "unknown" } else { "unknown" }
+        render(width.to_i32(), height.to_i32(), source, mut pixels)?
+        return "$path: $name / $version"
+    }
+    fail Error.Unavailable
+}

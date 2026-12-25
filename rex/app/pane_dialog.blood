@@ -1,0 +1,44 @@
+/// A close prompt uses the palette's card and hit geometry. Keep the
+/// decision visible even with a hidden bar or a crowded window title.
+namespace blood_rex
+
+priv fn pane_dialog(w: Workspace) -> bool {
+    !remote_blocked(w) && !pane_pending(w) && (w.panes.empty || !w.panes.confirm.is_empty())
+}
+
+priv fn dialog_menu(w: Workspace) -> ActionMenu {
+    if w.panes.empty {
+        let title = if w.panes.closed_session { "Session closed" } else { "Last pane closed" }
+        return ActionMenu { kind: .Dialog, title, hint: "Detach",
+            confirm: "Undo close", source: "Super+Shift+T" }
+    }
+    if w.panes.confirm == "session.close" {
+        let name = if w.session_label.is_empty() { "this session" } else { "session “${w.session_label}”" }
+        return ActionMenu { kind: .Dialog, title: "Close $name?", hint: "Cancel",
+            confirm: "Close all tabs for everyone", source: "Enter" }
+    }
+    let tab = w.panes.confirm == "client.tab.close"
+    ActionMenu { kind: .Dialog, title: if tab { "Close tab and all its panes?" } else { "Close this pane?" },
+        hint: "Cancel", confirm: if tab { "Close tab" } else { "Close pane" }, source: "Enter" }
+}
+
+priv fn dialog_line(menu: ActionMenu, row: u64) -> MenuLine {
+    if row == 0 { return MenuLine { text: menu.title.clone(), detail: "30s undo", ink: .Title } }
+    if row == 1 { return MenuLine { text: menu.hint.clone(), detail: "Esc", ink: .Text } }
+    MenuLine { text: menu.confirm.clone(), detail: menu.source.clone(), ink: .Selected }
+}
+
+priv fn dialog_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    if !pane_dialog(w) { return false }
+    if kind != terminal.MOUSE_PRESS || button != 0 { return true }
+    w.actions.mouse_down = true
+    let box = menu_geometry(w)
+    let inside = row >= box.y && row < box.y + box.height && col >= box.x && col < box.x + box.width
+    if !inside || (row - box.y)/box.step == 1 {
+        if inside || !w.panes.empty { let _ = pane_modal(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None) }
+    } else if (row - box.y)/box.step == 2 && box.width >= 10 {
+        if w.panes.empty { queue_pane(mut w, "client.undo_close", "") }
+        else { let _ = pane_modal(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None) }
+    }
+    true
+}

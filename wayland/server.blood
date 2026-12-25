@@ -1,0 +1,366 @@
+/// A display owns its socket and all peer resources. Errors on one connection
+/// drop only that peer. No shared global table or foreign callbacks.
+namespace wayland
+
+pub struct Server {
+    priv window: LocalWindow = LocalWindow {},
+    priv rejection: Option<Rejection> = .None,
+    priv listener: std.os.Fd,
+    priv path: str, priv inode: u64, priv uid: u32,
+    priv keymap: i32, priv key_size: u32, priv scratch: u64,
+    priv width: u32, priv height: u32, priv peers: Vec<Peer> = [],
+    priv clipboard: u64 = 0, priv sequence: u64 = 0, priv active: u64 = 0,
+    priv sharing: SelectionRead = SelectionRead {},
+    priv trace: bool, priv ms: u32 = 0, priv next_frame: u64 = 0,
+    priv visible: bool = true, priv location: Option<(i64, i64)> = .None,
+}
+
+/// A bounded diagnostic for the compositor. Protocol error strings can
+/// include client-supplied names. Never expose them through this channel.
+pub struct Rejection {
+    pub pid: i32, pub object: u32, pub code: u32, pub cause: str,
+}
+
+priv fn rejection_cause(reason: str) -> str {
+    if reason.starts_with("unavailable interface") { return "unsupported interface" }
+    if reason == "surface already has a role" || reason == "duplicate xdg role" || reason == "xdg role still live" {
+        return "surface role conflict"
+    }
+    if reason.contains("popup") { return "popup lifecycle" }
+    if reason.contains("configure") { return "configure sequence" }
+    if reason.contains("buffer") || reason.contains("pool") || reason.contains("damage") { return "surface buffer" }
+    if reason.contains("object") { return "invalid object" }
+    "invalid request"
+}
+
+pub fn Server.take_rejection(mut s: Server) -> Option<Rejection> {
+    std.mem.replace(mut s.rejection, .None)
+}
+
+pub fn Server.open(path: str, width: u32, height: u32, trace: bool) -> Server
+    needs { Linux, std.os.Libc } fails { std.os.Errno }
+{
+    if !path.starts_with("/") || width < 1 || height < 1 || width > 8192 || height > 8192 {
+        fail std.os.Errno { code: 22 }
+    }
+    let uid = std.os.current_euid() ?? fail std.os.Errno { code: 13 }
+    let (keymap, key_size) = make_keymap()?
+    errdefer drop_fd(keymap)
+    let mem = scratch()?
+    errdefer Linux.release(mem)
+    let listener = std.os.unix_listen_with_mode(path, 8, 0o600)?
+    errdefer std.os.close_quiet(move listener)
+    errdefer std.os.unlink_quiet(path)
+    std.os.set_nonblocking(listener)?
+    let inode = std.sys.stat_ino(std.os.lstat(path)?)
+    Server { listener: move listener, path: path.clone(), inode, uid, keymap, key_size,
+        width, height, trace, scratch: mem }
+}
+
+pub fn Server.close(move s: Server) needs { Linux, std.os.Libc } {
+    let Server { listener, path, inode, keymap, scratch, peers, window, sharing, .. } = move s
+    drop_fd(sharing.fd)
+    close_local(move window)
+    std.os.close_quiet(move listener)
+    for c in move peers { close_peer(move c) }
+    drop_fd(keymap)
+    Linux.release(scratch)
+    if (try std.os.lstat(path)).ok() is .Some(st) {
+        if std.sys.stat_ino(st) == inode { std.os.unlink_quiet(path) }
+    }
+}
+
+priv fn accept_clients(mut s: Server) needs { std.os.Libc } {
+    let limit = if s.window.io.fd >= 0 { 9u64 } else { 8u64 }
+    for n in 0..8u64 {
+        let fd = std.os.accept_nonblocking(s.listener) ?? break
+        let uid = (try std.os.unix_peer(fd)).ok()
+        if s.peers.len() >= limit || uid is .None {
+            std.os.close_quiet(move fd)
+            continue
+        }
+        if uid is .Some(cred) && cred.uid() != s.uid {
+            std.os.close_quiet(move fd)
+            continue
+        }
+        let client = peer(std.os.into_raw(move fd), s.width, s.height, s.key_size)
+        if uid is .Some(cred) { client.pid = cred.pid() ?? 0 }
+        client.trace = s.trace
+        s.peers.push(move client)
+    }
+}
+
+priv fn destroy_op(obj: Object, op: u32) -> bool {
+    match obj.kind {
+        .Region | .Buffer | .Shell | .Positioner | .Xdg | .Top | .Popup |
+            .Subcompositor | .Subsurface | .Fixes | .Viewporter | .Viewport | .SinglePixel => op == 0,
+        .Keyboard | .Touch | .Output => op == 0 && obj.version >= 3,
+        .Source => op == 1,
+        .Offer => op == 2,
+        .Device => op == 2 && obj.version >= 2,
+        .Manager => op == 2 && obj.version >= 4,
+        .Seat => op == 3 && obj.version >= 5,
+        .Pointer => op == 1 && obj.version >= 3,
+        .Shm => op == 1 && obj.version >= 2,
+        .Compositor => op == 2 && obj.version >= 7,
+        _ => false,
+    }
+}
+
+priv fn dispatch(mut c: Peer, req: Request, obj: Object, data: [u8], mut sequence: u64)
+    needs { Linux, std.os.Libc } fails { Invalid }
+{
+    if destroy_op(obj, req.op) {
+        exact(data, 0)?
+        remove_object(mut c, req.id)?
+        return
+    }
+    match obj.kind {
+        .Display => display_request(mut c, req.op, data)?,
+        .Registry => bind_global(mut c, req.op, data)?,
+        .Fixes => {
+            if req.op == 2 && obj.version >= 2 {
+                exact(data, 1)?
+                // This display has a fixed set of globals for its lifetime.
+                fail protocol_error(req.id, 0, "no pending global removal")
+            }
+            if req.op != 1 { fail bad("invalid fixes request") }
+            exact(data, 1)?
+            let id = word(data, 0)?
+            let _ = object(c, id, .Registry)?
+            remove_object(mut c, id)?
+        },
+        .Viewporter | .Viewport => viewport_request(mut c, req, obj, data)?,
+        .SinglePixel => single_pixel(mut c, req, data)?,
+        .Compositor => compositor_request(mut c, req, obj, data)?,
+        .Shm | .Pool => shm_request(mut c, req, obj, data)?,
+        .Surface => surface_request(mut c, req, obj, data, mut sequence)?,
+        .Region => region_request(mut c, req, data)?,
+        .Manager | .Source | .Device | .Offer => data_request(mut c, req, obj, data, mut sequence)?,
+        .Seat => seat_request(mut c, req, obj, data)?,
+        .Pointer => set_cursor(mut c, req, data)?,
+        .Shell => shell_request(mut c, req, obj, data)?,
+        .Positioner => positioner_request(mut c, req, obj, data)?,
+        .Xdg => xdg_request(mut c, req, obj, data)?,
+        .Top => top_request(mut c, req, obj, data)?,
+        .Popup => popup_request(mut c, req, obj, data)?,
+        .Subcompositor | .Subsurface => sub_request(mut c, req, obj, data, mut sequence)?,
+        _ => fail bad("unexpected request"),
+    }
+}
+
+priv fn drain(mut c: Peer, mut sequence: u64)
+    needs { Linux, std.os.Libc } fails { Invalid }
+{
+    let rx = std.mem.replace(mut c.io.rx, std.bytes.Bytes.new())
+    let off = 0u64
+    while off < rx.len() {
+        // Do not let a burst of large commits monopolize the desktop.
+        if c.copied >= 16777216 || c.requests >= 512 { c.resume = true; break }
+        let .Some(req) = header(rx.view_of()[off..rx.len()])? else { break }
+        let obj = c.objects.get(req.id) ?? fail protocol_error(1, 0, "unknown object ${req.id}")
+        if c.io.rights.is_empty() && ((obj.kind == .Shm && req.op == 0) || (obj.kind == .Offer && req.op == 1)) { break }
+        if c.trace { std.os.eprint("${obj.kind}(${req.id}).${req.op} [${req.size}]\n") ?? () }
+        dispatch(mut c, req, obj, rx.view_of()[off+8..off+req.size], mut sequence)?
+        c.requests += 1
+        off += req.size
+        if c.io.overflow { fail bad("client is not draining events") }
+    }
+    rx.consume(off)
+    c.io.rx = move rx
+}
+
+priv fn frame_visible(c: Peer, id: u32) -> bool {
+    let obj = c.objects.get(id) ?? return false
+    if obj.surface == 0 { return true }
+    let i = index_of(c, obj.surface) ?? return false
+    let s = c.surfaces[i]
+    s.entered || c.cursor == .Some(s.id) || c.drag.icon == s.id
+}
+
+priv fn pump(mut c: Peer, buf: u64, keymap: i32, mut sequence: u64, tick: bool, ms: u32)
+    needs { Linux, std.os.Libc } fails { Invalid }
+{
+    if tick {
+        let ids = std.mem.take(mut c.callbacks)
+        for id in ids {
+            if frame_visible(c, id) { callback(mut c, id, ms) }
+            else { c.callbacks.push(id) }
+        }
+    }
+    c.copied = 0
+    c.requests = 0
+    if c.resume {
+        c.resume = false
+        drain(mut c, mut sequence)?
+    }
+    for round in 0..4u64 {
+        if c.resume { break }
+        if !receive(mut c.io, buf)? { break }
+        drain(mut c, mut sequence)?
+    }
+    if !c.data.writers.is_empty() { flush_paste(mut c) }
+    send_pending(mut c.io, buf, keymap)?
+}
+
+pub fn Server.turn(mut s: Server, now: u64) -> bool needs { Linux, std.os.Libc } {
+    accept_clients(mut s)
+    s.ms = ((now / 1000000) & 0xffffffff).to_u32()
+    let tick = now >= s.next_frame
+    if tick { s.next_frame = now + 16_666_667 }
+    let changed = false
+    let i = 0u64
+    while i < s.peers.len() {
+        try {
+            pump(mut s.peers[i], s.scratch, s.keymap, mut s.sequence, tick, s.ms)?
+            if s.peers[i].dirty { changed = true; s.peers[i].dirty = false }
+            i += 1
+        } catch {
+            Invalid { id, code, reason } => {
+                if s.trace { std.os.eprint("Wayland disconnect: $reason\n") ?? () }
+                if id != 0 && s.rejection.is_none() {
+                    s.rejection = .Some(Rejection { pid: s.peers[i].pid, object: id, code, cause: rejection_cause(reason) })
+                }
+                if id != 0 && !s.peers[i].io.overflow {
+                    let b = std.bytes.Bytes.new()
+                    put_words(mut b, [id, code])
+                    put_text(mut b, reason)
+                    packet(mut s.peers[i].io, 1, 0, b)
+                    send_pending(mut s.peers[i].io, s.scratch, s.keymap) ?? ()
+                }
+                let gone = s.peers.swap_remove(i) ?? break
+                close_peer(move gone)
+                changed = true
+            },
+        }
+    }
+    clipboard(mut s.peers, mut s.clipboard)
+    if changed { select_front(mut s) }
+    if s.window.io.fd >= 0 {
+        try { exchange_local(mut s)? } catch { Invalid { .. } => { s.hide_local(); changed = true }, }
+    }
+    changed
+}
+
+/// The host combines these interests with its TTY and pointer in one poll.
+/// The listener and client sockets take priority over optional paste pipes.
+pub fn Server.watch(s: Server, mut items: [std.os.PollFd]) -> (u64, u64) {
+    if items.len < 1 + s.peers.len() { return (0, 1) }
+    items[0] = std.os.PollFd { fd: s.listener.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }
+    let due = 0u64
+    for i in 0..s.peers.len() {
+        let c = s.peers[i]
+        let events = if c.io.tx.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT }
+        items[i+1] = std.os.PollFd { fd: c.io.fd, events, revents: 0 }
+        if c.resume { due = 1 }
+        if due == 0 {
+            for id in c.callbacks { if frame_visible(c, id) { due = s.next_frame; break } }
+        }
+    }
+    let n = 1 + s.peers.len()
+    if s.sharing.fd >= 0 && n < items.len {
+        items[n] = std.os.PollFd { fd: s.sharing.fd, events: std.os.POLLIN, revents: 0 }
+        n += 1
+        if due == 0 || due > s.sharing.until { due = s.sharing.until }
+    }
+    for c in s.peers {
+        for writer in c.data.writers {
+            if n >= items.len { break }
+            items[n] = std.os.PollFd { fd: writer.fd, events: std.os.POLLOUT, revents: 0 }
+            n += 1
+        }
+    }
+    (n, due)
+}
+
+pub fn Server.leave(mut s: Server) {
+    s.location = .None
+    let ms = s.ms
+    for c in mut s.peers {
+        end_drag(mut c, true)
+        pointer(mut c, 0, 0, 0, 0, false, ms)
+    }
+}
+
+pub fn Server.ready(s: Server) -> bool { s.active != 0 }
+pub fn Server.generation(s: Server) -> u64 { s.active }
+pub fn Server.connections(s: Server) -> u64 { s.peers.len() }
+
+priv fn select_front(mut s: Server) {
+    let order = 0u64
+    for c in s.peers {
+        for surf in c.surfaces {
+            if surf.kind == .Top && surf.role != 0 && !surf.pixels.is_empty() && surf.order > order { order = surf.order }
+        }
+    }
+    s.active = order
+    let output = if s.visible { order } else { 0u64 }
+    let now = s.ms
+    for c in mut s.peers {
+        update_focus(mut c, output, now)
+        if output != 0 && s.location is .Some(point) {
+            let (x, y) = point
+            rehit(mut c, output, x, y, now)
+        }
+    }
+}
+
+priv fn update_focus(mut c: Peer, output: u64, now: u32) {
+    let target = 0u32
+    let stack = layers(c, output)
+    for layer in stack {
+        let node = c.surfaces[layer.index]
+        if node.kind == .Top || (node.kind == .Popup && node.grabbed) { target = node.id }
+    }
+    let pointed = false
+    for i in 0..c.surfaces.len() {
+        let visible = for layer in stack { if layer.index == i { break true } } else { false }
+        if visible && c.surfaces[i].id == c.pointer { pointed = true }
+        if c.surfaces[i].kind == .Top && c.surfaces[i].order != 0 && c.surfaces[i].activated != visible {
+            c.surfaces[i].activated = visible
+            try { configure(mut c, i)? } catch { Invalid { .. } => c.io.overflow = true, }
+        }
+        if c.surfaces[i].entered == visible { continue }
+        c.surfaces[i].entered = visible
+        let sid = c.surfaces[i].id
+        for id in c.objects.keys_view() {
+            let obj = c.objects.get(id) ?? continue
+            if obj.kind == .Output { event(mut c.io, sid, if visible { 0 } else { 1 }, [id]) }
+        }
+    }
+    if c.pointer != 0 && !pointed { pointer(mut c, 0, 0, 0, 0, false, now) }
+    if target == 0 && c.focus != 0 { dismiss_popups(mut c, 0); end_drag(mut c, true) }
+    focus(mut c, target)
+}
+
+pub fn Server.set_visible(mut s: Server, visible: bool) {
+    if s.visible == visible { return }
+    s.visible = visible
+    if !visible { s.location = .None }
+    select_front(mut s)
+}
+
+pub fn Server.title(s: Server) -> str {
+    if s.active != 0 {
+        for c in s.peers {
+            for surf in c.surfaces {
+                if surf.order == s.active { return surf.title.clone() }
+            }
+        }
+    }
+    ""
+}
+
+pub fn Server.press(mut s: Server, ev: u32, mods: u32) {
+    for c in mut s.peers { key(mut c, ev, mods, s.ms) }
+}
+
+pub fn Server.request_close(mut s: Server) {
+    if s.active == 0 { return }
+    for i in 0..s.peers.len() {
+        for j in 0..s.peers[i].surfaces.len() {
+            let role = s.peers[i].surfaces[j].role
+            if s.peers[i].surfaces[j].order == s.active { event(mut s.peers[i].io, role, 1, []) }
+        }
+    }
+}

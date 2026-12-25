@@ -1,0 +1,74 @@
+namespace blood_shell
+
+test "quoting preserves empty words, UTF-8, spaces and literal operators" {
+    let env = std.sys.EnvMap.from([("X", "two | words"), ("HOME", "/a b")])?
+    let stages = parse(r#"echo 'ø ä' "" one\ two '$X' "$X" $? ~/dir \> # tail"#, env, 17)?
+    assert stages.len() == 1
+    assert stages[0].args == ["echo", "ø ä", "", "one two", "$$X", "two | words", "17", "/a b/dir", ">"]
+}
+
+test "pipeline and redirection syntax is validated before starting children" {
+    let env = std.sys.EnvMap.empty()
+    let parsed = parse("cat<'some file' | tr x y>>out", env, 0)?
+    assert parsed.len() == 2 && parsed[0].input == .Some("some file")
+    assert parsed[1].output == .Some("out") && parsed[1].append
+    for bad in ["| cat", "x || y", "x |", "x '", "x \\", "cat <", "x >a >b", "x && y", "x; y", "x\x00y"] {
+        assert (try parse(bad, env, 0)) is .Err(_)
+    }
+    assert parse(" # ignored", env, 0)?.is_empty()
+}
+
+priv fn batch(text: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./bin/bsh")
+    cmd.timeout_ns = 30_000_000_000
+    let job = std.sys.spawn_stdin(cmd)?
+    try { job.write_all(text)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.PipeChild.abort(move job)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    std.sys.PipeChild.close(move job)?
+}
+
+test "directory and environment persist, pipes stream, and status survives errors" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let out = batch("cd '$path'\npwd\nexport X='a b'\nprintenv X > result\necho c >> result\ncat < result | tr a-z A-Z\nunset X\nprintenv X\necho $$?\nyes | head -n 1\nexit 9\necho never\n")?
+        assert out.status is .Code { code: 9 }
+        assert out.stdout == "$path\nA B\nC\n1\ny\n"
+        assert out.stderr.is_empty()
+        assert std.sys.Fs.read_text("$path/result")? == "a b\nc\n"
+    }
+}
+
+test "a child can read the remaining input and missing programs report 127" {
+    provide { std.sys.SystemProcess } {
+        let out = batch("cat\nraw data\n")?
+        assert out.stdout == "raw data\n"
+        let err = batch("/no-such-bsh-command")?
+        assert err.status is .Code { code: 127 }
+        assert err.stderr.contains("command not found")
+    }
+}
+
+test "Blood expressions and statements execute in independent compiler invocations" {
+    provide { std.sys.SystemProcess } {
+        let out = batch("= 6i64 * 7\n: for i in 1..4 { say(i) }\n")?
+        assert out.status is .Code { code: 0 }
+        assert out.stdout == "42\n1\n2\n3\n"
+    }
+}
+
+test "Blood files receive literal arguments and work in pipelines" {
+    provide { std.sys.SystemProcess } {
+        let direct = std.sys.command("./bin/bsh")
+        direct.args = ["examples/hello.blood", "Blood OS"]
+        let out = std.sys.Process.run_status(direct)?
+        assert out.status is .Code { code: 0 } && out.stdout == "Hello, Blood OS!\n"
+        let pipe = batch("run examples/hello.blood 'a | b' | tr a-z A-Z\n")?
+        assert pipe.status is .Code { code: 0 } && pipe.stdout == "HELLO, A | B!\n"
+    }
+}

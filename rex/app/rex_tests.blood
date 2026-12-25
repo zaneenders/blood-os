@@ -1,0 +1,265 @@
+namespace blood_rex
+
+test "custom shells run directly with a literal path and leave the default shell alone" {
+    let w = Workspace {}
+    let original = std.json.Value.parse(shell_layout(w, "/tmp"))?
+    let opts = field(field(original, "block"), "options")
+    assert text_field(opts, "shell").is_empty()
+    assert field(opts, "command").len() == 0
+    w.shell = "/tmp/blood \"shell\""
+    let custom = std.json.Value.parse(shell_layout(w, "/tmp"))?
+    let settings = field(field(custom, "block"), "options")
+    assert text_field(settings, "shell") == "none"
+    let command = field(settings, "command")
+    assert command.len() == 4
+    assert command.at(0)?.as_str() == .Some("/usr/bin/env")
+    assert command.at(1)?.as_str() == .Some("SHELL=${w.shell}")
+    assert command.at(2)?.as_str() == .Some(w.shell.clone())
+    assert command.at(3)?.as_str() == .Some("-i")
+    w.display_env = [("BLOOD_OS_CLIPBOARD", "/tmp/desktop"), ("WAYLAND_DISPLAY", "/tmp/wayland")]
+    w.remote.host = "peer"
+    let remote = std.json.Value.parse(shell_layout(w, "/tmp"))?
+    let peer = field(field(remote, "block"), "options")
+    assert field(peer, "shell").is_null() && field(peer, "command").is_null()
+    assert field(peer, "env").is_null()
+}
+
+test "plain launches never reuse existing Rex sessions and explicit labels must be unique" {
+    let none = std.json.Value.parse("[]")?
+    assert select_session(none, "")? == ""
+    assert (try select_session(none, "missing")) is .Err(_)
+    let single = std.json.Value.parse(r#"[{"session_id":"session:a","label":"task"}]"#)?
+    assert select_session(single, "")? == ""
+    assert select_session(single, "task")? == "session:a"
+    let several = std.json.Value.parse(r#"[{"session_id":"session:a","label":"one"},{"session_id":"session:b","label":"two"}]"#)?
+    assert select_session(several, "")? == ""
+    assert select_session(several, "two")? == "session:b"
+    assert select_session(several, "session:a")? == "session:a"
+    let preferred = std.json.Value.parse(r#"[{"session_id":"session:a","label":"one"},{"session_id":"session:b","label":"blood-rex"}]"#)?
+    assert select_session(preferred, "")? == ""
+    let duplicate = std.json.Value.parse(r#"[{"session_id":"session:a","label":"work"},{"session_id":"session:b","label":"work"}]"#)?
+    assert (try select_session(duplicate, "work")) is .Err(_)
+}
+
+priv fn split_fixture() -> RexLayout fails { RexError } {
+    let data = std.json.Value.parse(r#"{
+      "active_window_id":"edit",
+      "windows":[
+        {"window_id":"edit","label":"Code","focused_block_id":"docs",
+         "layers":[
+           {"layer_id":"main","kind":"tiled","bounds":[0,0,1,1],
+            "layout":{"rect":[0,0,1,1],"split":{"split_id":"across","direction":"horizontal","ratio":0.6,
+              "before":{"block_id":"editor","rect":[0,0,0.6,1]},
+              "after":{"rect":[0.6,0,0.4,1],"split":{"split_id":"stack","direction":"vertical","ratio":0.5,
+                "before":{"block_id":"docs","rect":[0.6,0,0.4,0.5]},
+                "after":{"block_id":"gone","rect":[0.6,0.5,0.4,0.5]}}}}},
+            "blocks":[{"block_id":"docs","ui":["terminal"],"label":"Docs"},
+                      {"block_id":"gone","ui":["terminal"],"availability":{"reason":"offline"}},
+                      {"block_id":"editor","creator_name":"com.superlogical.terminal"}]},
+           {"layer_id":"overlay","kind":"floating","state":"minimized","bounds":[0.2,0.1,0.5,0.6],
+            "layout":{"block_id":"web","rect":[0.2,0.1,0.5,0.6]},
+            "blocks":[{"block_id":"web","ui":["html"]}]}]},
+        {"window_id":"build","focused_block_id":"tests","zoomed_block_id":"tests","tiled_zoomed_block_id":"tests",
+         "layers":[{"layer_id":"bot","kind":"tiled","layout":{"block_id":"tests"},
+                    "blocks":[{"block_id":"tests","ui":["terminal"]}]}]}
+      ]}"#) ?? fail rex_error("Invalid layout fixture")
+    rex_layout(data)
+}
+
+test "session.view preserves ordered windows, nested splits, unavailable leaves, bounds and zoom" {
+    let layout = split_fixture()?
+    assert layout.windows.len() == 2 && layout.active == "edit" && layout.focused == "docs"
+    let win = layout.windows[0]
+    assert win.id == "edit" && win.label == "Code" && win.focused == "docs" && win.layers.len() == 2
+    let layer = win.layers[0]
+    assert layer.id == "main" && !layer.floating && layer.nodes.len() == 5
+    let root = layer.nodes[0]
+    assert root.split == "across" && !root.vertical && root.ratio == 0.6
+    assert layer.nodes[root.before].block == "editor"
+    let stack = layer.nodes[root.after]
+    assert stack.split == "stack" && stack.vertical && stack.ratio == 0.5
+    assert layer.nodes[stack.before].block == "docs" && layer.nodes[stack.after].block == "gone"
+    assert layer.nodes[stack.after].rect.y == 0.5 && layer.nodes[stack.after].rect.x == 0.6
+    assert win.layers[1].id == "overlay" && win.layers[1].minimized && win.layers[1].floating
+    assert win.layers[1].bounds.width == 0.5 && win.layers[1].nodes[0].block == "web"
+    let second = layout.windows[1]
+    assert second.id == "build" && second.focused == "tests"
+    assert second.zoomed == "tests" && second.tiled_zoomed == "tests"
+    assert second.layers[0].id == "bot" && second.layers[0].nodes[0].block == "tests"
+    assert layout.blocks.len() == 3 && layout.blocks[0] == "editor" && layout.blocks[1] == "docs"
+    assert layout.blocks[2] == "tests" && layout.slots.get_cloned("gone") == .Some(1)
+}
+
+test "Rex maps terminal blocks across layers, filters other block types and keeps focus" {
+    let data = std.json.Value.parse(r#"{"active_window_id":"w","windows":[{"window_id":"w","focused_block_id":"b","layers":[{"blocks":[{"creator_name":"com.superlogical.terminal","block_id":"a"},{"creator_name":"other","block_id":"c"}]},{"blocks":[{"creator_name":"com.superlogical.terminal","block_id":"b"}]}]}]}"#)?
+    let layout = rex_layout(data)
+    assert layout.blocks.len() == 2 && layout.focused == "b"
+    let w = Workspace { rex: true }
+    discover_blocks(mut w, layout)
+    discover_blocks(mut w, layout)
+    assert w.views.len() == 2 && w.views[1].block_id == "b"
+    assert block_index(w, "c") is .None
+    assert status_label("demo\x1b[2J\n") == "demo?[2J?"
+    let shell = std.json.Value.parse(shell_layout(w, "/tmp/\"quoted\""))?
+    let opts = field(field(shell, "block"), "options")
+    assert text_field(opts, "cwd") == "/tmp/\"quoted\""
+    assert number_field(field(opts, "size"), "rows") == 23
+}
+
+test "detach shortcuts are local only in Rex and server queries never become shell input" {
+    let w = pair()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1d", false, 1)
+    assert !w.done && std.bytes.eq(w.views[0].tx.view_of(), b"\x1d")
+    w.rex = true
+    w.views[0].block_id = "block:demo"
+    w.views[0].tx.clear()
+    receive_bytes(mut w.views[0], b"\x1b[6n\x1b[c", 2)
+    assert w.views[0].tx.is_empty()
+    input_bytes(mut k, mut w, b"\x1d", false, 3)
+    assert w.done && w.views[0].tx.is_empty()
+    w.done = false
+    input_bytes(mut k, mut w, b"\x1b[100;9u", false, 4)
+    assert w.done && w.views[0].tx.is_empty()
+}
+
+test "numbered shortcuts do not limit storage or hide the focused tenth window" {
+    let layout = RexLayout { focused: "ten", blocks: ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"] }
+    let w = Workspace { rex: true }
+    discover_blocks(mut w, layout)
+    assert w.views.len() == 10 && w.views[9].block_id == "ten"
+    assert block_index(w, "nine") == .Some(8)
+    choose(mut w, 10)
+    assert w.active == 9 && lookup(w, 10) == .Some(9)
+    adjacent_tab(mut w, true)
+    assert w.views[w.active].block_id == "one"
+    adjacent_tab(mut w, false)
+    assert w.views[w.active].block_id == "ten"
+    remove_view(mut w, 0)
+    assert w.views[w.active].block_id == "ten"
+    discover_blocks(mut w, layout)
+    assert w.views.len() == 10 && block_index(w, "ten") is .Some(_)
+}
+
+test "WebSocket upgrade needs this handshake and the requested Rex channel" {
+    let h = "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nupgrade: websocket\r\nSec-WebSocket-Protocol: rex.control.v1\r\nSec-WebSocket-Accept: A"
+    assert upgrade_ok(h, "A", "rex.control.v1")
+    assert !upgrade_ok(h, "B", "rex.control.v1")
+    assert !upgrade_ok(h, "A", "rex.data.terminal.v1")
+    assert !upgrade_ok("HTTP/1.1 403 Forbidden", "A", "rex.control.v1")
+}
+
+test "WebSocket fragments and coalesced replies stay separate" {
+    provide { std.os.Libc, std.sys.Random.Live } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let s = RexSocket { fd: move fd, binary: false }
+        defer close_socket(move s)
+        s.rx.push_bytes(http.ws_encode_frame(false, 1, b"abc", .None).view_of())
+        s.rx.push_bytes(http.ws_encode_frame(true, 9, b"ping", .None).view_of())
+        s.rx.push_bytes(http.ws_encode_frame(true, 0, b"def", .None).view_of())
+        s.rx.push_bytes(http.ws_encode_frame(true, 1, b"second", .None).view_of())
+        let first = read_message(mut s, 0)? ?? []
+        let second = read_message(mut s, 0)? ?? []
+        assert std.bytes.eq(first.view_of(), b"abcdef")
+        assert std.bytes.eq(second.view_of(), b"second")
+        assert s.rx.is_empty() && !s.fragmented
+    }
+}
+
+test "client detach sends one masked normal close and server close gets just its echo" {
+    provide { std.os.Libc, std.sys.Random.Live } {
+        for peer_first in [false, true] {
+            let (client, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            let s = RexSocket { fd: move client, binary: false, send_close: true }
+            if peer_first {
+                s.rx.push_bytes(http.ws_encode_frame(true, 8, b"\x0f\xa0", .None).view_of())
+                let _ = try read_message(mut s, 0)
+            }
+            close_socket(move s)
+            let buf = [0u8; 32]
+            let n = std.os.Libc.read(peer.borrow().raw_fd(), mut buf)?
+            assert n == 8
+            match http.ws_decode_frame(buf[0..8], 128) {
+                .Frame { frame, consumed } => {
+                    assert consumed == 8 && frame.masked && frame.fin && frame.opcode == 8
+                    let code = std.bytes.load_u16_be(frame.payload.view_of(), 0)
+                    assert code == (if peer_first { 4000 } else { 1000 })
+                },
+                _ => assert false,
+            }
+            assert std.os.Libc.read(peer.borrow().raw_fd(), mut buf)? == 0
+        }
+    }
+}
+
+test "partial terminal metadata is consumed only when its nonce matches" {
+    provide { std.os.Libc, std.sys.Random.Live } {
+        let fd = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+        let s = RexStream { socket: RexSocket { fd: move fd, binary: true }, prefix: "\x1b_rex1;123;" }
+        defer close_stream(move s)
+        let w = pair()
+        w.views[0].block_id = "b"
+        s.pending.push_bytes(b"ok\x1b_re")
+        assert stream_output(mut s, mut w.views[0], 1, .None)?
+        assert s.pending.len() == 4
+        s.pending.push_bytes(b"x1;456;{\"type\":\"child_exited\"}\x1b\\yes\x1b_rex1;123;{\"type\":\"child_exited\",\"exit_code\":17}\x1b")
+        assert stream_output(mut s, mut w.views[0], 2, .None)?
+        assert w.views[0].exit_code is .None
+        s.pending.push_bytes(b"\\done")
+        assert stream_output(mut s, mut w.views[0], 3, .None)?
+        assert w.views[0].exit_code == .Some(17) && s.pending.is_empty()
+        assert w.views[0].term.row_text(0) == "okyesdone"
+    }
+}
+
+test "snapshot framing verifies checksums, bounds and the exact start of live output" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"GHOSTSNP\x01\x00")
+    data.push_u16_le(6)
+    data.push_u32_le(0)
+    data.push_u32_le(std.hash.crc32c(b"\x06\x00\x00\x00\x00\x00"))
+    data.push_bytes(b"live")
+    let pos = 0u64
+    for end in 0..20u64 {
+        assert !snapshot_end(data.view_of()[0..end], mut pos)?
+    }
+    assert snapshot_end(data.view_of(), mut pos)?
+    assert pos == 20 && std.bytes.eq(data.view_of()[pos..data.len()], b"live")
+    pos = 0
+    assert (try snapshot_end(b"GHOSTSNP\x01\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00", mut pos)) is .Err(_)
+    pos = 0
+    assert (try snapshot_end(b"GHOSTSNP\x01\x00\x03\x00\xff\xff\xff\xff\x00\x00\x00\x00", mut pos)) is .Err(_)
+}
+
+test "plugin terminal UI works alongside legacy shells and ignores unavailable blocks" {
+    let data = std.json.Value.parse(r#"{"active_window_id":"w","windows":[{"window_id":"w","focused_block_id":"p","layers":[{"blocks":[{"creator_name":"com.superlogical.terminal","block_id":"shell"},{"creator_name":"org.demo","ui":["future","terminal"],"block_id":"p","label":"Notes"},{"ui":["terminal"],"block_id":"down","availability":{"state":"unavailable"}},{"ui":["audio"],"block_id":"sound"}]}]}]}"#)?
+    let layout = rex_layout(data)
+    assert layout.blocks == ["shell", "p"] && layout.focused == "p"
+    let w = Workspace { rex: true }
+    discover_blocks(mut w, layout)
+    assert w.views[1].block_label == "Notes"
+    layout.labels.insert("p", "Todo")
+    discover_blocks(mut w, layout)
+    assert w.views.len() == 2 && w.views[1].block_label == "Todo"
+}
+
+test "only available terminal flavors with defaults get a local launcher" {
+    let catalog = std.json.Value.parse(r#"{"creators":[{"flavors":[{"flavor":"com.superlogical.terminal.shell","ui":["terminal"]},{"flavor":"a.files","ui":["terminal"],"options_schema":{"required":["path"]}},{"flavor":"a.notes","title":"Notes","ui":["terminal"]},{"flavor":"a.audio"}]},{"availability":{"state":"unavailable"},"flavors":[{"flavor":"offline","ui":["terminal"]}]}]}"#)?
+    let w = pair()
+    w.rex = true
+    toggle_sidebar(mut w)
+    w.sidebar.launchers = launchers(catalog)
+    assert w.sidebar.launchers.len() == 1
+    build_directory(mut w.sidebar, "")
+    let i = w.sidebar.selected
+    assert w.sidebar.entries[i].label == "Notes"
+    sidebar_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert w.sidebar.launch == "a.notes"
+    let browser = std.json.Value.parse(block_layout("com.superlogical.fs.browser", "/tmp/\"space"))?
+    let options = field(field(browser, "block"), "options")
+    assert text_field(options, "working_dir") == "/tmp/\"space"
+    let custom = std.json.Value.parse(block_layout("a.notes", "/tmp"))?
+    assert field(field(custom, "block"), "options").len() == 0
+}

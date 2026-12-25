@@ -1,0 +1,75 @@
+namespace blood_rex
+
+// Rex reports the terminal title separately from the persistent session name.
+// Never use a program-supplied title to look up a session or save a rename.
+@derive(Eq)
+priv struct Caption {
+    priv title: str = "",
+    priv codex: bool = false,
+}
+
+priv fn reports_codex(data: std.json.Value) -> bool {
+    let .Some(records) = data.get_view("records") else { return false }
+    for i in 0..records.len() {
+        let .Some(record) = records.at_view(i) else { continue }
+        if text_field(record, "effective_app") == "codex" || text_field(record, "app") == "codex" { return true }
+    }
+    false
+}
+
+priv fn shell_program(name: str) -> bool {
+    name == "bash" || name == "bsh" || name == "zsh" || name == "fish" || name == "sh"
+}
+
+// A shell need not install a prompt hook or set a title. Use only the
+// process name and working directory, never arguments or environment.
+priv fn process_caption(data: std.json.Value) -> Caption {
+    let process = field(data, "foreground")
+    if process.is_null() { process = field(data, "child") }
+    let name = text_field(process, "name")
+    if name.is_empty() { return Caption { title: "Terminal" } }
+    let title = name.clone()
+    if shell_program(name) {
+        let path = text_field(process, "cwd")
+        let home = text_field(data, "home")
+        if !home.is_empty() && path == home { path = "~" }
+        else if !home.is_empty() && path.starts_with("$home/") { path = "~${path[home.len()..path.len()]}" }
+        if !path.is_empty() { title = "$name $path" }
+    }
+    Caption { title: session_label(title, true), codex: name == "codex" }
+}
+
+priv fn terminal_caption(data: std.json.Value, reported: bool) -> Caption {
+    let owner = text_field(field(data, "owner"), "name")
+    let codex = owner == "codex" || reported
+    let title = text_field(data, "title").trim()
+    // Codex rotates a braille spinner in OSC 0. The rail animates separately.
+    if codex && title.len() >= 4 && title.byte(0) == 0xe2 && title.byte(1) >= 0xa0 &&
+        title.byte(1) <= 0xa3 && title.byte(3) == 32 {
+        title = title[4..title.len()].clone()
+    }
+    if !codex && shell_program(owner) {
+        if (try title.find(":")) is .Ok(i) {
+            let path = title[i+1..title.len()].trim()
+            if path.starts_with("~") || path.starts_with("/") { title = "$owner $path" }
+        }
+    }
+    if title.is_empty() { title = if codex { "Codex" } else if owner.is_empty() { "Terminal" } else { owner.clone() } }
+    Caption { title: session_label(title, true), codex }
+}
+
+pub fn Client.window_caption(c: Client) -> str {
+    if !c.state.notice.is_empty() { return notice_title(c.state) }
+    if !c.state.sidebar.host.is_empty() || c.state.views.is_empty() { return c.label() }
+    let name = window_label(c.state, selected_slot(c.state))
+    if !name.is_empty() { return remote_title(c.state, name) }
+    let pane = c.state.views[c.state.active]
+    if !pane.block_label.is_empty() { return remote_title(c.state, pane.block_label) }
+    let caption = pane.caption
+    if !caption.title.is_empty() && caption.title != "Terminal" && c.state.sidebar.open { remote_title(c.state, caption.title) }
+    else { c.label() }
+}
+
+pub fn Client.codex_active(c: Client) -> bool {
+    c.state.sidebar.host.is_empty() && !c.state.views.is_empty() && c.state.views[c.state.active].caption.codex
+}

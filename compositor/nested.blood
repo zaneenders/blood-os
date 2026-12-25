@@ -1,0 +1,188 @@
+/// A Kitty graphics output for running the same desktop in a remote Rex tab.
+/// Each complete PNG has a stable placement in the host alternate screen.
+namespace desktop
+
+priv const DELETE_FRAME: str = "\x1b_Ga=d,d=I,i=1112494927,q=2\x1b\\"
+
+priv struct Nested {
+    priv stream: terminal.InputStream = terminal.input_stream(),
+    priv modes: terminal.Modes = terminal.Modes { kitty: 7 },
+    priv events: Option<bool> = .None,
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv area: Bounds = Bounds { x: 0, y: 0, w: 80, h: 24 },
+}
+
+priv fn viewport(size: terminal.Winsize) -> Bounds {
+    let cols = std.num.max(1u64, size.ws_col.to_u64())
+    let rows = std.num.max(1u64, size.ws_row.to_u64())
+    let width = size.ws_xpixel.to_u64()
+    let height = size.ws_ypixel.to_u64()
+    if width == 0 || height == 0 { width = cols; height = rows * 2 }
+    let x = std.num.clamp(cols * height * 8 / (width * 5), 1u64, cols)
+    let y = std.num.clamp(rows * width * 5 / (height * 8), 1u64, rows)
+    Bounds { x: (cols - x) / 2, y: (rows - y) / 2, w: x, h: y }
+}
+
+priv fn packet(mut out: std.bytes.Bytes, area: Bounds, data: [u8]) {
+    out.clear()
+    let col = area.x + 1
+    let row = area.y + 1
+    let cols = area.w
+    let rows = area.h
+    out.push_str("\x1b[?2026h\x1b[$row;${col}H")
+    out.push_str("\x1b_Ga=T,t=d,f=100,i=1112494927,p=1,q=2,C=1,c=$cols,r=$rows")
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let start = 0u64
+    while start < data.len {
+        let end = std.num.min(start + 3072, data.len)
+        if start > 0 { out.push_str("\x1b_Gq=2") }
+        out.push_str(if end == data.len { ",m=0;" } else { ",m=1;" })
+        let n = std.enc.base64_encode_into(data[start..end], .Standard, mut chunk)
+        out.push_bytes(chunk[0..n])
+        out.push_str("\x1b\\")
+        start = end
+    }
+    out.push_str("\x1b[?2026l")
+}
+
+priv fn nested_mouse(mut w: Workspace, area: Bounds, kind: u8, button: u8, col: u64, row: u64, mods: u8, sx: u8, sy: u8) {
+    if kind == terminal.MOUSE_LEAVE { reset_pointer(mut w); return }
+    let outside = col < area.x || row < area.y || col >= area.x + area.w || row >= area.y + area.h
+    if outside && w.drag is .None && w.held is .None && !w.way.held {
+        if w.way.shown { w.way.events.push(.Leave) }
+        return
+    }
+    let x = (col.to_f64() + sx.to_f64() / 256.0 - area.x.to_f64()) * w.width.to_f64() / area.w.to_f64()
+    let y = (row.to_f64() + sy.to_f64() / 256.0 - area.y.to_f64()) * w.height.to_f64() / area.h.to_f64()
+    pointer_report(mut w, .Motion { x, y, absolute: true }, mods)
+    if kind == terminal.MOUSE_SCROLL_UP { wheel(mut w, -1.0, mods) }
+    if kind == terminal.MOUSE_SCROLL_DOWN { wheel(mut w, 1.0, mods) }
+    if kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_RELEASE {
+        let code: u32 = match button { 0 => 0x110, 1 => 0x112, 2 => 0x111, _ => return }
+        pointer_report(mut w, .Button { code, down: kind == terminal.MOUSE_PRESS }, mods)
+    }
+}
+
+priv fn nested_input(mut k: Nested, mut w: Workspace, data: [u8], report: bool, now: u64) {
+    k.buf.push_bytes(data)
+    loop {
+        let start = k.stream.cursor.at
+        let ev = if report { terminal.decode_host_report(mut k.stream, k.buf.view_of(), now) }
+            else { terminal.decode(mut k.stream, k.buf.view_of(), now) }
+        match ev {
+            .None => break,
+            .Key { code, key, mods, kind, us_key } => {
+                if code == terminal.KEY_F1 + 11 && mods == 0 && kind == terminal.KEY_PRESS { w.done = true; break }
+                // Kitty can include shifted text alongside the unshifted shortcut key.
+                let shortcut = if capture_shortcut(key, mods) { key } else { code }
+                let origin = blood_rex.KeyOrigin.decoded(key, us_key, k.events, k.buf.view_of(), start, k.stream.cursor.at)
+                handle_key(mut w, shortcut, mods, kind, .None, origin)
+            },
+            .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
+                nested_mouse(mut w, k.area, kind, button, col.to_u64(), row.to_u64(), mods, sub_x, sub_y)
+            },
+            .Resize { cols, rows, width, height, .. } => {
+                k.area = viewport(terminal.Winsize { ws_row: rows.to_u16(), ws_col: cols.to_u16(),
+                    ws_xpixel: width.to_u16(), ws_ypixel: height.to_u16() })
+                w.redraw = true
+            },
+            .Focus { gained } => {
+                w.way.focused = gained
+                if !w.home && !w.way.shown && !w.way.dedicated && !w.launcher.open { w.client.focus(gained) }
+                if gained { w.redraw = true } else { reset_pointer(mut w) }
+            },
+            .Paste { span } => {
+                let text = std.text.from_utf8_slice(k.buf.view_span(span)) ?? ""
+                desktop_paste(mut w, text)
+            },
+            .KittyFlags { flags } => {
+                k.events = .Some((flags & 2) != 0)
+                k.modes.hear(ev, k.stream.cursor.form)
+            },
+            _ => (),
+        }
+    }
+    terminal.compact_input(mut k.stream, mut k.buf)
+}
+
+priv fn nested_loop(mut w: Workspace, mut transport: blood_rex.Transport, mut host: terminal.Host, opts: WayOptions)
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, std.mem.Arena, wayland.Linux, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, Display, std.sys.Fs, std.sys.Env, WallClock,
+        linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+    fails { std.sys.IoError, image.Error }
+{
+    let edge = Nested { area: viewport(host.size()) }
+    let spaces = Vec.new_linear<Space>()
+    defer close_spaces(move spaces)
+    let wl = start_way(mut w, opts.mode)?
+    defer close_way(move wl)
+    prepare_way(mut wl, mut w, mut transport, opts)?
+    let clips = start_clipboard(mut w, mut transport)
+    defer close_clipboard(move clips)
+    let radios = Vec.new_linear<RadioJob>()
+    defer close_radios(move radios)
+    let wall = canvas(w)
+    wallpaper(mut wall)
+    let frame = canvas(w)
+    let out = std.bytes.Bytes.new()
+    let input: [u8; 8192] = [0u8; 8192]
+    let movie: Option<Movie> = .None
+    defer finish_recording(move movie)
+    while host.is_tty() && !w.done {
+        if !w.way.dedicated {
+            spaces_turn(mut spaces, mut w, mut transport, mut wl, opts.mode, host.now())
+            desktop_turn(mut w, mut transport, host.now(), spaces.is_empty())
+        }
+        way_turn(mut wl, mut w, host.now())
+        clipboard_turn(mut clips, mut w, mut wl, host.now())
+        radio_turn(mut radios, mut w, host.now())
+        flush_desktop(mut w, mut spaces)
+        if w.done {
+            if !w.way.failure.is_empty() { fail std.sys.io(.Invalid, w.way.failure) }
+            return
+        }
+        update_frame(mut w, mut frame, wall, mut movie)
+        if w.redraw {
+            let data = png(frame)?
+            packet(mut out, edge.area, data.view_of())
+            if !host.write(out.view_of()) { fail std.sys.io(.Invalid, "terminal output") }
+            w.redraw = false
+        }
+        host.sync_input_deadline(edge.stream.deadline)
+        wait_way(wl, transport, w, -1, edge.stream.deadline, clips)
+        let n = host.read(host.now(), mut input)
+        if n < 0 { return }
+        if n > 0 || edge.stream.deadline != 0 {
+            nested_input(mut edge, mut w, input[0..n.to_u64()], host.last_read_was_report(), host.now())
+            if edge.modes.want != 0 && !host.apply(mut edge.modes) { return }
+        }
+    }
+}
+
+priv fn nested(rex: bool, selection: str, opts: WayOptions) -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, std.mem.Arena, wayland.Linux, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, Display, std.sys.Fs, std.sys.Env, WallClock,
+        linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+    fails { std.sys.IoError, image.Error }
+{
+    let grid: [u32; 4] = [0u32; 4]
+    if Display.open(mut grid, 1) != 1 { fail std.sys.io(.Invalid, "monospace font") }
+    defer Display.close()
+    let host = terminal.Host.open_options(terminal.HostOptions { probes: false })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        fail std.sys.io(.Invalid, "interactive terminal")
+    }
+    defer {
+        let _ = host.write(std.bytes.of_str(DELETE_FRAME).view_of())
+        let _ = terminal.Host.close(move host)
+    }
+    let w = layout(grid[0].to_u64(), grid[1].to_u64(), grid[2].to_u64(), grid[3].to_u64(), rex)
+    load_interface_font(mut w.client)
+    start_workspace(mut w, selection, false)
+    w.diagnostics.enabled = diagnostics_enabled(false)
+    w.diagnostics.source = .Nested
+    defer flush_workspace(mut w)
+    let transport = blood_rex.Transport.new("", "")
+    defer blood_rex.Transport.close(move transport)
+    nested_loop(mut w, mut transport, mut host, opts)?
+    0
+}

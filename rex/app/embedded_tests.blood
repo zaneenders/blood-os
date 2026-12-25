@@ -1,0 +1,237 @@
+namespace blood_rex
+
+/// For offscreen clients that supply their own terminal byte stream.
+pub fn Client.feed(mut c: Client, data: [u8]) {
+    receive_bytes(mut c.state.views[c.state.active], data, std.perf.now_ns())
+}
+
+pub fn Client.take_input(mut c: Client) -> std.bytes.Bytes {
+    std.mem.replace(mut c.state.views[c.state.active].tx, std.bytes.Bytes.new())
+}
+
+pub fn Client.search_query(c: Client) -> str { c.state.sidebar.query.clone() }
+
+pub fn Client.session_caption(c: Client, id: str) -> str {
+    for item in c.state.sidebar.entries {
+        if item.kind is .Session && item.id == id { return item.caption.title.clone() }
+    }
+    ""
+}
+
+pub fn Client.session_activity(c: Client, id: str) -> Activity {
+    for item in c.state.sidebar.entries {
+        if item.kind is .Session && item.id == id { return item.activity }
+    }
+    .None
+}
+
+test "graphical ANSI colors respect program overrides and resets without remapping true color" {
+    let c = Client.new(100, 32, 10, 19)
+    assert resolve_color(c.state.views[0].term, .Default, true) == RAIL_BG
+    assert resolve_color(c.state.views[0].term, .Indexed(13), false) == 0xffd786fc
+    c.feed(b"\x1b]4;13;#112233\x07")
+    assert resolve_color(c.state.views[0].term, .Indexed(13), false) == 0xff112233
+    c.feed(b"\x1b]104;13\x07")
+    assert resolve_color(c.state.views[0].term, .Indexed(13), false) == 0xffd786fc
+    assert resolve_color(c.state.views[0].term, .Indexed(201), false) == 0xffff00ff
+    assert resolve_color(c.state.views[0].term, .Rgb { r: 255, g: 0, b: 255 }, false) == 0xffff00ff
+}
+
+test "embedded sidebar lists local sessions in server order above hosts and reserves terminal columns" {
+    let w = embedded_grid(100, 32, 10, 19)
+    w.rex = true
+    add_view(mut w, 1)
+    toggle_sidebar(mut w)
+    assert w.sidebar.open && !sidebar_focused(w) && w.resize
+    assert content_cols(w) == 77 && content_rows(w) == 32
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"work"},{"session_id":"b","label":"work"}]"#)?
+    build_directory(mut w.sidebar, "b")
+    assert w.sidebar.entries[0].label == "SESSIONS"
+    assert w.sidebar.entries[2].id == "b" && w.sidebar.entries[2].current
+    assert w.sidebar.entries[1].id == "a" && w.sidebar.entries[1].detail == "a"
+    assert w.sidebar.entries[3].label == "HOSTS"
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 77, 3, 0, 0, 0)
+    assert w.sidebar.target == .Some("a") && w.sidebar.keep_open
+    w.sidebar.target = .None
+    w.sidebar.host = "home"
+    build_directory(mut w.sidebar, "")
+    assert w.sidebar.entries[0].label == "SESSIONS"
+    sidebar_back(mut w)
+    assert w.sidebar.host.is_empty() && w.sidebar.embedded
+    sidebar_key(mut w, 'n', 0, terminal.KEY_PRESS)
+    assert w.sidebar.target == .Some("")
+    toggle_sidebar(mut w)
+    assert !w.sidebar.open && content_cols(w) == 100
+}
+
+test "the embedded sidebar keeps the first terminal cell clickable and never forwards sidebar clicks" {
+    let w = embedded_grid(144, 51, 14, 29)
+    w.rex = true
+    w.sidebar = Sidebar { open: true, typing: true, embedded: true }
+    add_view(mut w, 1)
+    assert w.views[0].term.cols() == 120 && w.views[0].term.rows() == 51
+    receive_bytes(mut w.views[0], b"\x1b[?1000h\x1b[?1006h", 1)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 0, 0, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 120, 1, 0, 0, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<0;1;1M\x1b[<0;120;2m"
+    w.views[0].tx.clear()
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 140, 0, 0, 0, 0)
+    assert w.sidebar.open && w.views[0].tx.is_empty()
+}
+
+test "Command slash always returns to the login sidebar and keeps typing in the shell" {
+    let c = Client.new(144, 51, 14, 29)
+    c.state.rex = true
+    c.feed(b"\x1b[?1004h")
+    c.state.sidebar = local_sidebar(true)
+    for i in 0..4u64 {
+        c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert !c.sidebar_open() && content_cols(c.state) == 144
+        c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        c.key('/', terminal.MOD_SUPER, terminal.KEY_REPEAT, .None)
+        assert c.sidebar_open() && !c.search_focused() && content_cols(c.state) == 120
+        c.key('n', 0, terminal.KEY_PRESS, .None)
+        c.key('r', 0, terminal.KEY_PRESS, .None)
+        c.paste("q")
+        assert (c.take_input().to_str() ?? "") == "nrq" && c.state.sidebar.target is .None
+    }
+    c.state.resize = false
+    c.search_sessions()
+    assert c.sidebar_open() && c.search_focused() && !c.state.resize
+    assert (c.take_input().to_str() ?? "") == "\x1b[O"
+    c.paste("work")
+    assert c.search_query() == "work" && content_cols(c.state) == 120 && c.take_input().is_empty()
+    c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert content_cols(c.state) == 144 && (c.take_input().to_str() ?? "") == "\x1b[I"
+    c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.search_query().is_empty() && !c.search_focused()
+    c.select_tab(2)
+    assert c.sidebar_open() && !sidebar_focused(c.state) && c.tab(2) == .Some((true, false))
+}
+
+test "inline search restores hosts on clear and leaves escape and clicks out of the shell" {
+    let c = Client.new(128, 40, 10, 19)
+    c.state.rex = true
+    c.resume_sidebar(false)
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"session:1234-abcdef","label":"café"},{"session_id":"two","label":"café-next"}]"#)?
+    c.state.sidebar.hosts = std.json.Value.parse(r#"[{"id":"host:1","label":"studio"}]"#)?
+    build_directory(mut c.state.sidebar, "two")
+    c.mouse(terminal.MOUSE_PRESS, 0, 1120, 735, 0)
+    assert c.search_focused()
+    c.paste("CAFÉ")
+    assert c.state.sidebar.entries.len() == 3 && c.state.sidebar.selected == 1
+    assert c.state.sidebar.entries[1].label == "café"
+    c.key('u', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    c.paste("abcdef")
+    assert c.state.sidebar.entries.len() == 2 && c.state.sidebar.entries[1].label == "café"
+    c.mouse(terminal.MOUSE_PRESS, 0, 1180, 735, 0)
+    assert c.search_query().is_empty() && c.state.sidebar.entries[4].label == "studio"
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert c.sidebar_open() && !c.search_focused() && c.take_input().is_empty()
+}
+
+test "returning via the desktop and numbered tabs sends only the required focus events" {
+    let c = Client.new(108, 32, 10, 19)
+    c.state.rex = true
+    c.feed(b"\x1b[?1004h")
+    c.focus(false)
+    c.resume_sidebar(true)
+    assert c.search_focused() && (c.take_input().to_str() ?? "") == "\x1b[O"
+    c.paste("dev")
+    c.focus(false)
+    c.resume_sidebar(false)
+    assert c.sidebar_open() && !c.search_focused() && c.search_query().is_empty()
+    assert (c.take_input().to_str() ?? "") == "\x1b[I"
+    c.search_sessions()
+    c.key('1', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert !c.search_focused() && (c.take_input().to_str() ?? "") == "\x1b[O\x1b[I"
+    c.search_sessions()
+    c.key('2', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    c.paste("second")
+    assert c.sidebar_open() && !c.search_focused() && c.tab(2) == .Some((true, false))
+    assert (c.take_input().to_str() ?? "") == "second"
+}
+
+test "search started before the first refresh favors the best match and keeps deliberate selections" {
+    let c = Client.new(108, 28, 10, 19)
+    c.state.rex = true
+    c.search_sessions()
+    c.paste("dev")
+    let data = std.json.Value.parse(r#"[{"session_id":"a","label":"dev"},{"session_id":"b","label":"dev-server"}]"#)?
+    refresh_sessions(mut c.state.sidebar, "b", .Some(data), 1)
+    assert c.state.sidebar.entries[c.state.sidebar.selected].id == "a"
+    for key in [terminal.KEY_LEFT, terminal.KEY_RIGHT] {
+        c.key(key, 0, terminal.KEY_PRESS, .None)
+        assert c.search_focused() && c.state.sidebar.target is .None
+    }
+    c.key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, .None)
+    build_directory(mut c.state.sidebar, "b")
+    assert c.state.sidebar.entries[c.state.sidebar.selected].id == "b"
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !c.search_focused() && c.sidebar_open() && c.search_query().is_empty()
+    assert c.state.sidebar.entries[c.state.sidebar.selected].current
+    c.paste("ready")
+    assert (c.take_input().to_str() ?? "") == "ready"
+}
+
+test "grouped sessions and hosts share hit targets with scrolling and keyboard selection" {
+    let w = embedded_grid(128, 24, 10, 20)
+    w.sidebar = local_sidebar(true)
+    w.sidebar.entries.push(DirectoryEntry { kind: .Heading, label: "Sessions" })
+    for i in 1..3u64 {
+        w.sidebar.entries.push(DirectoryEntry { kind: .Session, label: "work", id: "session:$i" })
+    }
+    w.sidebar.entries.push(DirectoryEntry { kind: .Heading, label: "Hosts" })
+    for i in 4..12u64 {
+        w.sidebar.entries.push(DirectoryEntry { kind: .Host, label: "host", id: "host:$i" })
+    }
+    assert sidebar_first(w) == 0 && sidebar_rows(w) == 10
+    for row in 2..5u64 { assert sidebar_hit(w, 120, row) == .Some(1) }
+    for row in 5..8u64 { assert sidebar_hit(w, 120, row) == .Some(2) }
+    assert sidebar_hit(w, 120, 8) is .None && sidebar_hit(w, 120, 10) == .Some(4)
+    assert sidebar_hit(w, 120, 21) == .Some(9) && sidebar_hit(w, 120, 22) is .None
+    w.sidebar.selected = 11
+    assert sidebar_first(w) == 2 && sidebar_rows(w) == 10
+    assert sidebar_hit(w, 120, 20) == .Some(11)
+    sidebar_mouse(mut w, terminal.MOUSE_SCROLL_UP, 0, 120, 7)
+    assert sidebar_first(w) == 1 && w.sidebar.hover is .None
+    sidebar_mouse(mut w, terminal.MOUSE_SCROLL_UP, 0, 120, 7)
+    assert sidebar_first(w) == 0 && w.sidebar.hover == .Some(2)
+    assert sidebar_hit(w, 120, 21) == .Some(9)
+}
+
+test "sidebar controls and rows do not overlap at compact and normal sizes" {
+    for cols in [32u64, 82u64, 128u64] {
+        for rows in [6u64, 9u64, 10u64, 17u64, 18u64, 28u64, 32u64, 50u64] {
+            let w = embedded_grid(cols, rows, 10, 19)
+            w.sidebar = local_sidebar(true)
+            for i in 0..40u64 {
+                w.sidebar.entries.push(DirectoryEntry { kind: .Session, label: "work", id: "session:$i" })
+            }
+            let left = content_cols(w)
+            let step = sidebar_step(w)
+            let first = list_top(w.sidebar, rows, step)
+            let pitch = if rows >= 18 { 3u64 } else { step }
+            let end = first + pitch * sidebar_rows(w)
+            assert first < end && end <= rows - 2
+            if rows >= 18 {
+                assert rail_action(w, cols-1, 0) == .None
+                assert rail_action(w, left+3, rows-1) == .Search
+                assert rail_action(w, cols-6, rows-1) == .New
+                assert rail_action(w, cols-2, rows-1) == .AddHost
+            } else {
+                assert rail_action(w, cols-1, 0) == .Back
+                assert rail_action(w, left+3, rows-1) == .New
+                assert rail_action(w, cols-2, rows-1) == .Refresh
+            }
+            for row in 0..rows {
+                assert sidebar_hit(w, left-1, row) is .None
+                if row >= step && row < first { assert rail_action(w, left+3, row) == .Search }
+                if row >= first && row < end {
+                    assert sidebar_hit(w, left+3, row) == .Some((row-first)/pitch)
+                    assert rail_action(w, left+3, row) == .None
+                } else { assert sidebar_hit(w, left+3, row) is .None }
+            }
+        }
+    }
+}

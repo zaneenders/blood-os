@@ -1,0 +1,155 @@
+/// The data channel starts with a binary Ghostty snapshot, then switches to
+/// raw terminal bytes interspersed with nonce-qualified Rex control messages.
+namespace blood_rex
+
+priv struct RexStream {
+    priv socket: RexSocket,
+    priv prefix: str,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn close_stream(move stream: RexStream) needs { std.os.Libc, std.sys.Random } {
+    let RexStream { socket, .. } = move stream
+    close_socket(move socket)
+}
+
+priv fn close_streams(move streams: Vec<RexStream>) needs { std.os.Libc, std.sys.Random } {
+    for stream in move streams { close_stream(move stream) }
+}
+
+priv fn open_stream(mut c: RexControl, block: str) -> RexStream
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let sid = quoted(c.session)
+    let bid = quoted(block)
+    let ticket = match initial_ticket(mut c.startup, c.session, block, std.perf.now_ns()) {
+        .Some(data) => data,
+        .None => rpc(mut c, "data.connect",
+            "{\"session_id\":$sid,\"block_id\":$bid,\"data_ref_id\":\"terminal\",\"subprotocol\":\"rex.data.terminal.v1\"}")?,
+    }
+    let socket = open_socket(c.path, true)?
+    errdefer close_socket(move socket)
+    let nonce = data_handshake(mut socket, ticket)?
+    RexStream { socket: move socket, prefix: "\x1b_rex1;$nonce;" }
+}
+
+/// Terminal and byte streams share the same single-use HELLO and ACCEPT.
+priv fn data_handshake(mut socket: RexSocket, ticket: std.json.Value) -> u64
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let raw = std.enc.base64_decode_vec(text_field(ticket, "ticket"), .UrlNoPad) ?? fail rex_error("Invalid Rex data ticket.")
+    if raw.len() != 16 { fail rex_error("Invalid Rex data ticket length.") }
+    let hello: Vec<u8> = [1u8]
+    hello.push_bytes(raw.view_of())
+    send_frame(mut socket, 2, hello.view_of())?
+    let .Some(reply) = read_message(mut socket, std.perf.now_ns() + REX_WAIT_NS)? else {
+        fail rex_error("No Rex data handshake.")
+    }
+    if reply.len() != 32 || reply[0] != 0x81 { fail rex_error("Rex declined the data stream.") }
+    let nonce = std.bytes.load_u64_le(reply.view_of(), 24)
+    if nonce == 0 { fail rex_error("Missing Rex stream nonce.") }
+    nonce
+}
+
+priv const SNAPSHOT_LIMIT: u64 = 268435456
+
+/// Record lengths include neither the tag nor the checksum. Keep the cursor at
+/// the first incomplete record, even when a header is split across frames.
+priv fn snapshot_end(data: [u8], mut pos: u64) -> bool fails { RexError } {
+    if pos == 0 {
+        if data.len < 10 { return false }
+        if !std.bytes.starts_with(data, b"GHOSTSNP\x01\x00") {
+            fail rex_error("Unsupported Rex terminal snapshot.")
+        }
+        pos = 10
+    }
+    while pos + 10 <= data.len {
+        let tag = std.bytes.load_u16_le(data, pos)
+        let size = std.bytes.load_u32_le(data, pos + 2).to_u64()
+        let end = pos + 10 + size
+        if end > SNAPSHOT_LIMIT { fail rex_error("Rex terminal snapshot exceeds 256 MiB.") }
+        if end > data.len { break }
+        let crc = std.hash.crc32c(data[pos..pos + 6])
+        if std.hash.crc32c_from(crc, data[pos + 10..end]) != std.bytes.load_u32_le(data, pos + 6) {
+            fail rex_error("Invalid Rex terminal snapshot checksum.")
+        }
+        pos = end
+        if tag == 6 {
+            if size != 0 { fail rex_error("Invalid Rex terminal snapshot terminator.") }
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_snapshot(mut stream: RexStream, mut p: View)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let deadline = std.perf.now_ns() + REX_WAIT_NS * 3
+    let bytes = std.bytes.Bytes.new()
+    let pos = 0u64
+    loop {
+        let .Some(chunk) = read_message(mut stream.socket, deadline)? else { fail rex_error("Missing Rex terminal snapshot.") }
+        bytes.push_bytes(chunk.view_of())
+        if snapshot_end(bytes.view_of(), mut pos)? {
+            restore_snapshot(mut p, bytes.view_of()[0..pos])?
+            stream.pending.push_bytes(bytes.view_of()[pos..bytes.len()])
+            return
+        }
+    }
+}
+
+/// Pass all other APCs (including Kitty graphics) through unchanged. A partial
+/// match at the end belongs to the next frame, even in the middle of ESC \ .
+priv fn stream_output(mut stream: RexStream, mut p: View, now: u64, limits: Option<ui.terminal.KittyTransferLimits>) -> bool
+    needs { std.os.Libc } fails { RexError }
+{
+    let data = stream.pending.view_of()
+    let start = 0u64
+    let pos = 0u64
+    let changed = false
+    while pos < data.len {
+        pos = std.bytes.find_byte(data, pos, data.len, 27)
+        if pos == data.len { break }
+        let available = data.len - pos
+        let n = std.num.min(available, stream.prefix.len())
+        if !std.bytes.eq(data[pos..pos + n], stream.prefix[0..n]) { pos += 1; continue }
+        if n < stream.prefix.len() { break }
+        let body = pos + n
+        let end = std.bytes.find(data, body, data.len, b"\x1b\\")
+        if end - body > 65536 { fail rex_error("Oversized Rex terminal event.") }
+        if end == data.len { break }
+        if pos > start {
+            receive_output(mut p, data[start..pos], now, limits)
+            changed = true
+        }
+        let event = std.json.Value.parse_bytes(data[body..end]) ?? fail rex_error("Malformed Rex terminal event.")
+        let kind = text_field(event, "type")
+        if kind == "theme" && terminal_theme(mut p, event) { changed = true }
+        if kind == "child_exited" {
+            p.exit_code = .Some(field(event, "exit_code").as_i64() ?? -1)
+            p.program = "Finished"
+            changed = true
+        }
+        pos = end + 2
+        start = pos
+    }
+    if pos > start {
+        receive_output(mut p, data[start..pos], now, limits)
+        changed = true
+    }
+    stream.pending.consume(pos)
+    changed
+}
+
+priv fn pump_rex(mut stream: RexStream, mut p: View, now: u64, limits: Option<ui.terminal.KittyTransferLimits>) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    for i in 0..32u64 {
+        if stream.pending.len() >= 131072 { break }
+        let .Some(chunk) = read_message(mut stream.socket, 0)? else { break }
+        stream.pending.push_bytes(chunk.view_of())
+    }
+    if stream.pending.is_empty() { return false }
+    stream_output(mut stream, mut p, now, limits)?
+}

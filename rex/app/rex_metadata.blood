@@ -1,0 +1,151 @@
+namespace blood_rex
+
+/// Keep only display fields. Reported commands, arguments and environment
+/// values can contain credentials and are never retained or executed.
+pub struct ResumeRecord {
+    pub program: str,
+    pub cwd: str,
+    pub chosen: bool,
+    pub trusted: bool,
+    pub reason: str,
+}
+
+@derive(Copy, Eq)
+pub struct TerminalInputMode {
+    pub echo: bool,
+    pub canonical: bool,
+    pub signals: bool,
+}
+
+@derive(Copy, Eq)
+pub struct TerminalModes {
+    pub alternate: bool = false,
+    pub bracketed_paste: bool = false,
+    pub mouse: bool = false,
+    pub synchronized_output: bool = false,
+    pub cursor_visible: bool = true,
+}
+
+pub struct TerminalInfo {
+    pub block: str = "",
+    pub cwd: str = "",
+    pub records: Vec<ResumeRecord> = [],
+    pub input_mode: Option<TerminalInputMode> = .None,
+    pub modes: Option<TerminalModes> = .None,
+}
+
+pub fn Client.terminal_info(c: Client) -> Option<TerminalInfo> {
+    let w = c.state
+    if w.files.info.block.is_empty() || w.active >= w.views.len() || previewing(w) ||
+        w.views[w.active].block_id != w.files.info.block { return .None }
+    .Some(w.files.info.clone())
+}
+
+pub fn Client.working_directory(c: Client) -> str {
+    let w = c.state
+    if w.active >= w.views.len() || previewing(w) { return "" }
+    w.views[w.active].term.cwd()
+}
+
+pub fn Client.hyperlink(c: Client, row: u64, col: u64) -> Option<vt.Hyperlink> {
+    let w = c.state
+    if w.active >= w.views.len() || previewing(w) { return .None }
+    let t = w.views[w.active].term
+    if row >= t.rows() || col >= t.cols() { return .None }
+    t.hyperlink_at(row, col)
+}
+
+priv fn resume_records(reply: std.json.Value) -> Vec<ResumeRecord> {
+    let result = Vec.new<ResumeRecord>()
+    let .Some(records) = reply.get_view("records") else { return result }
+    for i in 0..records.len() {
+        let .Some(row) = records.at_view(i) else { continue }
+        let program = text_field(row, "program")
+        if program.is_empty() { continue }
+        result.push(ResumeRecord { program, cwd: text_field(row, "cwd"),
+            chosen: field(row, "chosen").as_bool() ?? false, trusted: field(row, "trusted").as_bool() ?? false,
+            reason: text_field(row, "untrusted_reason") })
+    }
+    result
+}
+
+/// Input mode is unavailable on some systems. Older versions may not
+/// support every query. Keep transport failures distinct from a refusal.
+priv fn optional_terminal_info(mut c: RexControl, block: str, method: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    try { terminal_rpc(mut c, block, method, "{}")? } catch {
+        RexError { rejected: true, .. } => std.json.Value.Null,
+        _ => ?,
+    }
+}
+
+priv fn input_mode_info(data: std.json.Value) -> Option<TerminalInputMode> {
+    let .Some(echo) = field(data, "echo").as_bool() else { return .None }
+    let .Some(canonical) = field(data, "canonical").as_bool() else { return .None }
+    let .Some(signals) = field(data, "signals").as_bool() else { return .None }
+    .Some(TerminalInputMode { echo, canonical, signals })
+}
+
+priv fn terminal_modes(data: std.json.Value) -> Option<TerminalModes> {
+    let screen = text_field(data, "screen")
+    let .Some(list) = data.get_view("modes") else { return .None }
+    if screen.is_empty() || (!list.is_array() && !list.is_null()) { return .None }
+    let result = TerminalModes { alternate: screen == "alternate" }
+    for i in 0..list.len() {
+        let .Some(mode) = list.at_view(i) else { continue }
+        if field(mode, "ansi").as_bool() == .Some(true) { continue }
+        let .Some(on) = field(mode, "set").as_bool() else { continue }
+        match number_field(mode, "number") {
+            9 | 1000 | 1002 | 1003 => result.mouse = result.mouse || on,
+            25 => result.cursor_visible = on,
+            2004 => result.bracketed_paste = on,
+            2026 => result.synchronized_output = on,
+            _ => (),
+        }
+    }
+    .Some(result)
+}
+
+priv fn terminal_info(mut c: RexControl, block: str) -> TerminalInfo
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let cwd = text_field(terminal_rpc(mut c, block, "pwd", "{}")?, "pwd")
+    let resume = optional_terminal_info(mut c, block, "program_resume_records")?
+    let input_mode = input_mode_info(optional_terminal_info(mut c, block, "input_mode")?)
+    let modes = terminal_modes(optional_terminal_info(mut c, block, "modes")?)
+    TerminalInfo { block: block.clone(), cwd, records: resume_records(resume), input_mode, modes }
+}
+
+priv fn status_text(raw: str) -> str {
+    let text = std.bytes.Bytes.new()
+    for cp in raw.chars() {
+        if text.len() >= 256 { break }
+        text.push_byte(if cp >= 32 && cp < 127 { cp.to_u8() } else { '?' })
+    }
+    text.to_str() ?? ""
+}
+
+priv fn info_summary(info: TerminalInfo) -> str {
+    let cwd = if info.cwd.is_empty() { "Directory unknown" } else { status_text(info.cwd) }
+    let flags = Vec.new<str>()
+    if info.modes is .Some(m) { flags.push(if m.alternate { "alternate" } else { "primary" }) }
+    if info.input_mode is .Some(input) {
+        flags.push(if input.canonical { "line input" } else { "char input" })
+        flags.push(if input.echo { "echo on" } else { "echo off" })
+        if !input.signals { flags.push("signals off") }
+    }
+    if info.modes is .Some(m) {
+        if m.bracketed_paste { flags.push("bracketed paste") }
+        if m.mouse { flags.push("mouse") }
+        if !m.cursor_visible { flags.push("hidden cursor") }
+        if m.synchronized_output { flags.push("sync output") }
+    }
+    let detail = if flags.is_empty() { "" } else { "${std.text.join(flags, ", ")}   " }
+    for record in info.records {
+        if !record.chosen { continue }
+        let trust = if record.trusted { "trusted" } else { "needs approval" }
+        return "${detail}Resume ${status_label(record.program)} ($trust)   $cwd"
+    }
+    "$detail$cwd   ${info.records.len()} resume records"
+}

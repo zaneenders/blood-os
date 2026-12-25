@@ -1,0 +1,102 @@
+namespace blood_shell
+
+// Walk incomplete input without evaluating it. A redirect consumes one word
+// without changing which command owns the following arguments.
+@derive(Copy)
+priv struct Word {
+    priv start: u64,
+    priv end: u64,
+    priv quote: u8 = 0,
+    priv variable: Option<u64> = .None,
+    priv command: bool = false,
+    priv first_arg_of: Option<(u64, u64)> = .None,
+    priv operator_word: bool = false,
+    priv comment: bool = false,
+    priv dangling: bool = false,
+}
+
+priv fn words(text: str) -> Vec<Word> {
+    let result = Vec.new<Word>()
+    let command = true
+    let program: Option<(u64, u64)> = .None
+    let redirect = false
+    let i = 0u64
+    loop {
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+        let start = i
+        let word = Word { start, end: i, command: command && !redirect,
+            first_arg_of: if redirect { .None } else { program } }
+        if i == text.len() { result.push(move word); break }
+        let first = text.byte(i)
+        if first == '#' {
+            result.push(Word { start, end: text.len(), comment: true })
+            break
+        }
+        if first == '|' || first == '<' || first == '>' {
+            i += 1
+            redirect = first != '|'
+            if !redirect { command = true; program = .None }
+            result.push(Word { start, end: i, operator_word: true })
+            continue
+        }
+        while i < text.len() {
+            let c = text.byte(i)
+            if word.quote == 0 && (c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>') { break }
+            i += 1
+            if c == '\\' && word.quote != 39 {
+                if i == text.len() { word.dangling = true; break }
+                if word.quote == 0 || text.byte(i) == '"' || text.byte(i) == '\\' || text.byte(i) == '$' { i += 1 }
+            } else if c == word.quote { word.quote = 0 }
+            else if word.quote == 0 && (c == 39 || c == '"') { word.quote = c }
+            else if c == '$' && word.quote != 39 { word.variable = .Some(i) }
+        }
+        word.end = i
+        result.push(move word)
+        if i == text.len() { break }
+        if redirect { redirect = false }
+        else if command { program = .Some((start, i)); command = false }
+        else { program = .None }
+    }
+    result
+}
+
+priv const RESET: str = "\x1b[0m"
+
+priv fn color_enabled(env: std.sys.EnvMap) -> bool {
+    (env.get("NO_COLOR") ?? "").is_empty() && env.get("TERM") != .Some("dumb")
+}
+
+priv fn word_color(word: Word, raw: str) -> str {
+    if word.comment { return "\x1b[90m" }
+    if word.operator_word { return "\x1b[1;35m" }
+    if word.command { return "\x1b[1;32m" }
+    if raw.starts_with("-") { return "\x1b[36m" }
+    if word.variable.is_some() { return "\x1b[35m" }
+    if raw.starts_with("'") || raw.starts_with("\"") { return "\x1b[33m" }
+    ""
+}
+
+// All offsets refer to plain text. Apply SGR only after fitting the viewport.
+priv fn paint(label: str, text: str, start: u64, end: u64, failed: bool) -> str {
+    let out: str = ""
+    if start < label.len() {
+        let color = if failed { "\x1b[1;31m" } else { "\x1b[1;36m" }
+        out.push("$color${label[start..label.len()]}$RESET")
+    }
+    let from = if start > label.len() { start - label.len() } else { 0u64 }
+    if from >= end { return out }
+    let at = from
+    for word in words(text) {
+        if word.start >= end { break }
+        if word.end <= from { continue }
+        if word.start > at { out.push(text[at..word.start]); at = word.start }
+        let until = if word.end < end { word.end } else { end }
+        let color = word_color(word, text[word.start..word.end])
+        out.push(color)
+        out.push(text[at..until])
+        if !color.is_empty() { out.push(RESET) }
+        at = until
+    }
+    if at < end { out.push(text[at..end]) }
+    out
+}

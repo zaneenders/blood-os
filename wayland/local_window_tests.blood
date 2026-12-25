@@ -1,0 +1,96 @@
+namespace wayland
+
+test "the Rex window sends only the changed band and skips identical frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-rows")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Server.open("${tmp.path()}/display", 16, 10, false)?
+        defer Server.close(move s)
+        let data = Vec.filled<u32>(160, 0xff010203)
+        let out = Vec.new<u32>()
+        assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
+        assert s.local_damage() == (0u64, 10u64)
+        s.copy_local(mut out, true)
+        assert out == data && s.peers[0].copied == 160
+        for row in [0u64, 5, 9] {
+            data[row*16+15] = 0xff112233
+            assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
+            assert s.local_damage() == (row, row+1)
+            s.copy_local(mut out, true)
+            assert out == data && s.peers[0].copied == 16
+            assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
+            assert s.peers[0].copied == 0
+            let (first, end) = s.local_damage()
+            assert first == end
+            s.copy_local(mut out, true)
+            assert out == data
+        }
+        data[0] = 0xff445566
+        data[159] = 0xff778899
+        assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
+        s.copy_local(mut out, true)
+        assert out == data && s.peers[0].copied == 160
+    }
+}
+
+test "the private Rex socket does not take an external client slot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-limit")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/display"
+        let s = Server.open(path, 2, 2, false)?
+        defer Server.close(move s)
+        assert s.present_local("Rex", "blood.rex", 1, 1, [0xffaabbcc])
+        let clients = Vec.new<Stream>()
+        defer { for c in move clients { close_stream(move c) } }
+        for n in 0..9u64 {
+            clients.push(Stream { fd: std.os.into_raw(std.os.unix_connect(path)?) })
+            let _ = s.turn(n+1)
+        }
+        assert s.local_active() && s.connections() == 9
+        s.hide_local()
+        assert s.connections() == 8
+    }
+}
+
+test "local xdg window commits, resizes and cycles with an external window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-local")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Server.open("${tmp.path()}/display", 2, 2, false)?
+        defer Server.close(move s)
+        assert s.present_local("Rex", "blood.rex", 1, 1, [0xffabcdef])
+        assert s.local_active() && s.title() == "Rex" && s.external_window() == 0
+        assert s.peers[0].surfaces[0].app_id == "blood.rex"
+        assert s.peers[0].surfaces[0].acked && s.peers[0].focus == 6
+        let _ = s.turn(10)
+        let data: Vec<u32> = [0xff010203u32, 0xff040506, 0xff070809, 0xff101112]
+        assert s.present_local("Rex", "blood.rex", 2, 2, data.view_of())
+        let out = Vec.new<u32>()
+        s.paint(mut out)
+        assert out == data
+        let c = peer(-1, 2, 2, 1)
+        test_surface(mut c, 3)?
+        c.surfaces[0].kind = .Top
+        c.surfaces[0].title = "Browser"
+        c.surfaces[0].app_id = "org.ladybird.Ladybird"
+        c.surfaces[0].xdg = 4
+        c.surfaces[0].role = 5
+        sample(mut c, 3, 0xffaa1122, mut s.sequence)?
+        s.peers.push(move c)
+        select_front(mut s)
+        assert !s.local_active() && s.title() == "Browser"
+        for i in 0..80u64 {
+            s.cycle()
+            assert s.local_active() && s.peers[1].focus == 0
+            assert s.present_local("Rex", "blood.rex", 2, 2, data.view_of())
+            assert s.show_external("ladybird") && !s.local_active()
+            assert s.peers[0].focus == 0
+        }
+        s.show_local()
+        s.copy_local(mut out)
+        assert out == data
+        s.hide_local()
+        assert s.title() == "Browser" && s.connections() == 1
+    }
+}

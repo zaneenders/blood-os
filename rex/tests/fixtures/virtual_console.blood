@@ -1,0 +1,51 @@
+/// Test build only. The VT requests come from linuxvt on a private PTY.
+/// Keep mode in a file shared with both the driver and the crash guard.
+namespace blood_rex
+
+priv fn vt_request(request: u64, arg: u64) -> i32
+    needs { std.Unsafe, std.os.Libc, std.sys.Env } fails { std.os.Errno }
+{
+    // The kernel ABI passes an integer for KDSKBMODE and pointers for queries.
+    if request == 0x4b45 {
+        if arg > 4 || std.sys.Env.var("BLOOD_REX_TEST_DENY") is .Some(_) { return -1 }
+        let mode = std.os.open("mode", std.os.O_WRONLY, 0)?
+        defer std.os.close_quiet(move mode)
+        let value: [u8; 4] = [arg.to_u8(), 0, 0, 0]
+        return if std.os.Libc.write(mode.borrow().raw_fd(), value)? == 4 { 0 } else { -1 }
+    }
+    if arg == 0 { return -1 }
+    match request {
+        0x4b3b => std.ffi.MutPtr.from_raw<i32>(arg).write(0), // KDGETMODE, KD_TEXT
+        0x4b64 => std.ffi.MutPtr.from_raw<u8>(arg).write(0), // KDGKBLED
+        0x4b44 => { // KDGKBMODE
+            let mode = std.os.open("mode", std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move mode)
+            let value = [0u8; 4]
+            if std.os.Libc.read(mode.borrow().raw_fd(), mut value)? != 4 { return -1 }
+            std.ffi.MutPtr.from_raw<i32>(arg).write(value[0].to_i32())
+        },
+        0x4b46 => { // KDGKBENT, struct kbentry holds two u8s then one u16.
+            let entry = std.ffi.MutPtr.from_raw<u8>(arg)
+            let table = entry.read().to_i64()
+            let index = entry.read_at(1).to_i64()
+            if table >= 4 || index >= 128 { return -1 }
+            let layout = std.os.open("layout", std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move layout)
+            let pair = [0u8; 2]
+            let offset = 263 + (table * 128 + index) * 2
+            if std.os.Libc.pread(layout.borrow().raw_fd(), mut pair, offset)? != 2 { return -1 }
+            entry.write_at(2, pair[0])
+            entry.write_at(3, pair[1])
+        },
+        _ => return -1,
+    }
+    0
+}
+
+@export("blood_rex_console_test_ioctl")
+pub fn virtual_console_ioctl(fd: i32, request: u64, arg: u64) -> i32 {
+    if fd != 0 { return -1 }
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemEnv } {
+        vt_request(request, arg) ?? -1
+    }
+}

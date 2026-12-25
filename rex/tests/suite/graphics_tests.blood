@@ -1,0 +1,151 @@
+/// Exercise the renderer through two actual PTYs, including the child program.
+namespace blood_rex_pty
+
+priv fn red_blue_png() -> Vec<u8> fails { image.Error } {
+    image.png_encode(image.Image { w: 1, h: 2, pixels: [255, 0, 0, 255, 0, 0, 255, 255] })?
+}
+
+priv fn upload(args: str, data: [u8]) -> std.bytes.Bytes {
+    let encoded = std.enc.base64_str(data, .Standard)
+    let out = std.bytes.Bytes.new()
+    let start = 0u64
+    while start < encoded.len {
+        let end = std.num.min(start + 4096, encoded.len)
+        out.push_str("\x1b_G")
+        if start == 0 { out.push_str(args) }
+        out.push_str(if end == encoded.len { "m=0;" } else { "m=1;" })
+        out.push_str(encoded[start..end])
+        out.push_str("\x1b\\")
+        start = end
+    }
+    out
+}
+
+priv fn draw(mut d: Session, data: [u8])
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let home = d.home
+    // A repaint of the command echo already contains PROMPT. Wait for the
+    // prompt immediately after this upload so Ctrl+D reaches the idle shell.
+    let stamp = std.perf.now_ns()
+    let marker = "draw-$stamp "
+    let commands = std.bytes.Bytes.new()
+    commands.push_bytes(data)
+    commands.push_str("\r\n$marker")
+    std.sys.Fs.write_atomic("$home/commands", commands.view_of())?
+    d.send(b"cat commands\r")?
+    d.expect("$marker$PROMPT")?
+}
+
+priv fn verify_upload(d: Session, data: [u8]) needs { std.test.Asserts } fails { std.Malformed } {
+    let bytes = d.out.view_of()
+    let offset = 0u64
+    let encoded = std.bytes.Bytes.new()
+    let complete = false
+    while offset < bytes.len {
+        let pos = std.bytes.find(bytes, offset, bytes.len, b"\x1b_G")
+        if pos == bytes.len { break }
+        let end = std.bytes.find(bytes, pos + 3, bytes.len, b"\x1b\\")
+        assert end < bytes.len
+        offset = end + 2
+        let sep = std.bytes.find(bytes, pos + 3, end, b";")
+        if sep == end { continue } // placement or deletion
+        let header = std.text.from_utf8_slice(bytes[pos + 3..sep])?
+        if encoded.len() == 0 { assert header.contains("a=t,") && header.contains("q=2") }
+        assert !complete
+        complete = header.contains("m=0")
+        assert complete || header.contains("m=1")
+        let chunk = bytes[sep + 1..end]
+        assert chunk.len > 0 && chunk.len <= 4096 && chunk.len % 4 == 0
+        encoded.push_bytes(chunk)
+    }
+    assert complete && d.has(b"a=p,q=2,C=1")
+    let received = std.enc.base64_decode_vec(encoded.view_of(), .Standard)?
+    assert std.bytes.eq(received.view_of(), data)
+}
+
+test "Kitty queries, truecolor, chunked RGBA, switching, deletion, PNG and cleanup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let d = start(home, [], Options { term: "xterm-kitty" })?
+            defer stop(move d)
+            d.expect(PROMPT)?
+            d.send(b"\"\x24BLOOD_REX_TEST_PROBE\" graphics\r")?
+            d.prompt_after("38;2;12;34;56;48;2;201;202;203mPROBE_OK")?
+            assert !d.has(b"\x1b_G")
+
+            // Reproducible pixels that cross 64 upload chunks.
+            let data = Vec.with_capacity_u8(256 * 192 * 4)
+            for i in 0u64..196608u64 { data.push(((i * 197 + i / 257) & 255).to_u8()) }
+            let rgba = upload("a=T,f=32,s=256,v=192,c=8,r=4,C=1,q=2,i=7,", data.view_of())
+            draw(mut d, rgba.view_of())?
+            d.expect("a=p,q=2,C=1")?
+            verify_upload(d, data.view_of())?
+            d.send(b"\x1b2")?
+            d.expect("window-2>")?
+            assert d.has(b"a=d,d=I,q=2") && !d.has(b"a=t,")
+            d.send(b"\x04")?
+            d.expect("a=p,q=2,C=1")?
+            verify_upload(d, data.view_of())?
+            draw(mut d, b"\x1b_Ga=d,d=A,q=2\x1b\\")?
+            d.expect("a=d,d=I,q=2")?
+            let png = red_blue_png()?
+            let cmd = upload("a=T,f=100,c=1,r=1,C=1,q=2,i=12,", png.view_of())
+            draw(mut d, cmd.view_of())?
+            d.expect("a=p,q=2,C=1")?
+            verify_upload(d, png.view_of())?
+            d.send(b"\x04")?
+            d.finish(.Exited(0))?
+            assert d.has(b"a=d,d=I,q=2")
+        })?
+    }
+}
+
+test "PNG blocks use truecolor or the console palette" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let png = red_blue_png()?
+            let cmd = upload("a=T,f=100,c=1,r=1,C=1,q=2,i=7,", png.view_of())
+            for term in ["xterm-256color", "xterm-kitty", "linux"] {
+                let args: Vec<str> = []
+                if term == "xterm-kitty" { args.push("--graphics=blocks") }
+                let d = start(home, args.view_of(), Options { term: term.clone() })?
+                defer stop(move d)
+                d.expect(PROMPT)?
+                draw(mut d, cmd.view_of())?
+                d.expect("▀")?
+                assert !d.has(b"\x1b_G")
+                if term == "linux" { assert !d.has(b"38;2;") }
+                else { assert d.has(b"38;2;255;0;0;48;2;0;0;255m") }
+                d.send(b"\x04")?
+                d.finish(.Exited(0))?
+            }
+        })?
+    }
+}
+
+test "local image transfers require explicit opt-in and never expose a path to the host" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let path = "$home/pixels.rgb"
+            let pixels: [u8] = b"\xff\x00\x00\x00\x00\xff"
+            std.sys.Fs.write_atomic(path, pixels)?
+            let encoded = std.enc.base64_str(path, .Standard)
+            for enabled in [false, true] {
+                let args: Vec<str> = ["--graphics=kitty"]
+                if enabled { args.push("--local-images") }
+                let d = start(home, args.view_of(), Options { term: "xterm-256color" })?
+                defer stop(move d)
+                d.expect(PROMPT)?
+                draw(mut d, "\x1b_Ga=T,f=24,s=1,v=2,c=1,r=1,C=1,q=2,t=f,i=3;$encoded\x1b\\")?
+                assert !d.has(b"t=f")
+                if enabled {
+                    d.expect("a=p,q=2,C=1")?
+                    verify_upload(d, pixels)?
+                } else { assert !d.has(b"\x1b_G") }
+                d.send(b"\x04")?
+                d.finish(.Exited(0))?
+            }
+        })?
+    }
+}

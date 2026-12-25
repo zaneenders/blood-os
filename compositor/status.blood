@@ -1,0 +1,207 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv struct Battery {
+    priv percent: u64,
+    priv charging: bool,
+    priv full: bool = false, priv plugged: bool = false,
+    priv minutes: u64 = 0, priv capacity: u64 = 0, priv cycles: Option<u64> = .None,
+    priv milliwatts: u64 = 0,
+}
+
+priv struct DesktopStatus {
+    priv clip: Clipboard = Clipboard {},
+    priv radios: Radios = Radios {},
+    priv zones: Vec<str> = [],
+    priv zone_name: str = "",
+    priv zone: Option<time.TimeZone> = .None,
+    priv requested_zone: Option<str> = .None,
+    priv clock: str = "",
+    priv battery: Option<Battery> = .None,
+    priv next_clock: u64 = 0,
+    priv next_battery: u64 = 0,
+}
+
+priv fn power_value(path: str, key: str) -> Option<u64> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$path/$key") ?? return .None
+    let n = std.num.parse_u64(raw.trim()) ?? return .None
+    if n > 1_000_000_000 { .None } else { .Some(n) }
+}
+
+priv fn power_details(path: str, percent: u64, ac: bool) -> Battery needs { std.sys.Fs } {
+    let state = (std.sys.Fs.read_text("$path/status") ?? "").trim()
+    let charging = state == "Charging"
+    let full = state == "Full"
+    let b = Battery { percent, charging, full, plugged: ac, cycles: power_value(path, "cycle_count") }
+    let energy = power_value(path, "energy_full") ?? 0
+    let design = power_value(path, "energy_full_design") ?? 0
+    let power = power_value(path, "power_now") ?? 0
+    b.milliwatts = power/1000
+    if design > 0 && energy > 0 {
+        b.capacity = std.num.min(100u64, (100*energy+design/2)/design)
+    } else {
+        let charge = power_value(path, "charge_full") ?? 0
+        let rated = power_value(path, "charge_full_design") ?? 0
+        if rated > 0 && charge > 0 { b.capacity = std.num.min(100u64, (100*charge+rated/2)/rated) }
+    }
+    if charging || state == "Discharging" {
+        let seconds = power_value(path, if charging { "time_to_full_now" } else { "time_to_empty_now" }) ?? 0
+        if seconds > 0 { b.minutes = (seconds+59)/60 }
+        else if power > 0 && power_value(path, "energy_now") is .Some(now) {
+            let left = if charging { std.num.max(energy, now)-now } else { now }
+            b.minutes = (left*60+power/2)/power
+        }
+        if b.minutes > 7*24*60 { b.minutes = 0 }
+    }
+    b
+}
+
+/// Ignore peripherals such as wireless mice and absent battery slots.
+priv fn system_battery(root: str) -> Option<Battery> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) ?? []
+    let ac = false
+    let battery = ""
+    let percent = 0u64
+    for entry in entries {
+        let path = "$root/${entry.name}"
+        let kind = (std.sys.Fs.read_text("$path/type") ?? "").trim()
+        if (std.sys.Fs.read_text("$path/scope") ?? "").trim() == "Device" { continue }
+        if kind == "Mains" || kind.starts_with("USB") || kind == "Wireless" {
+            if power_value(path, "online") == .Some(1) { ac = true }
+            continue
+        }
+        if kind != "Battery" || !battery.is_empty() { continue }
+        if (std.sys.Fs.read_text("$path/present") ?? "").trim() == "0" { continue }
+        let level = power_value(path, "capacity") ?? continue
+        if level > 100 { continue }
+        percent = level
+        battery = move path
+    }
+    if battery.is_empty() { .None } else { .Some(power_details(battery, percent, ac)) }
+}
+
+/// Both desktop loops wake on idle. Only invalidate a frame on visible changes.
+priv fn refresh_status(mut w: Workspace, now: u64) needs { std.sys.Fs, WallClock } {
+    if now >= w.status.next_clock {
+        w.status.next_clock = now + 1_000_000_000
+        let clock = local_timestamp(c"%H:%M", w.status.zone)
+        if clock != w.status.clock { w.status.clock = clock; w.redraw = true }
+    }
+    if now >= w.status.next_battery {
+        w.status.next_battery = now + 5_000_000_000
+        let battery = system_battery("/sys/class/power_supply")
+        if battery != w.status.battery {
+            w.status.battery = battery
+            if w.launcher.control == .Battery { refresh_controls(mut w) }
+            w.redraw = true
+        }
+    }
+}
+
+priv const BAR_BG: u32 = 0xff13131d
+priv const BAR_FG: u32 = 0xfffff6f2
+
+priv fn battery_gauge(mut c: Canvas, x: u64, battery: Battery, ink: u32) {
+    let width = c.cw * 5 / 2
+    let height = std.num.min(c.ch, c.cw * 4 / 3)
+    let y = c.ch - height / 2
+    let stroke = std.num.max(1u64, c.cw / 7)
+    let pad = stroke + 1
+    pill(mut c, box(x, y, width, height), height / 4, BAR_BG, ink, stroke)
+    rect(mut c, x + width + 1, y + height / 3, stroke + 1, height / 3, ink)
+    let fill = ((width - 2*pad) * battery.percent + 50) / 100
+    if fill > 0 && height > 2*pad {
+        rounded(mut c, box(x + pad, y + pad, fill, height - 2*pad), stroke, ink, ink)
+    }
+}
+
+priv fn space_strip(w: Workspace) -> Bounds {
+    let cw = w.cell_width
+    let x = 15*cw
+    let width = if w.way.dedicated || capture_bar_button(w).x < x+46*cw { 0u64 } else { 27*cw }
+    box(x, 0, width, 2*w.cell_height)
+}
+
+priv fn launcher_button(w: Workspace) -> Bounds {
+    let cw = w.cell_width
+    let strip = space_strip(w)
+    let x = strip.x+strip.w+cw
+    let width = if w.way.dedicated || capture_bar_button(w).x < x+19*cw { 0u64 } else { 18*cw }
+    box(x, w.cell_height/4, width, w.cell_height*3/2)
+}
+
+priv fn desktop_bar(mut c: Canvas, w: Workspace, overlay: bool) needs { Display } {
+    let ch = c.ch
+    let cw = c.cw
+    let margin = std.num.min(ch, 2*cw)
+    rect(mut c, 0, 0, c.width, 2*ch, BAR_BG)
+    for i in 0..3u64 {
+        rect(mut c, margin + i*cw*2/3, ch - (i+1)*ch/6, cw/3 + 1, (i+1)*ch/3, 0xffff6876)
+    }
+    interface_label(mut c, w, margin + cw*3, ch/2, 9, "Blood OS", BAR_FG, true)
+
+    let right = c.width - margin - w.status.clock.len()*cw
+    label(mut c, right, ch/2, w.status.clock, BAR_FG, 1)
+    tray(mut c, w)
+    if w.status.battery is .Some(battery) {
+        let ink = if battery.charging { 0xff82e2ca } else if battery.percent <= 15 { 0xffff7481 } else { BAR_FG }
+        let percent = "${battery.percent}%"
+        // Reserve a fixed width so a change from 100% to 99% leaves hints in place.
+        let gauge = right - 5*cw
+        let text = gauge - (percent.len() + 1)*cw
+        battery_gauge(mut c, gauge, battery, ink)
+        label(mut c, text, ch/2, percent, ink, 0)
+        if battery.charging { symbol(mut c, text - cw, ch/2, cw, '⚡', ink) }
+    }
+
+    // Give the clock and charge priority over shortcuts on narrow displays.
+    let left = margin + 13*cw
+    let strip = space_strip(w)
+    if strip.w != 0 {
+        for i in 0..9u64 {
+            let x = strip.x+3*i*cw
+            let active = w.space == i+1
+            if active { rounded(mut c, box(x, ch/4, 3*cw, ch*3/2), ch/3, 0xff553348, 0xff442940) }
+            else if w.occupied[i] { rect(mut c, x+cw, ch*7/4, cw, std.num.max(1u64, ch/12), 0xffb799ca) }
+            label(mut c, x+cw, ch/2, "${i+1}", if active { SESSION_ACCENT } else { 0xff9c96ae }, 1)
+        }
+        left = strip.x+strip.w+cw
+    }
+    let recording = overlay && w.capture == .Recording
+    draw_capture_bar(mut c, w, recording)
+    let launch = launcher_button(w)
+    if launch.w != 0 && !overlay && w.capture != .Toolbar && !w.way.opening {
+        rounded(mut c, launch, ch/3, 0xff302b3d, 0xff282433)
+        label(mut c, launch.x+cw, ch/2, "⌘Space  Launcher", 0xffdfd9ec, 0)
+        left = launch.x+launch.w
+    }
+    let room = (capture_bar_button(w).x - left - cw) / cw
+    let full = "⌘1–9  Spaces     ⌘Tab  Windows     ⌘Shift 5  Capture"
+    let short = "⌘1–9  Spaces     ⌘Tab  Windows"
+    let nested = "⌘1–9  Spaces     F12  Exit"
+    let hint = if recording {
+        let time = elapsed_label(w.elapsed)
+        let text = "Recording  $time     Super+Shift+5  stop"
+        if text.len() <= room { text } else { time }
+    } else if overlay {
+        if w.capture_notice.len() <= room { w.capture_notice.clone() }
+        else if w.capture_notice.starts_with("Saved ") { if room >= 5 { "Saved" } else { "OK" } }
+        else if room >= 6 { "Failed" } else { "!" }
+    } else if w.capture == .Toolbar {
+        "Capture entire screen     Esc  cancel"
+    } else if w.way.opening { "Opening Ladybird…" }
+    else if w.way.shown || w.way.dedicated || w.way.front != 0 {
+        way_bar(w, room)
+    } else if !w.native_desktop {
+        if nested.len() <= room { nested } else { short }
+    }
+    else if std.text.char_count(full) <= room { full } else { short }
+    if strip.w == 0 && !overlay && !w.way.dedicated && w.capture != .Toolbar && !w.way.opening {
+        hint = if launch.w == 0 && room >= 17 { "Space ${w.space}   ⌘Space" } else { "Space ${w.space}" }
+    }
+    let length = std.text.char_count(hint)
+    if length <= room {
+        let x = left + (room - length)*cw/2
+        label(mut c, x, ch/2, hint, if recording { 0xffff8491 } else if overlay { BAR_FG } else { 0xffbbb7ca }, 0)
+    }
+}

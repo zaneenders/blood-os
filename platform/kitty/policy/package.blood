@@ -1,0 +1,5 @@
+Package {
+    name: "ui.terminal"
+    src: "."
+    deps: [Dep { name: "vt" }]
+}

@@ -1,0 +1,289 @@
+namespace blood_rex
+
+/// One stream holds a single open source or private download. Pin the parent
+/// for creation, publication and cleanup even if the directory is renamed.
+priv struct RexTransfer {
+    priv socket: RexSocket,
+    priv directory: std.os.DirFd,
+    priv file: std.os.Fd,
+    priv name: str,
+    priv receiving: bool,
+    priv staging: str = "",
+    priv size: u64,
+    priv bytes: u64 = 0,
+    priv deadline: u64,
+    priv eof: bool = false,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv waiting: bool = false,
+    priv next_notice: u64 = 0,
+    priv archive: Option<tar.Writer> = .None,
+    priv drop_end: bool = false,
+}
+
+priv fn same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+// Linux O_TMPFILE includes the architecture-specific O_DIRECTORY bit.
+// An unnamed download disappears automatically on exit or cancellation.
+// /proc/self/fd lets an unprivileged client link the completed inode once.
+priv const LINUX_TMPFILE_BIT: i32 = 1 << 22
+priv const FOLLOW_FD_SYMLINK: i32 = 0x400
+
+priv fn download_fd_path(file: std.os.Fd) -> str {
+    "/proc/self/fd/${file.borrow().raw_fd()}"
+}
+
+priv fn anonymous_download(directory: std.os.DirFd) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let flags = std.os.O_WRONLY | std.os.O_CLOEXEC | LINUX_TMPFILE_BIT | std.os.o_directory()
+    let file = directory.open_at_bytes(".", flags, 0o600)?
+    errdefer std.os.close_quiet(move file)
+    let link = directory.fstatat(download_fd_path(file), 0)?
+    if !same_file(link, file.fstat()?) { fail std.os.Errno { code: std.os.EINVAL } }
+    move file
+}
+
+priv fn open_download(directory: std.os.DirFd, mut staging: str) -> std.os.Fd
+    needs { std.os.Libc } fails { RexError }
+{
+    // Some filesystems have no anonymous files, and a minimal login
+    // environment may lack procfs. Retain the exclusive named fallback.
+    let file = anonymous_download(directory) ?? {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+        return directory.open_at_bytes(staging, flags, 0o600) ?? fail file_error("Cannot create a private download")
+    }
+    staging = ""
+    move file
+}
+
+priv fn staged_download(directory: std.os.DirFd, staging: str, file: std.os.Fd) -> bool needs { std.os.Libc } {
+    if staging.is_empty() { return false }
+    let entry = directory.fstatat(staging, std.os.AT_SYMLINK_NOFOLLOW) ?? { return false }
+    same_file(entry, file.fstat() ?? { return false })
+}
+
+// Keep the original descriptor open through cleanup, including failures
+// while waiting for a ticket. Recheck the name after any interruption.
+priv fn remove_staging(directory: std.os.DirFd, staging: str, file: std.os.Fd) needs { std.os.Libc } {
+    while staged_download(directory, staging, file) {
+        try { directory.unlink_at(staging, 0)?; return } catch {
+            std.os.Errno { code } => { if code != std.os.EINTR { return } },
+        }
+    }
+}
+
+priv fn close_transfer(move current: Option<RexTransfer>) needs { std.os.Libc, std.sys.Random } {
+    let .Some(job) = move current else { return }
+    remove_staging(job.directory, job.staging, job.file)
+    if !job.pending.is_empty() { job.socket.send_close = false }
+    let RexTransfer { socket, directory, file, .. } = move job
+    close_socket(move socket)
+    std.os.close_quiet(move file)
+    std.os.DirFd.close_quiet(move directory)
+}
+
+priv fn cancel_transfer(mut c: RexControl) needs { std.os.Libc, std.sys.Random } {
+    close_transfer(std.mem.replace(mut c.transfer, .None))
+}
+
+priv const TRANSFER_TIMEOUT_NS: u64 = 30_000_000_000
+
+priv fn local_file(path: str) -> (str, str) fails { RexError } {
+    if !path.starts_with("/") || path.ends_with("/") { fail file_error("Enter an absolute local file path") }
+    for cp in path.chars() {
+        if cp < 32 || (cp >= 127 && cp <= 159) { fail file_error("Invalid local file path") }
+    }
+    let parent = std.path.parent(path) ?? fail file_error("Missing parent directory")
+    let name = std.path.file_name(path) ?? fail file_error("Missing file name")
+    if name.is_empty() || name == "." || name == ".." { fail file_error("Missing file name") }
+    (parent, name)
+}
+
+priv fn regular_size(st: std.sys.CStat) -> u64 fails { RexError } {
+    if (std.sys.stat_mode(st) & 0xf000) != 0x8000 || std.sys.stat_size(st) < 0 {
+        fail file_error("Choose a regular file")
+    }
+    std.sys.stat_size(st).to_u64()
+}
+
+priv fn send_ticket(mut c: RexControl, req: FileRequest, name: str, size: u64, id: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if req.command == "drop" { return drop_ticket(mut c, req, name, size)? }
+    terminal_rpc(mut c, req.block, "upload_begin",
+        "{\"ref\":\"upload:$id\",\"name\":${quoted(name)},\"size\":$size}")?
+}
+
+priv fn byte_stream(c: RexControl, ticket: std.json.Value) -> RexSocket
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if text_field(ticket, "ticket").is_empty() { fail file_error("Missing Rex file ticket") }
+    let socket = open_bytes_socket(c) ?? fail file_error("Unable to open file stream")
+    errdefer close_socket(move socket)
+    let _ = data_handshake(mut socket, ticket) ?? fail file_error("Rex declined the file stream")
+    move socket
+}
+
+priv fn start_transfer(mut c: RexControl, req: FileRequest) -> Option<RexTransfer>
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let receiving = req.command == "download"
+    let (parent, name) = local_file(if receiving { req.dest.clone() } else { req.source.clone() })?
+    let uuid = std.Uuid.v4() ?? fail file_error("Cannot allocate file transfer id")
+    let id = uuid.text()
+    let directory = std.os.DirFd.open_dir(parent) ?? fail file_error("Cannot open local directory")
+    errdefer std.os.DirFd.close_quiet(move directory)
+    if !receiving {
+        let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+        let st = directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? fail file_error("Cannot inspect local file")
+        let _ = regular_size(st)?
+        let file = directory.open_at_bytes(name, flags, 0) ?? fail file_error("Cannot open local file")
+        errdefer std.os.close_quiet(move file)
+        let opened = file.fstat() ?? fail file_error("Cannot inspect local file")
+        if !same_file(st, opened) { fail file_error("Local file changed before upload") }
+        let size = regular_size(opened)?
+        let archive = Option<tar.Writer>.None
+        let header = Vec.new<u8>()
+        if req.command == "drop" {
+            // Drop targets consume a single-entry tar. A terminal upload
+            // ticket takes the raw file, with no archive envelope.
+            let writer = tar.Writer.new()
+            let entry = tar.Header { path: name.clone(), size, mode: 0o600 }
+            writer.begin_entry(entry, mut header) ?? fail file_error("Cannot package file for drop")
+            archive = .Some(move writer)
+        }
+        let ticket = send_ticket(mut c, req, name, size, id)?
+        if req.command == "drop" && ticket.is_null() {
+            std.os.close_quiet(move file)
+            std.os.DirFd.close_quiet(move directory)
+            return .None
+        }
+        let socket = byte_stream(c, ticket)?
+        errdefer close_socket(move socket)
+        let pending = std.bytes.Bytes.new()
+        if !header.is_empty() {
+            queue_frame(mut socket, 2, header.view_of(), mut pending) ?? fail file_error("Cannot start file drop")
+        }
+        return .Some(RexTransfer { socket: move socket, directory: move directory, file: move file, name,
+            receiving: false, size, pending, archive: move archive, deadline: std.perf.now_ns() + TRANSFER_TIMEOUT_NS })
+    }
+    if req.source.is_empty() { fail file_error("Enter a remote file path") }
+    if (try directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(_) { fail file_error("Destination already exists") }
+    let staging = ".rex-$id.part"
+    let file = open_download(directory, mut staging)?
+    errdefer {
+        remove_staging(directory, staging, file)
+        std.os.close_quiet(move file)
+    }
+    let ticket = terminal_rpc(mut c, req.block, "download_begin",
+        "{\"ref\":\"download:$id\",\"path\":${quoted(req.source)}}")?
+    let size = field(ticket, "size").as_u64() ?? fail file_error("Missing download size")
+    let socket = byte_stream(c, ticket)?
+    .Some(RexTransfer { socket: move socket, directory: move directory, file: move file, name,
+        receiving: true, staging, size, deadline: std.perf.now_ns() + TRANSFER_TIMEOUT_NS })
+}
+
+/// A socket may accept only part of a frame. Keep the unsent bytes, including
+/// any TLS record framing, and yield to cancellation on backpressure.
+priv fn flush_transfer(mut job: RexTransfer) -> bool needs { std.os.Libc } fails { RexError } {
+    while !job.pending.is_empty() {
+        let sent = try { std.os.send(job.socket.fd, job.pending.view_of())? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { return false }
+                fail file_error("File upload interrupted")
+            },
+        }
+        if sent == 0 { fail file_error("File upload interrupted") }
+        job.pending.consume(sent)
+        job.deadline = std.perf.now_ns() + TRANSFER_TIMEOUT_NS
+    }
+    true
+}
+
+/// Empty binary messages mark EOF. An interrupted stream (including a 4000
+/// detach) never finishes a download. A successful upload ends with close 1000.
+priv fn pump_transfer(mut job: RexTransfer) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if std.perf.now_ns() >= job.deadline { fail file_error("Transfer timed out") }
+    let upload = !job.receiving
+    let buf = [0u8; 65536]
+    job.waiting = false
+    for i in 0..4u64 {
+        if !flush_transfer(mut job)? { job.waiting = true; return false }
+        if upload && !job.eof {
+            let count = job.file.read(mut buf) ?? fail file_error("Unable to read local file")
+            if count > job.size - job.bytes || (count == 0 && job.bytes != job.size) {
+                fail file_error("Upload size changed")
+            }
+            if std.mem.replace(mut job.archive, .None) is .Some(writer) {
+                if count == 0 {
+                    let tail = Vec.new<u8>()
+                    writer.end_entry(mut tail) ?? fail file_error("Incomplete file drop")
+                    tar.Writer.finish(move writer, mut tail) ?? fail file_error("Cannot finish file drop")
+                    queue_frame(mut job.socket, 2, tail.view_of(), mut job.pending) ?? fail file_error("Cannot finish file drop")
+                    job.drop_end = true
+                } else {
+                    let _ = writer.pass_data(buf[0..count]) ?? fail file_error("File drop size changed")
+                    job.archive = .Some(move writer)
+                }
+            }
+            queue_frame(mut job.socket, 2, buf[0..count], mut job.pending) ?? fail file_error("Cannot queue file upload")
+            job.eof = count == 0
+            job.bytes += count
+        } else {
+            let data = try { read_message(mut job.socket, 0)? } catch {
+                RexError { close_code: 1000, .. } => {
+                    if !job.eof { fail file_error("Missing file stream end") }
+                    return true
+                },
+                RexError { .. } => fail file_error("File transfer interrupted"),
+            }
+            let .Some(chunk) = move data else { job.waiting = true; return false }
+            if job.drop_end && chunk.is_empty() { job.drop_end = false; continue }
+            if job.eof { fail file_error("Unexpected data after file stream end") }
+            job.eof = chunk.is_empty()
+            if !job.eof {
+                std.os.write_all(job.file, chunk.view_of()) ?? fail file_error("Unable to save download")
+                job.bytes += chunk.len()
+            }
+        }
+        job.deadline = std.perf.now_ns() + TRANSFER_TIMEOUT_NS
+    }
+    false
+}
+
+priv fn transfer_step(mut w: Workspace, mut c: RexControl) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let .Some(job) = std.mem.replace(mut c.transfer, .None) else { fail file_error("Missing file stream") }
+    errdefer close_transfer(.Some(move job))
+    if !pump_transfer(mut job)? {
+        let now = std.perf.now_ns()
+        if now >= job.next_notice {
+            let action = if job.receiving { "Downloading" } else { "Uploading" }
+            file_notice(mut w, "$action ${job.bytes} / ${job.size} bytes")
+            job.next_notice = now + 100_000_000
+        }
+        close_transfer(std.mem.replace(mut c.transfer, .Some(move job)))
+        return true
+    }
+    if job.receiving {
+        // size is a progress hint for changing files. Only EOF and a clean
+        // close commit. Linking keeps a concurrently created destination safe.
+        std.os.sync(job.file) ?? fail file_error("Cannot sync download")
+        if !job.staging.is_empty() && !staged_download(job.directory, job.staging, job.file) {
+            fail file_error("Private download was replaced")
+        }
+        let path = download_fd_path(job.file)
+        let by_fd = job.staging.is_empty() || (try job.directory.fstatat(path, 0)) is .Ok(_)
+        let from = if by_fd { path.clone() } else { job.staging.clone() }
+        job.directory.link_at_bytes(from, job.directory, job.name, if by_fd { FOLLOW_FD_SYMLINK } else { 0 }) ?? fail file_error("Unable to save download to new file")
+        file_notice(mut w, "Downloaded ${job.bytes} bytes")
+    } else { file_notice(mut w, "Uploaded ${job.bytes} bytes") }
+    close_transfer(.Some(move job))
+    false
+}

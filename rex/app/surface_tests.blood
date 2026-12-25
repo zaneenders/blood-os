@@ -1,0 +1,177 @@
+namespace blood_rex
+
+priv fn desktop_client() -> Client {
+    let c = Client.new(180, 55, 14, 29)
+    c.state.rex = true
+    c.state.session_id = "s"
+    c.state.views[0].block_id = "a"
+    c.resume_sidebar(false)
+    let cols = content_cols(c.state)
+    let rows = content_rows(c.state)
+    resize_view(mut c.state.views[0], cols, rows, 14, 29)
+    c
+}
+
+test "desktop draw requests do not depend on emitting terminal control bytes" {
+    provide { TestGlyphs } {
+        let c = Client.new(80, 24, 8, 16)
+        c.feed(b"first")
+        assert c.render(1) && c.out.is_empty()
+        assert !c.render(2) && c.out.is_empty()
+        c.state.status_dirty = true
+        assert c.render(3) && c.out.is_empty()
+        assert !c.render(4)
+    }
+}
+
+test "incremental terminal pixels match full frames across cursor moves, scrolling and alternate screens" {
+    provide { TestGlyphs } {
+        let c = Client.new(48, 12, 8, 16)
+        c.feed(b"hello\x1b[10;4Hworld")
+        assert c.render(1)
+        c.feed(b"\x1b[3;7Habc")
+        assert c.render(2)
+        assert c.state.graphics.repaint.len() == 12 && c.state.graphics.repaint[9] &&
+            c.state.graphics.repaint[2] && !c.state.graphics.repaint[5]
+        for input in ["\x1b[?25l", "\x1b[?25h\x1b[8;1H\x1b[41m \x1b[0m", "\x1b[12;1Hbottom\r\nscroll",
+            "\x1b[?1049halt", "\x1b[?1049l", "\x1b[?5h", "\x1b[?5l", "\x1b[2J"] {
+            c.feed(input)
+            assert c.render(3)
+            let partial = c.state.graphics.canvas.pixels.clone()
+            c.state.redraw = true
+            assert c.render(4) && c.frame_pixels() == partial
+        }
+    }
+}
+
+test "a docked client reserves only the session list and keeps the shell focused" {
+    let c = desktop_client()
+    assert docked(c.state) && !sidebar_focused(c.state) && c.sidebar_open()
+    assert c.state.views[0].term.cols() == 153 && c.state.views[0].term.rows() == 55
+    assert rex_dimensions(c.state).contains("\"columns\":153,\"rows\":55")
+    c.key('n', 0, terminal.KEY_PRESS, .None)
+    c.key('r', 0, terminal.KEY_PRESS, .None)
+    assert (c.take_input().to_str() ?? "") == "nr" && c.state.sidebar.target is .None
+    c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.state.resize && !c.sidebar_open() && content_cols(c.state) == 180
+    c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert !c.search_focused() && c.sidebar_open() && content_cols(c.state) == 153
+}
+
+test "desktop Mac shortcuts search, toggle activity and split without detaching" {
+    let c = desktop_client()
+    c.key('k', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.search_focused() && !c.state.sidebar.host_picker
+    c.paste("shell")
+    assert c.search_query() == "shell"
+    focus_terminal(mut c.state)
+    c.key('f', terminal.MOD_SUPER | terminal.MOD_ALT, terminal.KEY_PRESS, .None)
+    assert c.search_focused() && c.search_query() == "shell"
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !c.search_focused()
+    c.key('.', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.activity_view()
+    c.key('.', terminal.MOD_SUPER, terminal.KEY_REPEAT, .None)
+    assert c.activity_view()
+    c.key('.', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert !c.activity_view()
+    for (mods, action) in [(terminal.MOD_SUPER, "pane.split.right"),
+        (terminal.MOD_SHIFT | terminal.MOD_SUPER, "pane.split.down")] {
+        c.key('d', mods, terminal.KEY_PRESS, .None)
+        assert c.state.panes.command == action && !c.done() && !c.state.detach_requested
+        c.state.panes = PaneState {}
+    }
+    c.key(terminal.KEY_ENTER, terminal.MOD_SHIFT | terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.state.panes.command == "pane.zoom"
+    c.state.panes = PaneState {}
+    add_view(mut c.state, 2)
+    focus_view(mut c.state, 0)
+    c.key(terminal.KEY_TAB, terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    assert c.state.active == 1
+    c.key(terminal.KEY_TAB, terminal.MOD_SHIFT | terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    assert c.state.active == 0 && c.take_input().is_empty()
+    c.key('w', terminal.MOD_ALT | terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.state.panes.confirm == "client.tab.close" && !pane_pending(c.state)
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert c.state.panes.confirm.is_empty() && c.state.views.len() == 2
+    c.state.actions.keys = parse_keymap(std.json.Value.parse(r#"{"bindings":[{"keys":["cmd+d"],"action":"session.switch"}]}"#)?)
+    c.key('d', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.search_focused() && !c.done() && !pane_pending(c.state)
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    c.key(']', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    assert c.done() && c.state.detach_requested
+    let text = action_workspace()
+    handle_key(mut text, 'd', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert text.done && text.detach_requested
+}
+
+test "host search cannot turn a missing host into a local session" {
+    let c = desktop_client()
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"here","label":"here"}]"#)?
+    c.state.sidebar.hosts = std.json.Value.parse(r#"[{"id":"host:abc","label":"Studio","endpoints":["unix:///srv/rex"]}]"#)?
+    assert !run_client_action(mut c.state, "session.new.on_host", .Null, false)
+    c.key('n', terminal.MOD_ALT | terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.host_picker && c.search_focused()
+    c.paste("missing")
+    c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    c.key('n', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.target.is_none() && c.state.sidebar.host.is_empty() && c.take_input().is_empty()
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !c.state.sidebar.host_picker && !c.search_focused()
+    assert c.state.sidebar.entries[1].label == "here"
+}
+
+test "the top left pixel goes to the first terminal cell without a second window frame" {
+    let c = desktop_client()
+    c.feed(b"\x1b[?1000h\x1b[?1006h")
+    c.mouse(terminal.MOUSE_PRESS, 0, 0, 0, 0)
+    c.mouse(terminal.MOUSE_RELEASE, 0, 0, 0, 0)
+    assert (c.take_input().to_str() ?? "") == "\x1b[<0;1;1M\x1b[<0;1;1m"
+    c.mouse(terminal.MOUSE_PRESS, 0, 179*14, 10, 0)
+    assert c.take_input().is_empty()
+}
+
+test "the dock leaves every terminal cell and Kitty image visible" {
+    provide { TestGlyphs } {
+        let c = desktop_client()
+        c.feed(b"\x1b[?25l\x1b[48;2;10;20;30m \x1b[0m")
+        c.feed(b"\x1b_Ga=T,i=4,f=24,s=1,v=1,c=1,r=1,C=1;AAD/\x1b\\")
+        c.feed(b"\x1b[55;153H\x1b[48;2;40;50;60m ")
+        assert c.render(1)
+        let canvas = c.state.graphics.canvas
+        assert canvas.width == 2520 && canvas.height == 1595
+        assert canvas.pixels[0] == 0xff0a141eu32
+        assert canvas.pixels[canvas.cw] == 0xff0000ffu32
+        assert canvas.pixels[54*canvas.ch*canvas.width + 152*canvas.cw] == 0xff28323cu32
+        assert canvas.pixels[153*canvas.cw] == RAIL_EDGE
+    }
+}
+
+test "desktop title actions use the current block and respect a visible palette" {
+    let c = desktop_client()
+    for (tool, expected) in [(TitleTool.SplitRight, "pane.split.right"),
+        (TitleTool.SplitDown, "pane.split.down"), (TitleTool.Zoom, "pane.zoom")] {
+        c.title_command(tool)
+        assert c.state.panes.command == expected && c.state.panes.target == "a"
+        c.state.panes = PaneState {}
+    }
+    c.title_command(.Palette)
+    assert actions_open(c.state)
+    c.title_command(.SplitRight)
+    assert !pane_pending(c.state) && c.take_input().is_empty()
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !actions_open(c.state)
+    c.state.sidebar.host = "studio"
+    assert !c.has_tools()
+}
+
+test "desktop tabs expose double-digit windows and their activity" {
+    let c = desktop_client()
+    for slot in 2..=14u64 { add_view(mut c.state, slot) }
+    focus_view(mut c.state, 13)
+    c.state.views[9].activity = .Working
+    assert c.tab_cells() == 5 && c.tab_range(9) == (6u64, 15u64)
+    assert c.tab_activity(10) == .Working
+    c.select_tab(10)
+    assert c.state.active == 9 && selected_slot(c.state) == 10
+}

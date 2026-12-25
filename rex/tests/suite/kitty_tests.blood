@@ -1,0 +1,42 @@
+namespace blood_rex_pty
+
+test "Ladybird temporary graphics reach an outer Kitty terminal through Blood Rex" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        if std.sys.Env.var("BLOOD_TEST_LADYBIRD") != .Some("1") { return }
+        let tmp = std.test.TempDir.new_in("/tmp", "browser-tty")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let program = std.sys.Fs.resolve("./bin/blood-rex")?
+        let user = std.sys.Env.var("HOME") ?? ""
+        let env: Vec<(str, str)> = [
+            // The installed launcher locates its AppImage under HOME.
+            ("TERM", "xterm-kitty"), ("HOME", user.clone()), ("LANG", "C.UTF-8"),
+            ("XDG_CONFIG_HOME", "$home/config"), ("XDG_STATE_HOME", "$home/state"), ("XDG_CACHE_HOME", "$home/cache"),
+            ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("TMPDIR", home.clone()),
+            ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ("XDG_RUNTIME_DIR", home.clone()),
+        ]
+        std.sys.Fs.write_atomic("$home/mode", b"\x03\x00\x00\x00")?
+        std.sys.write_text("$home/test.html", "<!doctype html><title>Blood Kitty</title><body style='background:#ee5678'>Blood OS</body>")?
+        let child = pty.Pty.spawn(program, ["--ladybird", "file://$home/test.html"], pty.SpawnOptions {
+            size: pty.WinSize { rows: 24, cols: 90, xpixel: 720, ypixel: 384 },
+            env: .Clear(move env), cwd: home.clone(),
+        })?
+        let d = Session { child: move child, home: home.clone() }
+        defer stop(move d)
+        let deadline = std.perf.now_ns() + 15_000_000_000
+        while !d.has(b"\x1b_Ga=p,q=2,C=1,") {
+            if d.child.is_eof() || std.perf.now_ns() >= deadline {
+                std.sys.Stdio.eprintln("Ladybird did not place a frame after ${d.out.len()} bytes of terminal output.")
+                fail std.sys.io(.TimedOut, "Ladybird Kitty placement")
+            }
+            d.drain(100)?
+        }
+        // The wrapper must send image bytes to the outer terminal. A remote
+        // terminal can't read a file path on the machine running Ladybird.
+        assert d.has(b"\x1b_Ga=t,t=d,q=2,") && d.has(b",m=0;")
+        assert !d.has(b",t=t,") && !d.has(b",t=f,")
+        d.send(b"\x11")?
+        d.finish(.Exited(0))?
+    }
+}

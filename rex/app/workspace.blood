@@ -1,0 +1,327 @@
+/// Each view owns one VT. All panes in the same Rex window share a tab number.
+namespace blood_rex
+
+priv struct View {
+    priv slot: u64,
+    priv block_id: str = "",
+    priv creator: str = "com.superlogical.terminal",
+    priv requested: str = "",
+    priv owner: str = "",
+    priv follow_size: bool = false,
+    priv block_label: str = "",
+    priv program: str = "",
+    priv exit_code: Option<i64> = .None,
+    priv activity: Activity = .None,
+    priv caption: Caption = Caption {},
+    priv term: vt.Terminal,
+    priv selection: SelectionDrag = SelectionDrag {},
+    priv pane_graphics: Graphics = Graphics {},
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sent: u64 = 0,
+    priv rex_mouse: Vec<RexMouse> = [],
+    priv events: Vec<vt.Event> = Vec.new<vt.Event>(),
+    priv changed: bool = true,
+    priv pressed: [Option<vt.MouseEvent>; 6] = [Option<vt.MouseEvent>.None; 6],
+    priv keys: Vec<HeldKey> = [],
+    priv unread: bool = false,
+    priv hold_since: u64 = 0,
+    priv palette_changed: bool = false,
+    priv previous_reverse: bool = false,
+}
+
+priv struct Workspace {
+    priv shell: str = "",
+    priv display_env: Vec<(str, str)> = [],
+    priv browser: Vec<str> = [],
+    priv views: Vec<View> = Vec.new<View>(),
+    priv rex: bool = false,
+    priv layout: RexLayout = RexLayout {},
+    priv panes: PaneState = PaneState {},
+    priv actions: RexActions = RexActions {},
+    priv files: RexFiles = RexFiles {},
+    priv remote: RemoteState = RemoteState {},
+    priv session_label: str = "",
+    priv session_id: str = "",
+    priv sidebar: Sidebar = Sidebar {},
+    priv active: u64 = 0,
+    priv last_slot: u64 = 1,
+    priv cols: u64 = 80,
+    priv rows: u64 = 24,
+    priv embedded: bool = false,
+    priv console: bool = false,
+    priv cell_width: u64 = 8,
+    priv cell_height: u64 = 16,
+    priv local_images: Option<ui.terminal.KittyTransferLimits> = .None,
+    priv native_images: bool = false,
+    priv graphics: Graphics = Graphics {},
+    priv mouse: bool = true,
+    priv pointer: Pointer = Pointer {},
+    priv native_keys: bool = false,
+    priv bar: bool = true,
+    priv session_link: Option<(u64, u64)> = .None,
+    priv redraw: bool = true,
+    priv status_dirty: bool = true,
+    priv resize: bool = false,
+    priv done: bool = false,
+    priv detach_requested: bool = false,
+    priv notice: str = "",
+}
+
+/// The desktop reserves space beside the terminal for the session list.
+priv fn docked(w: Workspace) -> bool {
+    w.embedded && w.cols >= 32
+}
+
+priv fn content_cols(w: Workspace) -> u64 {
+    if docked(w) && w.sidebar.open { w.cols - sidebar_cols(w) } else { w.cols }
+}
+
+priv fn content_rows(w: Workspace) -> u64 {
+    if w.bar && w.rows >= 3 { w.rows - 1 } else { w.rows }
+}
+
+priv fn screen_size(mut w: Workspace, cols: u64, rows: u64) {
+    if w.panes.drag is .Some(_) { cancel_drag(mut w) }
+    w.cols = std.num.clamp(cols, 1u64, 1024u64)
+    w.rows = std.num.clamp(rows, 1u64, 512u64)
+    if previewing(w) && w.sidebar.preview.loaded {
+        let size = preview_size(w)
+        w.sidebar.preview.screen.resize(size.rows, size.cols)
+    }
+    w.redraw = true
+    w.resize = true
+}
+
+/// PTYs without pixel metrics use a consistent 8 by 16 cell for cursor movement and sizing.
+priv fn display_size(mut w: Workspace, cols: u64, rows: u64, width: u64, height: u64) {
+    screen_size(mut w, cols, rows)
+    if width >= w.cols { w.cell_width = std.num.min(65535u64, width) / w.cols }
+    if height >= w.rows { w.cell_height = std.num.min(65535u64, height) / w.rows }
+    if w.pointer.placed { place_pointer(mut w) }
+}
+
+priv fn pixels(w: Workspace) -> vt.PixelSize {
+    vt.PixelSize.new(std.num.min(65535u64, w.cell_width * content_cols(w)).to_u32(),
+        std.num.min(65535u64, w.cell_height * content_rows(w)).to_u32())
+}
+
+priv fn lookup(w: Workspace, slot: u64) -> Option<u64> {
+    if slot == 0 { return .None }
+    if w.active < w.views.len() && w.views[w.active].slot == slot { return .Some(w.active) }
+    if slot <= w.layout.windows.len() {
+        let focused = w.layout.windows[slot - 1].focused
+        if !focused.is_empty() {
+            if block_index(w, focused) is .Some(i) && w.views[i].slot == slot { return .Some(i) }
+        }
+    }
+    for i in 0..w.views.len() {
+        if w.views[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+priv fn window_label(w: Workspace, slot: u64) -> str {
+    if slot == 0 || slot > w.layout.windows.len() { return "" }
+    // Rex generates this placeholder even when no client has named the
+    // window. In that case use the focused pane's title.
+    let window = w.layout.windows[slot - 1]
+    if window.id.starts_with("window:") {
+        let suffix = session_suffix(window.id)
+        if window.label == "Window $suffix" { return "" }
+    }
+    window.label.clone()
+}
+
+priv fn last_tab(w: Workspace) -> u64 {
+    if previewing(w) { return w.sidebar.preview.blocks.len() }
+    let last = w.layout.windows.len()
+    for v in w.views { last = std.num.max(last, v.slot) }
+    last
+}
+
+priv fn new_slot(w: Workspace) -> u64 {
+    if w.rex && !w.layout.windows.is_empty() { return last_tab(w) + 1 }
+    for i in 1..=9u64 { if lookup(w, i) is .None { return i } }
+    if w.rex { last_tab(w) + 1 } else { 0 }
+}
+
+priv fn selected_slot(w: Workspace) -> u64 {
+    if previewing(w) { return w.sidebar.preview.active + 1 }
+    if w.views.is_empty() { return 0 }
+    w.views[w.active].slot
+}
+
+// Leave room for an activity glyph even when the selected window
+// has two or more digits. Pointer positions use the same width.
+priv fn tab_cells(w: Workspace) -> u64 {
+    let n = last_tab(w)
+    3 + "$n".len()
+}
+
+priv fn tab_range(w: Workspace, capacity: u64) -> (u64, u64) {
+    let count = last_tab(w)
+    if capacity == 0 { return (1, 1) }
+    if count <= capacity { return (1, count + 1) }
+    let slot = selected_slot(w)
+    let first = std.num.min(count - capacity + 1, std.num.max(slot, capacity/2 + 1) - capacity/2)
+    (first, first + capacity)
+}
+
+priv fn adjacent_tab(mut w: Workspace, next: bool) {
+    let count = last_tab(w)
+    let slot = selected_slot(w)
+    for i in 0..count {
+        if next { slot = if slot < count { slot + 1 } else { 1 } }
+        else { slot = if slot > 1 { slot - 1 } else { count } }
+        if previewing(w) || lookup(w, slot) is .Some(_) { browse_slot(mut w, slot); break }
+    }
+}
+
+// Keep these in the base palette so OSC color changes and resets work,
+// and leave the 256-color cube and true-color styles to the terminal.
+priv fn graphical_palette() -> vt.Palette {
+    let palette = vt.Palette.default_dark()
+    palette.base_bg = vt.Rgb.new(20, 16, 31)
+    palette.base_fg = vt.Rgb.new(221, 213, 239)
+    palette.base_cursor = vt.Rgb.new(244, 106, 204)
+    palette.base_ansi = [
+        vt.Rgb.new(20, 16, 31), vt.Rgb.new(245, 111, 139), vt.Rgb.new(142, 205, 146), vt.Rgb.new(241, 203, 129),
+        vt.Rgb.new(111, 165, 255), vt.Rgb.new(199, 123, 240), vt.Rgb.new(112, 202, 197), vt.Rgb.new(210, 202, 227),
+        vt.Rgb.new(146, 136, 164), vt.Rgb.new(255, 141, 171), vt.Rgb.new(166, 223, 158), vt.Rgb.new(255, 229, 166),
+        vt.Rgb.new(143, 186, 255), vt.Rgb.new(215, 134, 252), vt.Rgb.new(146, 226, 213), vt.Rgb.new(250, 246, 255),
+    ]
+    palette
+}
+
+priv fn add_view(mut w: Workspace, slot: u64) {
+    let size = vt.GridSize.new(content_rows(w), content_cols(w))
+    let term = vt.Terminal.with_config(vt.Config { size, scrollback: .Lines(5000) })
+    if w.embedded { term.set_palette(graphical_palette()) }
+    term.resize_with_pixels(size, .Some(pixels(w)))
+    w.views.push(View { slot, term: move term })
+    w.status_dirty = true
+}
+
+/// Keep input bounded if one of the programs stops reading.
+priv fn enqueue(mut p: View, data: [u8]) -> bool {
+    if p.tx.len() + data.len() > 4_194_304u64 { return false }
+    p.tx.push_bytes(data)
+    true
+}
+
+priv fn focus_event(mut p: View, on: bool) {
+    if p.exit_code is .Some(_) { return }
+    if !on { release_mouse(mut p); release_keys(mut p) }
+    if p.term.modes().focus_events {
+        let data = p.term.encode_focus(on)
+        let _ = enqueue(mut p, data.view_of())
+    }
+}
+
+priv fn choose(mut w: Workspace, slot: u64) {
+    if slot < 1 || (!w.rex && slot > 9) || (slot > 9 && slot > last_tab(w) + 1) { return }
+    let index = match lookup(w, slot) {
+        .Some(i) => i,
+        .None => {
+            // A reserved window with no supported terminals must never create
+            // a shell by accident when its number is pressed.
+            if slot <= w.layout.windows.len() {
+                w.notice = "Window has no available terminals"
+                w.status_dirty = true
+                return
+            }
+            add_view(mut w, slot)
+            w.views.len() - 1
+        },
+    }
+    focus_view(mut w, index)
+}
+
+priv fn focus_view(mut w: Workspace, index: u64) {
+    if index == w.active || index >= w.views.len() { return }
+    let old = w.active
+    if w.views[old].exit_code is .Some(status) && w.notice == finished_notice(status) { w.notice = "" }
+    w.last_slot = w.views[old].slot
+    if !sidebar_focused(w) { focus_event(mut w.views[old], false) }
+    w.active = index
+    let slot = w.views[index].slot
+    if slot > 0 && slot <= w.layout.windows.len() {
+        w.layout.windows[slot - 1].focused = w.views[index].block_id.clone()
+        w.layout.active = w.layout.windows[slot - 1].id.clone()
+        w.layout.focused = w.views[index].block_id.clone()
+    }
+    w.status_dirty = true
+    for view in mut w.views {
+        if view.slot == slot { view.unread = false }
+        else if !view.pane_graphics.canvas.pixels.is_empty() { view.pane_graphics.canvas = Canvas {} }
+    }
+    if !sidebar_focused(w) { focus_event(mut w.views[index], true) }
+    w.redraw = true
+}
+
+/// Browsing numbered tabs should not create extra shells or send focus to
+/// a terminal behind the panel.
+priv fn browse_slot(mut w: Workspace, slot: u64) {
+    if slot == 0 { return }
+    if previewing(w) { preview_tab(mut w, slot - 1) }
+    else if slot <= w.layout.windows.len() || lookup(w, slot) is .Some(_) { choose(mut w, slot) }
+}
+
+/// The PTY or Rex stream list follows the same swap-remove as the views.
+priv fn remove_view(mut w: Workspace, index: u64) {
+    let active_closed = index == w.active
+    let _ = w.views.swap_remove(index) ?? { return }
+    if w.views.is_empty() { w.done = true; return }
+    if active_closed {
+        w.active = w.views.len()
+        w.active = lookup(w, w.last_slot) ?? 0
+        let i = w.active
+        w.views[i].unread = false
+        if !sidebar_focused(w) { focus_event(mut w.views[i], true) }
+        w.redraw = true
+        if !w.remote.paused { w.notice = "" }
+    } else if w.active == w.views.len() { w.active = index }
+    w.redraw = true
+    w.status_dirty = true
+}
+
+priv fn scroll_active(mut w: Workspace, target: vt.ScrollTarget) {
+    scroll_view(mut w, w.active, target)
+}
+
+priv fn scroll_view(mut w: Workspace, i: u64, target: vt.ScrollTarget) {
+    let old = w.views[i].term.viewport_offset()
+    w.views[i].term.scroll(target)
+    if old == w.views[i].term.viewport_offset() { return }
+    if old == 0 && !w.views[i].selection.active { release_mouse(mut w.views[i]) }
+    w.views[i].changed = true
+    w.redraw = true
+}
+
+/// Only the emulator's replies go back to its PTY. Titles, clipboard and device commands
+/// are never copied through to the host terminal.
+priv fn receive_bytes(mut p: View, data: [u8], now: u64) {
+    p.term.feed(data)
+    after_feed(mut p, now)
+}
+
+priv fn after_feed(mut p: View, now: u64) {
+    drain_replies(mut p)
+    if !p.term.modes().sync_output { p.hold_since = 0 }
+    else if p.hold_since == 0 { p.hold_since = now }
+    p.changed = true
+}
+
+priv fn drain_replies(mut p: View) {
+    p.term.drain_events(mut p.events)
+    for ev in p.events {
+        match ev {
+            .PaletteChanged { .. } => p.palette_changed = true,
+            // Rex answers its own device queries on the server. Echoing replies
+            // a second time would put unsolicited keystrokes into the shell.
+            .Reply(bytes) => { if p.block_id.is_empty() { let _ = enqueue(mut p, bytes.view_of()) } },
+            _ => (),
+        }
+    }
+    p.events.clear()
+}

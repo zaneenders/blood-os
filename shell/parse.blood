@@ -1,0 +1,98 @@
+namespace blood_shell
+
+priv struct Stage {
+    priv args: Vec<str> = [],
+    priv input: Option<str> = .None,
+    priv output: Option<str> = .None,
+    priv append: bool = false,
+}
+
+priv struct Syntax { priv reason: str }
+
+priv fn name_byte(c: u8, first: bool) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (!first && c >= '0' && c <= '9')
+}
+
+priv fn valid_name(s: str) -> bool {
+    for i in 0..s.len() { if !name_byte(s.byte(i), i == 0) { return false } }
+    !s.is_empty()
+}
+
+priv fn word_done(mut stage: Stage, mut op: u8, move word: str) fails { Syntax } {
+    if op == '<' {
+        if stage.input.is_some() || word.is_empty() { fail Syntax { reason: "invalid input redirect" } }
+        stage.input = .Some(move word)
+    } else if op == '>' {
+        if stage.output.is_some() || word.is_empty() { fail Syntax { reason: "invalid output redirect" } }
+        stage.output = .Some(move word)
+    } else { stage.args.push(move word) }
+    op = 0
+}
+
+/// Read ASCII syntax bytewise. Expansion contributes data only, never operators.
+priv fn parse(line: str, env: std.sys.EnvMap, status: u8) -> Vec<Stage> fails { Syntax } {
+    let stages = Vec.new<Stage>()
+    let stage = Stage {}
+    let op = 0u8
+    let quote = 0u8
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let i = 0u64
+    while i <= line.len() {
+        let end = i == line.len()
+        let c = if end { 0u8 } else { line.byte(i) }
+        i = i + 1
+        if !end && c == 0 { fail Syntax { reason: "NUL in command" } }
+        if end && quote != 0 { fail Syntax { reason: "unclosed quote" } }
+        if quote == 0 && (end || c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>') {
+            if started {
+                word_done(mut stage, mut op, word.to_str() ?? fail Syntax { reason: "invalid UTF-8" })?
+                word.clear()
+                started = false
+            }
+            if c == ' ' || c == '\t' { continue }
+            if op != 0 { fail Syntax { reason: "missing redirect target" } }
+            if c == '<' || c == '>' {
+                op = c
+                if c == '>' && i < line.len() && line.byte(i) == '>' { stage.append = true; i = i + 1 }
+                continue
+            }
+            if stage.args.is_empty() {
+                if end && stages.is_empty() && stage.input.is_none() && stage.output.is_none() { break }
+                fail Syntax { reason: "expected a command" }
+            }
+            stages.push(move stage)
+            stage = Stage {}
+            continue
+        }
+        if quote == 0 && c == '#' && !started { i = line.len(); continue }
+        if c == '\n' || c == '\r' { fail Syntax { reason: "one command per line" } }
+        if quote == 0 && (c == ';' || c == '&' || c == '\x60' || c == '(' || c == ')') {
+            fail Syntax { reason: "unsupported operator (use bash -c for Bash syntax)" }
+        }
+        if c == quote { quote = 0; continue }
+        if quote == 0 && (c == '"' || c == 39) { quote = c; started = true; continue }
+        if c == '\\' && quote != 39 {
+            if i == line.len() || line.byte(i) == 0 { fail Syntax { reason: "invalid escape" } }
+            let next = line.byte(i)
+            if quote == 0 || next == '"' || next == '\\' || next == '$' {
+                i = i + 1
+                word.push_byte(next)
+            } else { word.push_byte(c) }
+        } else if c == '$' && quote != 39 {
+            if i < line.len() && line.byte(i) == '?' {
+                word.push_u64(status.to_u64())
+                i = i + 1
+            } else {
+                let start = i
+                while i < line.len() && name_byte(line.byte(i), i == start) { i = i + 1 }
+                if i == start { word.push_byte(c) }
+                else { word.push_str(env.get(line[start..i]) ?? "") }
+            }
+        } else if c == '~' && !started && (i == line.len() || line.byte(i) == '/' || line.byte(i) == ' ') {
+            word.push_str(env.get("HOME") ?? "~")
+        } else { word.push_byte(c) }
+        started = true
+    }
+    stages
+}

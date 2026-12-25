@@ -1,0 +1,39 @@
+/// Linux PTY operations missing from the standard process service. Bootstrap
+/// adds the pinned PTY package's target-specific Windows declarations here.
+namespace pty
+
+pub shareable extern service PtySys {
+    priv fn open_pt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt";
+    priv fn grant(fd: i32) -> i32 fails { std.os.Errno } = "grantpt";
+    priv fn unlock(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt";
+    priv fn slave_name(fd: i32, mut name: [u8]) -> i32 = "ptsname_r";
+    priv fn fill(mut set: std.sys.SigSet) -> i32 fails { std.os.Errno } = "sigfillset";
+    priv fn start(mut pid: i32, exe: std.ffi.CStr, actions: std.sys.SpawnActions, attrs: std.sys.SpawnAttrs,
+        @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawn";
+    priv fn session(pid: i32) -> i32 = "getsid";
+    priv fn group(pid: i32) -> i32 = "getpgid";
+    priv fn pin(pid: i32, flags: u32) -> i32 = "pidfd_open";
+    priv fn notify(fd: i32, sig: i32, info: u64, flags: u32) -> i32 = "pidfd_send_signal";
+    // Windows declarations
+}
+
+// Linux asm-generic termios ABI on aarch64 and x86_64. A winsize is four
+// consecutive u16s, starting with rows and columns. c_lflag is at offset 12.
+priv const TIOCSWINSZ: u64 = 0x5414
+priv const TCGETS: u64 = 0x5401
+priv const O_NOCTTY: i32 = 0x100
+
+priv fn linux_resize(fd: i32, size: WinSize) -> i32 needs { std.os.Libc } {
+    let ws = std.os.SockValue { bytes: [0u8; 128] }
+    ws.put_u32_le(0, size.rows.to_u32() | (size.cols.to_u32() << 16))
+    ws.put_u32_le(4, size.xpixel.to_u32() | (size.ypixel.to_u32() << 16))
+    try { std.os.Libc.ioctl(fd, TIOCSWINSZ, mut ws)? } catch { std.os.Errno { code } => code, }
+}
+
+priv fn linux_line_mode(fd: i32) -> i32 needs { std.os.Libc } {
+    let attrs = std.os.SockValue { bytes: [0u8; 128] }
+    let _ = std.os.Libc.ioctl(fd, TCGETS, mut attrs) ?? return -1
+    let flags = attrs.load_u32_le(12)
+    // ICANON and ECHO respectively populate bits 1 and 0 of LineMode.
+    ((flags & 2) | ((flags & 8) >> 3)).to_i32()
+}

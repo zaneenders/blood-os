@@ -1,0 +1,196 @@
+namespace blood_rex
+
+priv struct PaneState {
+    priv command: str = "",
+    priv argument: str = "",
+    priv target: str = "",
+    priv window: str = "",
+    priv confirm: str = "",
+    priv deferred: DeferredInput = DeferredInput {},
+    priv drag: Option<PaneDrag> = .None,
+    priv released: Option<PaneDrag> = .None,
+    priv guide: Option<CellRect> = .None,
+    priv empty: bool = false,
+    priv closed_session: bool = false,
+    priv reopen_sidebar: bool = false,
+    priv undo_until: u64 = 0,
+}
+
+priv enum PaneDrag {
+    Split(PaneDivider),
+    Float { id: str, x: u64, y: u64, bounds: CellRect, resize: bool },
+}
+
+priv fn pane_shortcut(code: u32, mods: u8) -> str {
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let base = mods & ~(terminal.MOD_SHIFT | terminal.MOD_ALT)
+    if base != terminal.MOD_SUPER && base != KEYBOARD_META { return "" }
+    if shift || alt {
+        let dir = if code == terminal.KEY_LEFT { "left" } else if code == terminal.KEY_RIGHT { "right" }
+            else if code == terminal.KEY_UP { "up" } else if code == terminal.KEY_DOWN { "down" } else { "" }
+        if !dir.is_empty() {
+            if alt && shift { return "pane.split.$dir" }
+            return if shift { "pane.resize.$dir" } else { "pane.focus.$dir" }
+        }
+    }
+    if alt && !shift && code == '[' { return "pane.previous" }
+    if alt && !shift && code == ']' { return "pane.next" }
+    if alt { return "" }
+    if code == 'e' || code == 'E' { return if shift { "pane.split.down" } else { "pane.split.right" } }
+    if code == 'w' || code == 'W' { return if shift { "client.tab.close" } else { "pane.close" } }
+    if code == 't' || code == 'T' { return if shift { "client.undo_close" } else { "client.tab.new" } }
+    if shift { return "" }
+    if code == 'z' || code == 'Z' { return "pane.zoom" }
+    if code == '[' { return "client.tab.previous" }
+    if code == ']' { return "client.tab.next" }
+    ""
+}
+
+priv fn pane_pending(w: Workspace) -> bool { !w.panes.command.is_empty() }
+
+priv fn selected_window(w: Workspace) -> str {
+    let slot = selected_slot(w)
+    if slot == 0 || slot > w.layout.windows.len() { return "" }
+    w.layout.windows[slot - 1].id.clone()
+}
+
+priv fn queue_pane(mut w: Workspace, id: str, arg: str) {
+    if !w.rex || w.views.is_empty() || pane_pending(w) || previewing(w) { return }
+    release_mouse(mut w.views[w.active])
+    w.panes.command = id.clone()
+    w.panes.argument = arg.clone()
+    w.panes.target = w.views[w.active].block_id.clone()
+    w.panes.window = selected_window(w)
+    w.redraw = true
+}
+
+priv fn local_command(mut w: Workspace, id: str, arg: str) -> bool {
+    if !w.rex || w.views.is_empty() || pane_pending(w) { return false }
+    if id == "client.tab.next" || id == "client.tab.previous" {
+        adjacent_tab(mut w, id == "client.tab.next")
+        return true
+    }
+    if previewing(w) || (w.panes.empty && id != "client.undo_close") { return false }
+    if id == "client.tab.new" {
+        let slot = new_slot(w)
+        choose(mut w, slot)
+        focus_terminal(mut w)
+    } else if id == "layer.close" {
+        if arg != "close" { action_notice(mut w, "Confirmation did not match"); return true }
+        if w.files.busy { action_notice(mut w, "Finish the transfer first"); return true }
+        let target = close_scope(w, id)
+        if target.is_empty() { action_notice(mut w, "Close target unavailable"); return true }
+        queue_pane(mut w, id, target)
+    } else if id == "session.close" || id == "client.tab.close" || id == "pane.close" {
+        if id == "session.close" {
+            if w.files.busy { action_notice(mut w, "Finish the transfer first"); return true }
+            w.panes.argument = close_scope(w, id)
+            if w.panes.argument.is_empty() { action_notice(mut w, "Close target unavailable"); return true }
+        }
+        release_mouse(mut w.views[w.active])
+        w.panes.confirm = id.clone()
+        w.panes.target = w.views[w.active].block_id.clone()
+        w.panes.window = selected_window(w)
+        let name = if id == "session.close" { "session for everyone" }
+            else if id == "client.tab.close" { "tab and all its panes" } else { "pane" }
+        w.notice = "Close $name?  Enter to close   Esc to cancel"
+        w.redraw = true
+    } else if id.starts_with("client.tab.") || id.starts_with("pane.") || id.starts_with("layer.") ||
+        id == "client.undo_close" || id == "client.label" || id == "session.connections" ||
+        id == "session.move.up" || id == "session.move.down" {
+        queue_pane(mut w, id, arg)
+    } else { return false }
+    true
+}
+
+priv fn pane_modal(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin = KeyOrigin {}) -> bool {
+    if pane_pending(w) {
+        defer_input(mut w.panes.deferred, .Key { code, mods, kind, shifted, origin })
+        return true
+    }
+    if !w.panes.confirm.is_empty() {
+        if kind == terminal.KEY_PRESS && mods == 0 && (code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE) {
+            w.actions.repeat_guard = .Some(code)
+            let cmd = std.mem.take(mut w.panes.confirm)
+            let scope = std.mem.take(mut w.panes.argument)
+            w.notice = ""
+            w.redraw = true
+            if code == terminal.KEY_ENTER {
+                if cmd == "session.close" && (scope.is_empty() || scope != close_scope(w, cmd) || w.files.busy) {
+                    w.notice = "Close target changed"
+                } else if w.panes.target == active_block(w) && w.panes.window == selected_window(w) { queue_pane(mut w, cmd, scope) }
+                else { w.notice = "Focus changed. Close cancelled." }
+            }
+        }
+        return true
+    }
+    if !w.panes.empty { return false }
+    if kind == terminal.KEY_PRESS {
+        if pane_shortcut(code, mods) == "client.undo_close" { queue_pane(mut w, "client.undo_close", "") }
+        else if code == terminal.KEY_ESCAPE || code == 29 || (mods == terminal.MOD_CTRL && code == ']') ||
+            (!w.embedded && mods == terminal.MOD_SUPER && code == 'd') {
+            w.detach_requested = true
+            w.done = true
+        }
+    }
+    true
+}
+
+priv fn pane_key(mut w: Workspace, code: u32, mods: u8, kind: u8) -> bool {
+    if !w.rex || w.views.is_empty() { return false }
+    let command = pane_shortcut(code, mods)
+    if command.is_empty() { return false }
+    if kind == terminal.KEY_PRESS || (kind == terminal.KEY_REPEAT && command.starts_with("pane.resize.")) {
+        let _ = local_command(mut w, command, "")
+    }
+    true
+}
+
+pub fn Client.pane_modal(c: Client) -> bool {
+    pane_pending(c.state) || !c.state.panes.confirm.is_empty() || c.state.panes.empty
+}
+
+pub fn pane_binding(code: u32, mods: u8) -> bool { !pane_shortcut(code, mods).is_empty() }
+
+priv fn local_commands(mut items: Vec<RexCommand>) {
+    items.push(RexCommand { id: "pane.split.right", title: "Split Right", shortcut: "Super+E" })
+    items.push(RexCommand { id: "pane.split.down", title: "Split Down", shortcut: "Super+Shift+E" })
+    items.push(RexCommand { id: "pane.split.left", title: "Split Left" })
+    items.push(RexCommand { id: "pane.split.up", title: "Split Up" })
+    items.push(RexCommand { id: "pane.zoom", title: "Zoom or Restore Pane", shortcut: "Super+Z" })
+    items.push(RexCommand { id: "pane.next", title: "Next Pane", shortcut: "Super+Alt+]" })
+    items.push(RexCommand { id: "pane.previous", title: "Previous Pane", shortcut: "Super+Alt+[" })
+    items.push(RexCommand { id: "pane.rename", title: "Rename Pane", prompt: "New pane label" })
+    items.push(RexCommand { id: "pane.select", title: "Go to Pane", keywords: "find switch" })
+    items.push(RexCommand { id: "pane.back", title: "Go Back to Last Pane", keywords: "focus history" })
+    items.push(RexCommand { id: "pane.detach", title: "Detach Pane and Keep Running", keywords: "hide" })
+    items.push(RexCommand { id: "pane.restore", title: "Restore Detached Pane", keywords: "reattach" })
+    items.push(RexCommand { id: "client.tab.select", title: "Go to Window", keywords: "find switch tab" })
+    items.push(RexCommand { id: "client.tab.new", title: "New Window", shortcut: "Super+T" })
+    items.push(RexCommand { id: "client.tab.next", title: "Next Window", shortcut: "Super+]" })
+    items.push(RexCommand { id: "client.tab.previous", title: "Previous Window", shortcut: "Super+[" })
+    items.push(RexCommand { id: "client.tab.rename", title: "Rename Window", prompt: "New window label" })
+    items.push(RexCommand { id: "client.tab.left", title: "Move Window Left" })
+    items.push(RexCommand { id: "client.tab.right", title: "Move Window Right" })
+    items.push(RexCommand { id: "client.tab.transfer", title: "Transfer Window to Session" })
+    items.push(RexCommand { id: "pane.move", title: "Move Pane Beside Another" })
+    items.push(RexCommand { id: "pane.swap", title: "Swap Panes" })
+    items.push(RexCommand { id: "pane.size.release", title: "Release Pane Size to Other Clients" })
+    items.push(RexCommand { id: "pane.size.take", title: "Take Control of Pane Size" })
+    items.push(RexCommand { id: "pane.open.file", title: "Open Server File", prompt: "Absolute path on the Rex server" })
+    items.push(RexCommand { id: "pane.open.directory", title: "Open Server Directory", prompt: "Absolute path on the Rex server" })
+    items.push(RexCommand { id: "layer.new", title: "New Floating Terminal" })
+    items.push(RexCommand { id: "layer.float", title: "Float Current Pane" })
+    items.push(RexCommand { id: "layer.raise", title: "Raise Floating Layer" })
+    items.push(RexCommand { id: "layer.lower", title: "Lower Floating Layer" })
+    items.push(RexCommand { id: "layer.minimize", title: "Minimize Floating Layer" })
+    items.push(RexCommand { id: "layer.restore", title: "Restore Minimized Layer" })
+    items.push(RexCommand { id: "pane.close", title: "Close Pane", shortcut: "Super+W" })
+    items.push(RexCommand { id: "client.tab.close", title: "Close Tab", keywords: "close window", shortcut: "Super+Shift+W" })
+    items.push(RexCommand { id: "client.undo_close", title: "Undo Close", shortcut: "Super+Shift+T" })
+    for (dir, name) in [("left", "Left"), ("right", "Right"), ("up", "Up"), ("down", "Down")] {
+        items.push(RexCommand { id: "pane.focus.$dir", title: "Focus Pane $name", shortcut: "Super+Alt+$name" })
+        items.push(RexCommand { id: "pane.resize.$dir", title: "Move Divider $name", shortcut: "Super+Shift+$name" })
+    }
+}

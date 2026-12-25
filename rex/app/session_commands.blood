@@ -1,0 +1,96 @@
+/// Match the server's session order across clients. Always resolve the
+/// neighbor by ID from a fresh list on the attached host.
+namespace blood_rex
+
+priv fn close_session_command(w: Workspace) -> RexCommand {
+    RexCommand { title: "Close This Session", id: "session.close", close_target: close_scope(w, "session.close") }
+}
+
+priv fn group_command(group: str) -> RexCommand {
+    if group.is_empty() {
+        return RexCommand { title: "New Session Group", id: "group.new", prompt: "Group name (creates a Main session)" }
+    }
+    RexCommand { title: "New session in $group", id: "group.add", prompt: "Session name", detail: group.clone() }
+}
+
+priv fn session_tools(mut items: Vec<RexCommand>, w: Workspace) {
+    items.push(RexCommand { title: "Move Session Up", id: "session.move.up", keywords: "reorder" })
+    items.push(RexCommand { title: "Move Session Down", id: "session.move.down", keywords: "reorder" })
+    let session = close_session_command(w)
+    if !session.close_target.is_empty() { items.push(move session) }
+    if w.embedded { items.push(group_command("")) }
+    let layer = close_scope(w, "layer.close")
+    if !layer.is_empty() {
+        items.push(RexCommand { title: "Close Floating Layer", id: "layer.close", close_target: layer,
+            prompt: "Type close to end all panes in this layer. No undo" })
+    }
+}
+
+// Recheck both the identity and membership before a destructive operation.
+// Reject a stale confirmation if a peer moved the target into another layer
+// or opened a new pane while the user was typing.
+priv fn close_scope(w: Workspace, cmd: str) -> str {
+    if w.views.is_empty() || w.session_id.is_empty() || w.layout.windows.is_empty() { return "" }
+    let layer_id = ""
+    if cmd == "layer.close" {
+        let slot = selected_slot(w)
+        if slot == 0 || slot > w.layout.windows.len() { return "" }
+        layer_id = try { float_id(w.layout.windows[slot-1], active_block(w), false)? } catch {
+            RexError { .. } => return "",
+        }
+        if layer_id.is_empty() { return "" }
+    } else if cmd != "session.close" { return "" }
+    layout_scope(w.session_id, w.layout, layer_id)
+}
+
+priv fn layout_scope(session: str, layout: RexLayout, layer_id: str) -> str {
+    let ids = Vec.new<str>()
+    ids.push(session.clone())
+    for window in layout.windows {
+        for layer in window.layers {
+            if !layer_id.is_empty() && layer.id != layer_id { continue }
+            ids.push(window.id.clone())
+            ids.push(layer.id.clone())
+            for node in layer.nodes {
+                if !node.block.is_empty() { ids.push(node.block.clone()) }
+            }
+        }
+    }
+    std.json.encode(ids)
+}
+
+priv fn same_close_target(w: Workspace, item: RexCommand) -> bool {
+    if item.kind != .Local || (item.id != "session.close" && item.id != "layer.close") { return true }
+    !item.close_target.is_empty() && item.close_target == close_scope(w, item.id)
+}
+
+priv fn move_session(mut c: RexControl, up: bool)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let id = c.session.clone()
+    move_listed_session(mut c, id, up)?
+}
+
+priv fn move_listed_session(mut c: RexControl, session: str, earlier: bool)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let list = rex_sessions(mut c)?
+    let at = for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        if text_field(row, "session_id") == session { break i }
+    } else { fail pane_error("Session no longer available") }
+    if (earlier && at == 0) || (!earlier && at+1 == list.len()) {
+        fail pane_error("Already at the end of the list")
+    }
+    let before = if earlier { at-1 } else { at+2 }
+    let sid = quoted(session)
+    let fields = ""
+    if before < list.len() {
+        let .Some(row) = list.at_view(before) else { fail pane_error("Missing session") }
+        let id = text_field(row, "session_id")
+        if id.is_empty() { fail pane_error("Missing session ID") }
+        fields = ",\"before_session_id\":${quoted(id)}"
+    }
+    let _ = rpc(mut c, "session.move", "{\"session_id\":$sid$fields}")?
+    c.sessions_changed = true
+}

@@ -1,0 +1,253 @@
+namespace desktop
+
+priv fn desktop_shortcut(w: Workspace, code: u32, mods: u8) -> bool {
+    if w.way.dedicated { return false }
+    let base = mods & (255-terminal.MOD_SHIFT)
+    space_key(code, mods) || (code == ' ' && (base == terminal.MOD_SUPER || base == 32))
+}
+
+@derive(Copy, Eq)
+priv enum LaunchAction {
+    Browser, Rex, Settings, TimeZone, SelectZone, Mark, Capture, Size, Tabs, Sidebar, New,
+    Tool(blood_rex.TitleTool), Desktop, Back, Controls(Control), Radio(RadioOp), Cancel, Confirm, Info,
+}
+
+priv struct LaunchItem {
+    priv action: LaunchAction, priv name: str, priv detail: str = "", priv terms: str = "",
+}
+
+priv struct Launcher {
+    priv zones: bool = false,
+    priv control: Control = .None, priv confirm: RadioOp = .Idle, priv target: str = "",
+    priv subject: str = "", priv secured: bool = false, priv password: str = "",
+    priv open: bool = false, priv settings: bool = false, priv query: str = "",
+    priv selected: u64 = 0, priv first: u64 = 0, priv items: Vec<LaunchItem> = [],
+}
+
+priv fn launch_items(w: Workspace, settings: bool, query: str) -> Vec<LaunchItem> {
+    let all = Vec.new<LaunchItem>()
+    let attached = w.rex && !w.client.session().is_empty()
+    let tools = attached && w.client.has_tools() && !w.client.pane_modal() && !w.client.actions_open() && !w.client.renaming()
+    if !settings {
+        let profile = if !w.way.enabled { "Wayland off" } else if w.way.browser && w.way.front != 0 { "Open window" } else { "Space ${w.space}" }
+        all.push(LaunchItem { action: .Browser, name: "Ladybird", detail: profile, terms: "internet browser web" })
+        all.push(LaunchItem { action: .Rex, name: "Rex", detail: "Terminal", terms: "shell sessions" })
+        all.push(LaunchItem { action: .Settings, name: "Settings", detail: "Desktop", terms: "preferences" })
+        if w.rex && (!attached || tools) { all.push(LaunchItem { action: .New, name: "New session", detail: "⌘N" }) }
+        if tools {
+            all.push(LaunchItem { action: .Tool(.Group), name: "New session group", terms: "folder" })
+            all.push(LaunchItem { action: .Tool(.Block), name: "New block", detail: "Rex", terms: "terminal tab" })
+            all.push(LaunchItem { action: .Tool(.SplitRight), name: "Split pane right", detail: "⌘E", terms: "terminal" })
+            all.push(LaunchItem { action: .Tool(.SplitDown), name: "Split pane below", detail: "⌘Shift E", terms: "terminal down" })
+            all.push(LaunchItem { action: .Tool(.Palette), name: "Rex commands", detail: "⌘P", terms: "palette" })
+            all.push(LaunchItem { action: .Tool(.ClosePane), name: "Close pane", detail: "⌘W" })
+            all.push(LaunchItem { action: .Tool(.CloseTab), name: "Close tab", detail: "⌘Shift W", terms: "window" })
+            all.push(LaunchItem { action: .Tool(.CloseSession), name: "Close session", detail: "All tabs" })
+        }
+        all.push(LaunchItem { action: .Desktop, name: "Show desktop", detail: "⌘Shift Space" })
+    }
+    if settings || !query.is_empty() {
+        let current = if w.status.zone_name.is_empty() { "System" } else { w.status.zone_name.clone() }
+        all.push(LaunchItem { action: .TimeZone, name: "Time zone", detail: ui_zone_label(current), terms: "clock timezone date" })
+        all.push(LaunchItem { action: .Controls(.Wifi), name: "Wi-Fi", terms: "wifi wireless network internet" })
+        all.push(LaunchItem { action: .Controls(.Bluetooth), name: "Bluetooth", terms: "devices pair headphones" })
+        all.push(LaunchItem { action: .Controls(.Battery), name: "Battery", terms: "power charge energy health" })
+        if w.diagnostics.enabled {
+            all.push(LaunchItem { action: .Mark, name: "Mark issue in logs", detail: "Local only", terms: "slow lag freeze crash problem diagnostics" })
+        }
+        all.push(LaunchItem { action: .Size, name: if w.maximized { "Restore Rex window" } else { "Maximize Rex window" }, detail: "⌘Enter", terms: "size fullscreen" })
+        all.push(LaunchItem { action: .Tabs, name: if w.show_tabs { "Hide tab numbers" } else { "Show tab numbers" }, detail: "⌘0", terms: "tabs" })
+        if tools {
+            all.push(LaunchItem { action: .Sidebar, name: if w.client.sidebar_open() { "Hide Rex sidebar" } else { "Show Rex sidebar" }, detail: "⌘/" })
+        }
+    }
+    all.push(LaunchItem { action: .Capture, name: if w.capture == .Recording { "Stop recording" } else { "Screen capture" }, detail: "⌘Shift 5", terms: "screenshot record" })
+    if settings { all.push(LaunchItem { action: .Back, name: "Back to launcher", detail: "Esc" }) }
+    let needle = std.text.lower(query.trim())
+    if needle.is_empty() { return move all }
+    let result = Vec.new<LaunchItem>()
+    for item in move all {
+        if std.text.lower("${item.name} ${item.terms} ${item.detail}").contains(needle) { result.push(move item) }
+    }
+    result
+}
+
+priv fn ui_zone_label(name: str) -> str {
+    let parts = name.split("/")
+    let city = parts[parts.len()-1].replace("_", " ")
+    if city.len() > 14 { "Custom" } else { city }
+}
+
+priv fn zone_search(mut w: Workspace, query: str) {
+    let needle = std.text.lower(query.trim()).replace("_", " ")
+    let items = Vec.new<LaunchItem>()
+    // Keep the saved choice visible when opening the clock. An unfiltered
+    // Return should keep it, even if it is an alias absent from zone.tab.
+    let current = w.status.zone_name
+    if needle.is_empty() && !current.is_empty() {
+        items.push(LaunchItem { action: .SelectZone, name: current.replace("_", " "),
+            terms: current.clone(), detail: "Current" })
+    }
+    if "system default".contains(needle) {
+        items.push(LaunchItem { action: .SelectZone, name: "System default",
+            detail: if w.status.zone_name.is_empty() { "Current" } else { "" } })
+    }
+    for zone in w.status.zones {
+        if needle.is_empty() && zone == current { continue }
+        let name = zone.replace("_", " ")
+        if std.text.lower(name).contains(needle) || (zone == "America/Denver" && "mountain time".contains(needle)) {
+            items.push(LaunchItem { action: .SelectZone, name, terms: zone.clone(),
+                detail: if w.status.zone_name == zone { "Current" } else { "" } })
+        }
+    }
+    w.launcher = Launcher { open: true, zones: true, query: query.clone(), items: move items }
+    w.redraw = true
+}
+
+priv fn launch_search(mut w: Workspace, query: str, settings: bool) {
+    let items = launch_items(w, settings, query)
+    w.launcher = Launcher { open: true, settings, query: query.clone(), items: move items }
+    w.redraw = true
+}
+
+priv fn close_launcher(mut w: Workspace) {
+    if !w.launcher.open { return }
+    std.text.zeroize(mut w.launcher.password)
+    if w.launcher.control == .Bluetooth && !w.status.radios.code.is_empty() && w.status.radios.answer.is_none() {
+        w.status.radios.answer = .Some(false)
+    }
+    w.launcher = Launcher {}
+    if !w.home && !w.way.shown && w.way.focused { w.client.focus(true) }
+    w.redraw = true
+}
+
+priv fn toggle_launcher(mut w: Workspace) {
+    if w.launcher.open { close_launcher(mut w); return }
+    reset_pointer(mut w)
+    if w.way.shown { w.way.events.push(.ReleaseKeys) }
+    else if !w.home && w.way.focused { w.client.focus(false) }
+    launch_search(mut w, "", false)
+}
+
+priv fn launch_rex(mut w: Workspace) {
+    show_way(mut w, false)
+    if w.rex && w.client.session().is_empty() { open_picker(mut w) }
+    else if w.home { switch_view(mut w) }
+}
+
+priv fn launch_selected(mut w: Workspace) {
+    if w.launcher.selected >= w.launcher.items.len() { return }
+    if w.launcher.control != .None { control_select(mut w); return }
+    let action = w.launcher.items[w.launcher.selected].action
+    if action is .Controls(kind) { let settings = w.launcher.settings; show_controls(mut w, kind, settings); return }
+    if action == .Settings || action == .Back { launch_search(mut w, "", action == .Settings); return }
+    if action == .TimeZone { zone_search(mut w, ""); return }
+    if action == .SelectZone { w.status.requested_zone = .Some(w.launcher.items[w.launcher.selected].terms.clone()) }
+    close_launcher(mut w)
+    match action {
+        .Browser => {
+            if w.way.enabled { w.way.launch = true }
+            else { capture_notice(mut w, "Ladybird needs Wayland") }
+        },
+        .Capture => toggle_capture(mut w),
+        .Mark => mark_issue(mut w),
+        .Desktop => {
+            show_way(mut w, false)
+            if !w.home { switch_view(mut w) }
+            close_picker(mut w)
+        },
+        .New => {
+            show_way(mut w, false)
+            if w.client.session().is_empty() { w.target = .Some(SessionRequest { name: "", mode: .Start }) }
+            else { launch_rex(mut w); w.client.key('n', terminal.MOD_SUPER, terminal.KEY_PRESS, .None) }
+        },
+        .Size => { toggle_size(mut w); launch_rex(mut w) },
+        .Tabs => { w.show_tabs = !w.show_tabs; launch_rex(mut w) },
+        .Sidebar => { launch_rex(mut w); w.client.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None) },
+        .Rex => launch_rex(mut w),
+        .Tool(tool) => { launch_rex(mut w); w.client.title_command(tool) },
+        .Settings | .Back | .TimeZone | .SelectZone | .Controls(_) | .Radio(_) | .Cancel | .Confirm | .Info => (),
+    }
+}
+
+priv fn launch_rows(w: Workspace) -> u64 { std.num.clamp((w.rows-9)/2, 1u64, 8u64) }
+
+priv fn launch_bounds(w: Workspace) -> Bounds {
+    if w.launcher.control != .None { return control_bounds(w) }
+    let width = std.num.min(60u64, w.cols-4)*w.cell_width
+    let height = (6+2*launch_rows(w))*w.cell_height
+    box((w.width-width)/2, 2*w.cell_height+(w.height-height-2*w.cell_height)/3, width, height)
+}
+
+priv fn launch_hit(w: Workspace) -> Option<u64> {
+    let b = launch_bounds(w)
+    if !over_bounds(w, b) { return .None }
+    let row = (w.py.to_u64()-b.y)/w.cell_height
+    let start = control_start(w)
+    if row < start || row >= start+2*launch_rows(w) { return .None }
+    let index = w.launcher.first + (row-start)/2
+    if index < w.launcher.items.len() { .Some(index) } else { .None }
+}
+
+priv fn launch_move(mut w: Workspace, down: bool) {
+    let rows = launch_rows(w)
+    if down && w.launcher.selected+1 < w.launcher.items.len() { w.launcher.selected += 1 }
+    if !down && w.launcher.selected > 0 { w.launcher.selected -= 1 }
+    if w.launcher.selected < w.launcher.first { w.launcher.first = w.launcher.selected }
+    if w.launcher.selected >= w.launcher.first+rows { w.launcher.first = w.launcher.selected+1-rows }
+    w.redraw = true
+}
+
+priv fn launch_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
+    if kind == terminal.KEY_RELEASE { return }
+    if w.launcher.control != .None { control_key(mut w, code, mods, kind, shifted); return }
+    let settings = w.launcher.settings
+    if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS {
+        if w.launcher.zones { launch_search(mut w, "", true) }
+        else if settings { launch_search(mut w, "", false) } else { close_launcher(mut w) }
+    } else if code == terminal.KEY_ENTER && mods == 0 && kind == terminal.KEY_PRESS { launch_selected(mut w) }
+    else if code == terminal.KEY_UP || code == terminal.KEY_DOWN { launch_move(mut w, code == terminal.KEY_DOWN) }
+    else if blood_rex.edit_query(w.launcher.query, code, mods, shifted) is .Some(query) {
+        if w.launcher.zones { zone_search(mut w, query) } else { launch_search(mut w, query, settings) }
+    }
+}
+
+priv fn draw_launcher(mut c: Canvas, w: Workspace) needs { Display } {
+    if w.launcher.control != .None { draw_controls(mut c, w); return }
+    for p in mut c.pixels { p = mix(p, 0xff090812, 132) }
+    let b = launch_bounds(w)
+    let cw = c.cw
+    let ch = c.ch
+    let cols = b.w/cw
+    let left = b.x+2*cw
+    let panel = w.launcher
+    pill(mut c, b, ch, 0xff1c1928, 0xff60576f, std.num.max(1u64, cw/8))
+    let title = if panel.zones { "Time zone" } else if panel.settings { "Settings" } else { "Launcher" }
+    label(mut c, left, b.y+ch/2, title, SESSION_ACCENT, 1)
+    label(mut c, b.x+b.w-9*cw, b.y+ch/2, "Space ${w.space}", SESSION_MUTED, 0)
+    rounded(mut c, box(b.x+cw, b.y+ch*3/2, b.w-2*cw, ch*2), ch/2, 0xff100f19, 0xff100f19)
+    let query = panel.query
+    let length = std.text.char_count(query)
+    let skip = 0u64
+    if length > cols-7 { for i in 0..(length+7-cols) { skip += std.text.scalar_len(query.byte(skip)) } }
+    let value = if query.is_empty() {
+        if panel.zones { "Find a city or region" } else if panel.settings { "Find a setting" } else { "Search apps and commands" }
+    } else { query[skip..query.len()].clone() }
+    label(mut c, left+cw, b.y+2*ch, value, if query.is_empty() { 0xff958da7 } else { SESSION_INK }, 0)
+    rect(mut c, left+(1+std.num.min(length, cols-7))*cw-1, b.y+2*ch, 2, ch, SESSION_ACCENT)
+    if panel.items.is_empty() { label(mut c, left, b.y+5*ch, "No matches", SESSION_MUTED, 0) }
+    let rows = launch_rows(w)
+    for i in panel.first..std.num.min(panel.first+rows, panel.items.len()) {
+        let item = panel.items[i]
+        let y = b.y+(4+2*(i-panel.first))*ch
+        let active = i == panel.selected
+        if active { rounded(mut c, box(b.x+cw, y, b.w-2*cw, 2*ch), ch/2, 0xff49374f, 0xff403049) }
+        let n = std.text.char_count(item.detail)
+        interface_label(mut c, w, left+cw, y+ch/2, cols-7-n, item.name, SESSION_INK, active)
+        label(mut c, b.x+b.w-(3+n)*cw, y+ch/2, item.detail, if active { SESSION_ACCENT } else { SESSION_MUTED }, 0)
+    }
+    let count = panel.items.len()
+    let footer = b.y+b.h-3*ch/2
+    label(mut c, left, footer, "↑↓ Select   Enter Open   Esc", SESSION_MUTED, 0)
+    if count > rows && cols >= 40 { label(mut c, b.x+b.w-7*cw, footer, "${panel.selected+1}/$count", SESSION_MUTED, 0) }
+}

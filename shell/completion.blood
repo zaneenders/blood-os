@@ -1,0 +1,183 @@
+namespace blood_shell
+
+// Keep the chosen suffix separate from the input until the next editing key.
+// Cycling then costs no directory reads and leaves the original undo stack intact.
+priv struct Menu {
+    priv names: Vec<str> = [],
+    priv base: u64 = 0,
+    priv quote: u8 = 0,
+    priv variable: bool = false,
+    priv selected: Option<u64> = .None,
+    priv preview: str = "",
+}
+
+priv fn escape_suffix(suffix: str, quote: u8) -> str {
+    let result: str = ""
+    for cp in suffix.chars() {
+        if quote == 39 && cp == 39 { result.push("'\\''"); continue }
+        let special = cp == '$' || cp == '\\' || cp == '"'
+        let bare = cp == ' ' || cp == 39 || cp == '#' || cp == '~' || cp == '|' || cp == '<' ||
+            cp == '>' || cp == '&' || cp == ';' || cp == '(' || cp == ')' || cp == 96
+        if (quote != 39 && special) || (quote == 0 && bare) { result.push("\\") }
+        std.text.push_char(mut result, cp)
+    }
+    result
+}
+
+priv fn collect_files(mut names: Vec<str>, dir: str, base: str, commands: bool, directories: bool, path_search: bool)
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let entries = std.os.list_dir(dir) ?? return
+    for entry in entries {
+        let name = entry.name
+        if !name.starts_with(base) || (name.starts_with(".") && !base.starts_with(".")) { continue }
+        if terminal.has_term_hazard(name) { continue }
+        let directory = entry.kind == .Dir
+        if commands || entry.kind == .Symlink || entry.kind == .Other {
+            let info: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dir/$name"))?)
+            } catch { std.sys.IoError { .. } => .None }
+            if info is .Some(st) {
+                directory = st.kind == .Dir
+                if commands && !directory && (st.kind != .File || (st.mode & 0o111) == 0) { continue }
+            } else if commands { continue }
+        }
+        if directory {
+            if !path_search { names.push("$name/") }
+        } else if !directories { names.push(name.clone()) }
+    }
+}
+
+// A small first-argument vocabulary keeps completion independent of running
+// commands or loading third-party completion scripts from the working tree.
+priv fn subcommands(program: str) -> Vec<str> {
+    match program {
+        "blood" => ["bench", "build", "check", "guide", "lint", "map", "new", "pkg", "profile", "run", "show", "test", "toolchain"],
+        "rex" => ["actions", "api", "app", "block", "capture", "client", "completion", "config", "cp", "do", "events",
+            "focus", "forward", "hosts", "keymap", "kill", "list", "login-server", "ls", "move", "new", "open",
+            "resize", "run", "send", "send-key", "server", "session", "split", "swap", "terminfo", "wait", "whoami", "window", "zoom"],
+        "git" => ["add", "am", "apply", "archive", "bisect", "blame", "branch", "checkout", "cherry-pick", "clean",
+            "clone", "commit", "config", "describe", "diff", "fetch", "grep", "help", "init", "log", "merge", "mv",
+            "pull", "push", "rebase", "reflog", "remote", "reset", "restore", "revert", "rm", "show", "stash", "status",
+            "submodule", "switch", "tag", "worktree"],
+        _ => [],
+    }
+}
+
+priv fn matches_for(text: str, env: std.sys.EnvMap, status: u8) -> Menu needs { std.os.Libc, std.sys.Fs } {
+    let tokens = words(text)
+    let word = tokens[tokens.len()-1]
+    if word.comment || word.dangling { return Menu {} }
+    if word.variable is .Some(at) {
+        let prefix = text[at..text.len()]
+        if prefix.is_empty() || valid_name(prefix) {
+            let menu = Menu { variable: true, base: prefix.len() }
+            for entry in env.entries_bytes() {
+                let key = entry.key.to_str() ?? continue
+                if key.starts_with(prefix) && valid_name(key) { menu.names.push(key.clone()) }
+            }
+            return move menu
+        }
+    }
+    let quote = word.quote
+    let path: str = ""
+    if word.start < text.len() {
+        let end = if quote == 39 { "'" } else if quote == '"' { "\"" } else { "" }
+        let stages = parse("_ ${text[word.start..text.len()]}$end", env, status) ?? return Menu {}
+        if stages.len() != 1 || stages[0].args.len() != 2 { return Menu {} }
+        path = stages[0].args[1].clone()
+    }
+    let split = if std.bytes.rfind(path, "/") is .Some(at) { at + 1 } else { 0u64 }
+    let base = path[split..path.len()]
+    let menu = Menu { quote, base: base.len() }
+    let program = if word.first_arg_of is .Some((a, b)) { text[a..b].clone() } else { "" }
+    if word.command && split == 0 {
+        for name in ["cd", "exit", "export", "help", "run", "unset"] {
+            if name.starts_with(base) { menu.names.push(name.clone()) }
+        }
+        for dir in (env.get("PATH") ?? "/usr/bin:/bin").split(":") {
+            collect_files(mut menu.names, if dir.is_empty() { "." } else { dir }, base, true, false, true)
+        }
+    } else {
+        if split == 0 {
+            for name in subcommands(program) {
+                if name.starts_with(base) { menu.names.push(name.clone()) }
+            }
+            if !menu.names.is_empty() { return move menu }
+        }
+        let dir = if split == 0 { "." } else { path[0..split].clone() }
+        collect_files(mut menu.names, dir, base, word.command, program == "cd", false)
+    }
+    move menu
+}
+
+priv fn finish_word(menu: Menu, index: u64, at_end: bool) -> str {
+    let name = menu.names[index]
+    let suffix = escape_suffix(name[menu.base..name.len()], menu.quote)
+    if at_end && !menu.variable && !name.ends_with("/") {
+        if menu.quote == 39 { suffix.push("'") } else if menu.quote == '"' { suffix.push("\"") }
+        suffix.push(" ")
+    }
+    suffix
+}
+
+priv fn cycle(mut menu: Menu, backward: bool, at_end: bool) {
+    let count = menu.names.len()
+    let index = if menu.selected is .Some(i) {
+        if backward { (i + count - 1) % count } else { (i + 1) % count }
+    } else if backward { count - 1 } else { 0u64 }
+    menu.selected = .Some(index)
+    menu.preview = finish_word(menu, index, at_end)
+}
+
+priv fn complete(mut e: Editor, env: std.sys.EnvMap, status: u8, backward: bool) needs { std.os.Libc, std.sys.Fs } {
+    let text = e.line.text()
+    let caret = e.line.caret()
+    let at_end = caret == text.len()
+    if !e.menu.names.is_empty() { cycle(mut e.menu, backward, at_end); return }
+    let menu = matches_for(text[0..caret], env, status)
+    if menu.names.is_empty() { return }
+    menu.names.sort()
+    menu.names.dedup()
+    if menu.names.len() == 1 {
+        let _ = e.line.insert(finish_word(menu, 0, at_end))
+        return
+    }
+    let first = menu.names[0]
+    let last = menu.names[menu.names.len()-1]
+    let n = menu.base
+    while n < first.len() && n < last.len() && first.byte(n) == last.byte(n) { n += 1 }
+    n = first.floor_char_boundary(n)
+    if backward { cycle(mut menu, true, at_end) }
+    else if n > menu.base {
+        let _ = e.line.insert(escape_suffix(first[menu.base..n], menu.quote))
+        return
+    }
+    e.menu = move menu
+}
+
+// Show one bounded row, rotating the selected item into view even for a
+// PATH with thousands of commands. Only trusted style codes reach the tty.
+priv fn menu_row(menu: Menu, columns: u64, color: bool) -> str {
+    let count = menu.names.len()
+    if count == 0 || columns < 2 { return "" }
+    let index = menu.selected ?? 0u64
+    let label = if menu.selected.is_some() { "[${index+1}/$count] " } else { "[$count] " }
+    let row = ui.tokens.fit(label, columns-1, .Right)
+    let remaining = columns-1 - ui.tokens.str_width_with(row, .Unicode)
+    for offset in 0..count {
+        if remaining == 0 { break }
+        let name = menu.names[(index + offset) % count]
+        let selected = offset == 0 && menu.selected.is_some()
+        let shown = ui.tokens.fit(name, remaining, .Right)
+        let style = if !color { "" } else if selected { "\x1b[7m" }
+            else if name.ends_with("/") { "\x1b[1;34m" } else { "\x1b[36m" }
+        row.push("$style$shown")
+        if color { row.push(RESET) }
+        let used = ui.tokens.str_width_with(shown, .Unicode)
+        if remaining <= used + 2 || offset + 1 == count { break }
+        remaining -= used + 2
+        row.push("  ")
+    }
+    row
+}

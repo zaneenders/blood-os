@@ -1,0 +1,90 @@
+namespace desktop
+
+priv extern service TestPam {
+    fn start(service: std.ffi.CStr, name: std.ffi.CStr, conv: Conversation, config: std.ffi.CStr,
+        mut handle: u64) -> i32 = "pam_start_confdir";
+    fn prompt(handle: u64, style: i32, mut response: u64, format: std.ffi.CStr,
+        ...label: std.ffi.CStr) -> i32 = "pam_prompt";
+}
+
+test "Linux-PAM calls the native conversation once through its C ABI" {
+    provide { TestPam, Login, Pam, std.Unsafe, std.mem.Arena, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("conversation")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        std.sys.write_text("$path/fixture", "auth required pam_deny.so\n")?
+        let t = Transaction { data: Login.alloc(1, std.mem.size_of<Challenge>()) }
+        defer end_transaction(mut t)
+        let conv = Conversation { callback: Pam.callback(), context: t.data }
+        assert TestPam.start(c"fixture", c"alex", conv, std.ffi.CStr.from_str(path)?, mut t.handle) == 0
+        let buf = Login.alloc(1, 512)
+        let _ = Pam.copy(buf, b"synthetic")
+        std.ffi.MutPtr.from_raw<Challenge>(t.data).write(Challenge { answer: buf })
+        let out = 0u64
+        assert TestPam.prompt(t.handle, 1, mut out, c"%s", c"Password: ") == 0
+        assert out != 0 && Login.same(out, c"synthetic") == 0
+        Login.free(out)
+        out = 0
+        assert TestPam.prompt(t.handle, 1, mut out, c"%s", c"Password: ") == PAM_CONV_ERR
+        assert out == 0
+    }
+}
+
+test "PAM receives a single response only to its password prompt" {
+    provide { Login, Pam, std.Unsafe } {
+        let t = Transaction { data: Login.alloc(1, std.mem.size_of<Challenge>()) }
+        defer end_transaction(mut t)
+        let state = std.ffi.MutPtr.from_raw<Challenge>(t.data)
+        let info = Login.alloc(1, std.mem.size_of<Message>())
+        let query = Login.alloc(1, std.mem.size_of<Message>())
+        let list = Login.alloc(2, 8)
+        let out = Login.alloc(1, 8)
+        defer Login.free(info)
+        defer Login.free(query)
+        defer Login.free(list)
+        defer Login.free(out)
+        let response = std.ffi.Ptr.from_raw<u64>(out)
+        let messages = std.ffi.MutPtr.from_raw<u64>(list)
+        messages.write_at(0, info)
+        messages.write_at(1, query)
+        std.ffi.MutPtr.from_raw<Message>(info).write(Message { style: 4, text: c"Welcome".as_ptr() })
+        let question = std.ffi.MutPtr.from_raw<Message>(query)
+        let answer = Login.alloc(1, 512)
+        state.write(Challenge { answer })
+        question.write(Message { style: 1, text: c"Password: ".as_ptr() })
+        assert login_message(2, list, out, t.data) == 0
+        let block = response.read()
+        assert block != 0
+        defer Login.free(block)
+        let replies = std.ffi.Ptr.from_raw<Response>(block)
+        assert replies.read_at(0).text == 0 && replies.read_at(1).text == answer
+        assert state.read().answer == 0
+        Login.free(answer)
+        assert login_message(2, list, out, t.data) == PAM_CONV_ERR && response.read() == 0
+        state.write(Challenge { answer: Login.alloc(1, 512) })
+        for style in [1i32, 2i32, 7i32] {
+            question.write(Message { style, text: c"One-time code: ".as_ptr() })
+            assert login_message(2, list, out, t.data) == PAM_CONV_ERR && response.read() == 0
+            assert state.read().unsupported == 1 && state.read().answer != 0
+        }
+        question.write(Message { style: 1, text: c"Password: ".as_ptr() })
+        messages.write_at(0, query)
+        assert login_message(2, list, out, t.data) == PAM_CONV_ERR && response.read() == 0
+        assert login_message(33, list, out, t.data) == PAM_CONV_ERR
+        assert login_message(0, 0, 0, 0) == PAM_CONV_ERR
+    }
+}
+
+test "invalid accounts discard the entry before starting PAM and cannot open sessions" {
+    provide { PrivateInput, Pam, Login, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.ProcSys, AccountSys } {
+        let t = Transaction {}
+        for user in ["", "-f", "root", "a\nb", "a/b", "two words", "."] {
+            let field = [0u8; 512]
+            field[0] = 'x'
+            assert authenticate(mut t, user, mut field) is .Console
+            assert t.handle == 0 && !t.authenticated && field[0] == 0
+        }
+        assert !start_session(mut t, "alex")
+        assert !on_tty1()
+    }
+}

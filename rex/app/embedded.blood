@@ -1,0 +1,333 @@
+/// The compositor owns the console, frame pacing and window decorations.
+/// Its Rex surface shares the full-screen client's VT, streams and renderer.
+namespace blood_rex
+
+@derive(Copy, Eq)
+pub enum SessionMode { Resolve, Open, Pick, Create, Start }
+
+@derive(Eq)
+pub struct Session {
+    pub id: str,
+    pub label: str,
+    pub suffix: str,
+}
+
+pub struct Client {
+    priv state: Workspace,
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv struct Attachment {
+    priv control: RexControl,
+    priv streams: Vec<RexStream>,
+    priv directory: Vec<DirectoryJob>,
+}
+
+/// Keep linear resources out of the desktop's copyable input and layout state.
+/// There is at most one active attachment. A failed switch preserves it.
+pub struct Transport {
+    priv display_env: Vec<(str, str)> = [],
+    priv shell: str,
+    priv opts: RexOptions,
+    priv links: Vec<Attachment>,
+    priv shells: Vec<pty.Pty>,
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv pending: bool = false,
+}
+
+pub fn Transport.new(socket: str, cwd: str) -> Transport needs { std.sys.Env, std.sys.Fs } {
+    let root = if cwd.is_empty() { std.sys.home_dir() ?? "/" } else { cwd.clone() }
+    let opts = RexOptions { path: rex_path(socket), cwd: root, inside: std.sys.Env.var("REX_BLOCK") ?? "",
+        include_home: socket.is_empty() }
+    let shell = if socket.is_empty() { preferred_shell() } else { "" }
+    Transport { shell, opts, links: Vec.new_linear<Attachment>(), shells: Vec.new_linear<pty.Pty>() }
+}
+
+/// Only newly created local shells get the enclosing desktop's socket.
+pub fn Transport.wayland_display(mut t: Transport, path: str, xkb: str) {
+    t.display_env = [("WAYLAND_DISPLAY", path.clone()), ("XDG_SESSION_TYPE", "wayland")]
+    if !xkb.is_empty() { t.display_env.push(("XKB_CONFIG_ROOT", xkb.clone())) }
+}
+
+/// Set once on a new local transport, after any display setup.
+pub fn Transport.local_clipboard(mut t: Transport, path: str) {
+    if !path.is_empty() { t.display_env.push(("BLOOD_OS_CLIPBOARD", path.clone())) }
+}
+
+priv fn close_attachment(move link: Attachment) needs { std.os.Libc, std.sys.Random, std.sys.Process } {
+    let Attachment { control, streams, directory } = move link
+    stop_directory(move directory)
+    close_streams(move streams)
+    close_control(move control)
+}
+
+pub fn Transport.close(move t: Transport)
+    needs { std.os.Libc, std.sys.Random, std.sys.Process, pty.PtySys }
+{
+    let Transport { links, shells, .. } = move t
+    for link in move links { close_attachment(move link) }
+    close_shells(move shells)
+}
+
+pub fn Transport.sessions(t: Transport) -> Vec<Session>
+    needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
+{
+    // Listing from the desktop never attaches to a session or starts a shell.
+    let c = connect_control(t.opts.path)?
+    defer close_control(move c)
+    local_sessions(rex_sessions(mut c)?)
+}
+
+priv fn local_sessions(data: std.json.Value, newest_first: bool = true) -> Vec<Session> {
+    let labels = Map.new<str, u64>()
+    let result = Vec.new<Session>()
+    for i in 0..data.len() {
+        let .Some(row) = data.at_view(if newest_first { data.len() - 1 - i } else { i }) else { continue }
+        let id = text_field(row, "session_id")
+        if id.is_empty() { continue }
+        let label = session_label(text_field(row, "label"), true)
+        let suffix = ""
+        if labels.get_cloned(label) is .Some(prior) {
+            result[prior].suffix = session_suffix(result[prior].id)
+            suffix = session_suffix(id)
+        } else { labels.insert(label.clone(), result.len()) }
+        result.push(Session { id, label, suffix })
+    }
+    result
+}
+
+priv fn embedded_grid(cols: u64, rows: u64, cw: u64, ch: u64) -> Workspace {
+    Workspace { cols, rows, cell_width: cw, cell_height: ch, embedded: true, bar: false, native_keys: true }
+}
+
+pub fn Client.new(cols: u64, rows: u64, cw: u64, ch: u64) -> Client {
+    let state = embedded_grid(cols, rows, cw, ch)
+    add_view(mut state, 1)
+    Client { state: move state }
+}
+
+// The desktop glyph cache survives session changes.
+pub fn Client.cell_height(c: Client) -> u64 { c.state.cell_height }
+
+pub fn Client.set_interface_font(mut c: Client, move letters: Vec<Letter>) {
+    if letters.len() == 3*LETTERS || letters.is_empty() {
+        c.state.graphics.canvas.letters = move letters
+        c.state.redraw = true
+    }
+}
+
+pub fn Client.reset(mut c: Client) {
+    let next = Client.new(c.cols(), c.rows(), c.state.cell_width, c.state.cell_height)
+    std.mem.swap(mut c.state.graphics.canvas.letters, mut next.state.graphics.canvas.letters)
+    c = move next
+}
+
+pub fn Transport.detach(mut t: Transport) needs { std.os.Libc, std.sys.Random, std.sys.Process } {
+    t.pending = false
+    let link = t.links.pop() ?? { return }
+    close_attachment(move link)
+}
+
+priv fn flush_attachment(mut link: Attachment, mut w: Workspace, cwd: str)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if link.control.disconnected || w.panes.empty { return }
+    if link.streams.len() < w.views.len() {
+        sync_rex(mut link.control, mut w, mut link.streams, cwd)?
+    }
+    drain_rex(mut link.control, mut w, link.streams.len())?
+}
+
+pub fn Transport.attach(mut t: Transport, mut client: Client, selection: str, mode: SessionMode)
+    needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
+{
+    let opts = RexOptions { path: t.opts.path.clone(), cwd: t.opts.cwd.clone(), inside: t.opts.inside.clone(),
+        selection: selection.clone(), create: mode == .Create || mode == .Start, exact: mode == .Open || mode == .Pick }
+    if !t.links.is_empty() { flush_attachment(mut t.links[0], mut client.state, opts.cwd)? }
+    let next = connect_app(opts.path)?
+    errdefer close_control(move next)
+    let data = Vec.new_linear<RexStream>()
+    errdefer close_streams(move data)
+    let w = client.state
+    let screen = embedded_grid(w.cols, w.rows, w.cell_width, w.cell_height)
+    screen.shell = t.shell.clone()
+    screen.display_env = t.display_env.clone()
+    // Give the first shell the correct PTY size before it draws its prompt.
+    if mode == .Start || mode == .Pick { screen.sidebar = local_sidebar(true) }
+    begin_session(mut next, mut screen, opts)?
+    sync_rex(mut next, mut screen, mut data, opts.cwd)?
+    // Commit only after all new blocks have an initial screen.
+    t.detach()
+    std.mem.swap(mut client.state.graphics.canvas.letters, mut screen.graphics.canvas.letters)
+    client.state = move screen
+    t.links.push_linear(Attachment { control: move next, streams: move data, directory: Vec.new_linear<DirectoryJob>() })
+}
+
+pub fn Client.session(c: Client) -> str { c.state.session_id.clone() }
+pub fn Client.previewing_remote(c: Client) -> bool { previewing(c.state) }
+pub fn Client.label(c: Client) -> str {
+    if previewing(c.state) { preview_title(c.state.sidebar) } else { remote_title(c.state, c.state.session_label) }
+}
+pub fn Client.tab(c: Client, slot: u64) -> Option<(bool, bool)> { bar_tab(c.state, slot) }
+pub fn Client.tab_range(c: Client, capacity: u64) -> (u64, u64) { tab_range(c.state, capacity) }
+pub fn Client.tab_cells(c: Client) -> u64 { tab_cells(c.state) }
+pub fn Client.free_tab(c: Client) -> u64 { new_slot(c.state) }
+pub fn Client.can_add_tab(c: Client) -> bool { c.state.sidebar.host.is_empty() && !selecting_session(c.state.sidebar) }
+pub fn Client.select_tab(mut c: Client, slot: u64) {
+    if c.state.done || selecting_session(c.state.sidebar) || remote_blocked(c.state) ||
+        actions_open(c.state) || c.state.actions.waiting || c.pane_modal() || c.renaming() { return }
+    if c.state.sidebar.host.is_empty() {
+        choose(mut c.state, slot)
+        focus_terminal(mut c.state)
+    } else { browse_slot(mut c.state, slot) }
+}
+
+pub fn Client.done(c: Client) -> bool { c.state.done }
+pub fn Client.sidebar_open(c: Client) -> bool { c.state.sidebar.open }
+pub fn Client.sidebar_width(c: Client) -> u64 { sidebar_cols(c.state) }
+
+pub fn Client.search_focused(c: Client) -> bool { searching(c.state) }
+pub fn Client.renaming(c: Client) -> bool { !c.state.sidebar.rename.id.is_empty() }
+
+pub fn Client.search_sessions(mut c: Client) {
+    if !c.state.done && !selecting_session(c.state.sidebar) && !remote_blocked(c.state) &&
+        !actions_open(c.state) && !c.state.actions.waiting && !c.pane_modal() { focus_search(mut c.state) }
+}
+
+// The desktop already sent focus-out when it hid the terminal. Returning
+// through search must not send it twice or briefly refocus the shell.
+pub fn Client.resume_sidebar(mut c: Client, search: bool) {
+    if !c.state.sidebar.open { toggle_sidebar(mut c.state) }
+    c.state.sidebar.typing = false
+    if search { focus_search(mut c.state); return }
+    if !c.state.sidebar.host.is_empty() { sidebar_back(mut c.state); return }
+    set_query(mut c.state, "")
+    focus_terminal(mut c.state)
+}
+
+pub fn Client.sidebar_error(mut c: Client, message: str) {
+    focus_search(mut c.state)
+    c.state.sidebar.message = message.clone()
+    c.state.sidebar.next_update = 0
+}
+
+pub fn Client.cols(c: Client) -> u64 { c.state.cols }
+pub fn Client.rows(c: Client) -> u64 { c.state.rows }
+pub fn Client.line(c: Client, row: u64) -> str {
+    if c.state.views.is_empty() || row >= c.state.views[c.state.active].term.rows() { return "" }
+    c.state.views[c.state.active].term.row_text(row)
+}
+pub fn Client.cursor_row(c: Client) -> u64 { c.state.views[c.state.active].term.cursor().row }
+pub fn Transport.active(t: Transport) -> bool { !t.links.is_empty() || !t.shells.is_empty() }
+
+pub fn Client.key(mut c: Client, code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin = KeyOrigin {}) {
+    if !c.state.done { handle_key(mut c.state, code, mods, kind, shifted, origin) }
+}
+
+pub fn Client.paste(mut c: Client, text: str) {
+    if !c.state.done { handle_paste(mut c.state, text) }
+}
+
+pub fn Client.focus(mut c: Client, focused: bool) {
+    if previewing(c.state) {
+        c.state.sidebar.preview.suspended = !focused
+        if focused { c.state.sidebar.preview.next_frame = 0 }
+        return
+    }
+    if !c.state.done && !sidebar_focused(c.state) { focus_event(mut c.state.views[c.state.active], focused) }
+}
+
+pub fn Client.mouse(mut c: Client, kind: u8, button: u8, x: u64, y: u64, mods: u8) {
+    if c.state.done { return }
+    let cw = c.state.cell_width
+    let ch = c.state.cell_height
+    mouse_at(mut c.state, kind, button, x / cw, y / ch, mods, x % cw, y % ch)
+}
+
+pub fn Client.resize(mut c: Client, cols: u64, rows: u64) {
+    screen_size(mut c.state, cols, rows)
+}
+
+pub fn Client.render(mut c: Client, now: u64) -> bool needs { Glyphs } {
+    if c.state.done { return false }
+    update_program_hint(mut c.state, now)
+    if !paint(mut c.state, mut c.out, now) { return false }
+    render_embedded(mut c.state, mut c.out)
+    true
+}
+
+pub fn Client.frame_pixels(c: Client) -> view Vec<u32> { c.state.graphics.canvas.pixels }
+
+pub fn Client.blit(c: Client, mut pixels: Vec<u32>, stride: u64, left: u64, top: u64) {
+    let canvas = c.state.graphics.canvas
+    if left + canvas.width > stride || (top + canvas.height)*stride > pixels.len() { return }
+    for row in 0..canvas.height {
+        pixels.items.copy_from_slice((top + row)*stride + left, canvas.pixels.view_of(), row*canvas.width, canvas.width)
+    }
+}
+
+pub fn Transport.step(mut t: Transport, mut c: Client, now: u64)
+    needs { std.os.Libc, std.sys.Random, std.sys.Process, pty.PtySys, std.sys.Env,
+        std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    if t.links.is_empty() {
+        if c.state.shell != t.shell { c.state.shell = t.shell.clone() }
+        if c.state.display_env.is_empty() && !t.display_env.is_empty() { c.state.display_env = t.display_env.clone() }
+        if !sync_windows(mut c.state, mut t.shells, "") { fail rex_error("Could not open a shell.") }
+        service_windows(mut c.state, mut t.shells, mut t.scratch, now)
+        return
+    }
+    t.pending = step_attached(mut t.links[0], mut c, t.opts, now)?
+}
+
+priv fn step_attached(mut link: Attachment, mut c: Client, opts: RexOptions, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Random, std.sys.Process,
+        std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    let pending = false
+    if !c.state.done {
+        if c.state.sidebar.activity_view {
+            let wall = std.sys.Clock.wall().ns
+            if wall/10_000_000_000 != c.state.sidebar.wall/10_000_000_000 { c.state.status_dirty = true }
+            c.state.sidebar.wall = wall
+        }
+        pending = rex_turn(mut link.control, mut c.state, mut link.streams, mut link.directory, opts, now)
+    }
+    if c.state.detach_requested { flush_attachment(mut link, mut c.state, opts.cwd)? }
+    pending
+}
+
+pub fn Transport.wait(t: Transport, c: Client, pointer: i32, keyboard: bool) needs { std.os.Libc } {
+    t.wait_with(c, pointer, keyboard, [], 0)
+}
+
+/// Allow the embedding desktop to include additional sockets and a frame
+/// deadline in the same wait as the terminal. Reserve one slot for input.
+pub fn Transport.wait_with(t: Transport, c: Client, pointer: i32, keyboard: bool,
+    extra: [std.os.PollFd], deadline: u64) needs { std.os.Libc }
+{
+    let fds = std.os.poll_batch(if keyboard { 0 } else { -1 }, std.os.POLLIN)
+    let n = 1u64
+    if !t.links.is_empty() {
+        n = rex_poll(t.links[0].control, t.links[0].streams, mut fds, c.state.active)
+    } else {
+        for i in 0..t.shells.len() {
+            let fd = t.shells[i].wait_handle().as_raw_fd() ?? -1
+            let events = if c.state.views[i].tx.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT }
+            fds.items[n] = std.os.PollFd { fd, events, revents: 0 }
+            n += 1
+        }
+    }
+    let now = std.perf.now_ns()
+    let limit = if pointer >= 0 { 15u64 } else { 16u64 }
+    let due = deadline
+    for fd in extra {
+        if n >= limit {
+            if due == 0 || due > now+12000000 { due = now+12000000 }
+            break
+        }
+        fds.items[n] = fd
+        n += 1
+    }
+    wait_ready(c.state, mut fds, n, due, now, pointer, t.pending)
+}

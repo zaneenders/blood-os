@@ -1,0 +1,207 @@
+/// Keep the actual compositor, console guard and PTYs. In a temporary build
+/// redirect VT requests and scanout to the test fixtures.
+namespace desktop
+
+priv fn checked(cmd: std.sys.Command) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stdout)
+        std.sys.Stdio.eprintln(result.stderr)
+        fail std.sys.io(.Invalid, cmd.program)
+    }
+}
+
+priv fn prepare_simulator(home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let dest = "$home/compositor"
+    let copy = std.sys.command("cp")
+    copy.args = ["-R", "compositor", "graphics", "login", "rex", "linuxvt", "shell", "wayland", "workspace.blood", "pkg", home.clone()]
+    checked(copy)?
+    let keys = std.sys.command("loadkeys")
+    keys.args = ["-b", "defkeymap"]
+    keys.stdout = .File { path: "$home/layout" }
+    checked(keys)?
+    let tests = "rex/tests"
+    let _ = std.sys.Fs.copy_file("platform/desktop/virtual_display.blood", "$dest/virtual_display.blood")?
+    for file in ["virtual_console.blood", "virtual_pointer.blood"] {
+        let source = std.sys.Fs.read_text("$tests/fixtures/$file")?
+        let text = source.replace("namespace blood_rex", "namespace desktop")
+            .replace("w.pointer.x", "w.px").replace("w.pointer.y", "w.py")
+        std.sys.write_text("$dest/$file", text)?
+    }
+    let main = std.sys.Fs.read_text("$dest/main.blood")?
+    let client = main.replace("LinuxPointer, KeyboardDriver, NativeScreen", "VirtualPointer, KeyboardDriver, VirtualScreen")
+    // A simulated console has no physical radios. Keep status deterministic
+    // for its pixel-for-pixel screenshot and isolate it from the system bus.
+    let simulated = client.replace("radio_turn(mut radios, mut w, rendered)",
+        "radio_turn(mut radios, mut w, rendered, \"./mock-radio\", false)")
+    if client == main || simulated == client { fail std.sys.io(.Invalid, "console fixture") }
+    std.sys.write_text("$dest/main.blood", simulated)?
+    for file in ["keyboard.blood", "package.blood"] {
+        let path = "$home/linuxvt/input/$file"
+        let source = std.sys.Fs.read_text(path)?
+        let fixture = source.replace("\"ioctl\"", "\"blood_rex_console_test_ioctl\"")
+        if source == fixture { fail std.sys.io(.Invalid, path) }
+        std.sys.write_text(path, fixture)?
+    }
+}
+
+priv fn build_simulator(home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    prepare_simulator(home)?
+    let build = std.sys.command("blood")
+    build.args = ["build", "--dev", "desktop.main", "-o", "simulator"]
+    build.cwd = home.clone()
+    build.timeout_ns = 120_000_000_000
+    checked(build)?
+}
+
+priv fn wait_path(path: str) needs { std.sys.Fs, std.sys.SleepSys } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 6_000_000_000
+    while !std.sys.Fs.exists(path)? {
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, path) }
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+}
+
+priv fn exercise_console(home: str, failure: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.SleepSys, std.os.Libc, std.sys.ProcSys, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, image.Error }
+{
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut pipe, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+    let reader = std.os.from_raw(pipe.read)
+    let writer = std.os.from_raw(pipe.write)
+    defer std.os.close_quiet(move reader)
+    defer std.os.close_quiet(move writer)
+    let _ = std.os.Libc.fcntl(pipe.read, std.os.F_SETFD, 0)?
+    let user = std.sys.Env.var("HOME") ?? ""
+    let fd = pipe.read
+    let env: Vec<(str, str)> = [("HOME", home.clone()), ("TERM", "linux"), ("LANG", "C.UTF-8"),
+        ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("XDG_RUNTIME_DIR", home.clone()),
+        ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+        // Exercise the CPU fallback even on machines with a working GPU.
+        ("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null"),
+        ("BLOOD_REX_TEST_POINTER", "$fd"), ("BLOOD_OS_TEST_DISPLAY_FAILURE", failure.clone())]
+    std.sys.Fs.write_atomic("$home/mode", b"\x03\x00\x00\x00")?
+    std.sys.write_text("$home/.bashrc", "PS1='ready> '\nmark() { printf 'ok' > typed; }\nprintenv WAYLAND_DISPLAY XDG_SESSION_TYPE > display\nprintf 'ready' > ready\n")?
+    let job = pty.Pty.spawn("$home/simulator", ["--standalone"],
+        pty.SpawnOptions { env: .Clear(move env), cwd: home.clone() })?
+    defer { let _ = pty.Pty.kill_and_close(move job) }
+    let display = "$home/blood-${job.process_id().raw()}"
+    if failure.is_empty() {
+        wait_path("$home/frame.rgb")?
+        assert std.sys.Fs.exists(display)?
+        assert !std.sys.Fs.exists("$home/ready")?
+        assert std.sys.Fs.read("$home/mode")?[0] == 2
+        let first = std.sys.Fs.read("$home/frame.rgb")?
+        let cw = std.bytes.load_u32_le(first.view_of(), 0).to_u64()
+        let ch = std.bytes.load_u32_le(first.view_of(), 4).to_u64()
+        assert first.len() == 8 + 80 * cw * 24 * ch * 4
+        // The CPU sky starts at row zero behind the two-row desktop bar.
+        let sky = std.bytes.load_u32_le(first.view_of(), 8 + 2 * ch * 80 * cw * 4)
+        assert sky == mix(0xff211831, 0xffb53a52, 42)
+        // Command+Shift+5 on an idle desktop, including a held-key repeat, then Enter.
+        job.write_all(b"\x7d\x2a\x06\x06\x86\xaa\xfd\x1c\x9c")?
+        let until = std.perf.now_ns() + 4_000_000_000
+        while std.bytes.eq(first, std.sys.Fs.read("$home/frame.rgb")?) {
+            if std.perf.now_ns() >= until { fail std.sys.io(.TimedOut, "screenshot notice") }
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        let dir = "$home/Pictures/Screenshots"
+        let files = std.sys.Fs.list(dir)?
+        assert files.len() == 1 && files[0].name.ends_with(".png")
+        let bytes = std.sys.Fs.read("$dir/${files[0].name}")?
+        let shot = image.png_decode(bytes.view_of(), image.Caps {}, .Libpng)?
+        assert shot.w.to_u64() == 80 * cw && shot.h.to_u64() == 24 * ch
+        for i in 0..(80 * cw * 24 * ch) {
+            let at = 8 + i * 4
+            assert shot.pixels[i * 4] == first[at + 2] && shot.pixels[i * 4 + 1] == first[at + 1] &&
+                shot.pixels[i * 4 + 2] == first[at] && shot.pixels[i * 4 + 3] == 255
+        }
+        // Command+Shift+5 then R. Pointer-only changes must reach the movie
+        // even with no terminal and no desktop redraw.
+        job.write_all(b"\x7d\x2a\x06\x86\xaa\xfd\x13\x93")?
+        let videos = "$home/Videos/Recordings"
+        wait_path(videos)?
+        let limit = std.perf.now_ns() + 6_000_000_000
+        let clip = ""
+        loop {
+            let entries = std.sys.Fs.list(videos)?
+            if entries.len() == 1 {
+                assert entries[0].name.ends_with(".mov")
+                clip = "$videos/${entries[0].name}"
+                if std.sys.Fs.read(clip)?.len() > 36 { break }
+            }
+            if std.perf.now_ns() >= limit { fail std.sys.io(.TimedOut, "recording start") }
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        let initial = std.sys.Fs.read(clip)?.len()
+        let _ = std.os.Libc.write(pipe.write, b"X\x08Y\x08")?
+        while std.sys.Fs.read(clip)?.len() <= initial {
+            if std.perf.now_ns() >= limit { fail std.sys.io(.TimedOut, "recorded pointer") }
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        job.write_all(b"\x7d\x2a\x06\x86\xaa\xfd")?
+        while std.bytes.load_u64_be(std.sys.Fs.read(clip)?.view_of(), 28) == 0 {
+            if std.perf.now_ns() >= limit { fail std.sys.io(.TimedOut, "recording stop") }
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        // Enter starts the first application only after the desktop appeared.
+        job.write_all(b"\x1c\x9c")?
+        wait_path("$home/ready")?
+        assert std.sys.Fs.read_text("$home/display")? == "$display\nwayland\n"
+        let _ = std.os.Libc.write(pipe.write, b"X\x03Y\x04")?
+        let deadline = std.perf.now_ns() + 4_000_000_000
+        let at = 8 + ((4 * ch + ch / 2) * 80 * cw + 3 * cw + ch / 4) * 4
+        loop {
+            let next = std.sys.Fs.read("$home/frame.rgb")?
+            // A fully covered sample in the shared Rex pointer's light fill.
+            if std.bytes.load_u32_le(next.view_of(), at) == 0xfff9fcff { break }
+            if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "pointer") }
+            let _ = std.sys.SleepSys.usleep(20000)
+        }
+        // Hide Rex, type an ignored X, then restore the same shell.
+        job.write_all(b"\x7d\x39\xb9\xfd\x2d\xad\x7d\x39\xb9\xfd")?
+        // Caps+U clears an unwanted X in the shell. Releasing Caps leaves
+        // M A R K lowercase, then Caps+Alt+Escape exits the desktop.
+        job.write_all(b"\x2d\xad\x3a\x16\x96\xba")?
+        job.write_all(b"\x32\xb2\x1e\x9e\x13\x93\x25\xa5\x1c\x9c")?
+        wait_path("$home/typed")?
+        job.write_all(b"\x3a\x38\x01")?
+    }
+    let deadline = std.perf.now_ns() + 6_000_000_000
+    while job.try_wait() is .None {
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "exit") }
+        let _ = std.sys.SleepSys.usleep(5000)
+    }
+    let expected = if failure.is_empty() { 0u32 } else { 1u32 }
+    assert job.try_wait() == .Some(pty.ExitStatus.Exited(expected))
+    assert !std.sys.Fs.exists(display)?
+    assert std.sys.Fs.read("$home/mode")?[0] == 3
+    let tty = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(job.wait_handle().as_raw_fd() ?? -1, 0x5401, mut tty)?
+    assert (tty.load_u32_le(12) & 11) == 11
+}
+
+test "simulated console restores the keyboard on startup failures and after live Blood Rex" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.os.Libc,
+        std.sys.ProcSys, std.sys.SleepSys, pty.PtySys } {
+        let dir = std.test.TempDir.new_in("/tmp", "console")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        try {
+            build_simulator(home)?
+            for stage in ["open", "start", ""] { exercise_console(home, stage)? }
+            if std.sys.Env.var("BLOOD_TEST_LADYBIRD") == .Some("1") { exercise_wayland_console(home)? }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Simulated VT failed at $path ($kind)")
+                fail std.sys.io(kind, path)
+            },
+            _ => ?,
+        }
+    }
+}

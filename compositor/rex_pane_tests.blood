@@ -1,0 +1,86 @@
+namespace desktop
+
+test "desktop title buttons split, zoom and open the palette without sending actions to the terminal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            let temp = std.test.TempDir.new_in("/tmp", "title-tools")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let home = temp.path()
+            let socket = "$home/rex.sock"
+            let server = private_server(home, socket)?
+            defer stop_server(move server)
+            let w = sample()
+            assert !show_pane_tools(w)
+            let t = blood_rex.Transport.new(socket, home)
+            defer blood_rex.Transport.close(move t)
+            t.attach(mut w.client, "terminal", .Create)?
+            expect(mut w, mut t, "blood-os >")?
+            assert show_pane_tools(w)
+            let right = title_right(w)
+            let y = w.frame.y + w.cell_height
+            let u = w.cell_width
+            let close = right - (w.client.tab_cells()+2)*u
+            click_at(mut w, close, y)
+            assert w.client.input_prompt() == .Pane && w.drag is .None
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert !w.client.pane_modal()
+            for i in 0..2u64 {
+                click_at(mut w, right + (i*4 + 2)*u, y)
+                assert w.client.pane_modal() && w.drag is .None
+                expect(mut w, mut t, "blood-os >")?
+                assert !w.client.pane_modal() && w.client.tab(2) is .None
+            }
+            click_at(mut w, right + 10*u, y)
+            assert w.client.pane_modal()
+            expect(mut w, mut t, "blood-os >")?
+            click_at(mut w, right + 14*u, y)
+            assert w.client.actions_open() && !w.client.pane_modal()
+            click_at(mut w, right + 2*u, y)
+            assert w.client.actions_open() && !w.client.pane_modal()
+            desktop_paste(mut w, "rename window")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            desktop_paste(mut w, "Build α")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert !w.client.actions_open() && w.client.pane_modal()
+            expect(mut w, mut t, "blood-os >")?
+            assert w.client.label() == "terminal" && w.client.window_caption() == "Build α"
+            assert w.client.take_input().is_empty()
+            handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            desktop_paste(mut w, "group")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert w.client.actions_open()
+            desktop_paste(mut w, "Build")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            expect(mut w, mut t, "blood-os >")?
+            assert w.client.label() == "Build / Main" && w.client.sidebar_open()
+            let area = client_bounds(w)
+            let x = area.x+(w.client.cols()-6)*u
+            let ch = w.cell_height
+            click_at(mut w, x, area.y+3*ch)
+            assert w.client.actions_open()
+            desktop_paste(mut w, "Tests")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            expect(mut w, mut t, "blood-os >")?
+            assert w.client.label() == "Build / Tests" && t.sessions()?.len() == 3
+            // The toolbar plus opens the block picker. The plus on a
+            // session header creates a terminal in that specific session.
+            let add = rail_button(w, .Add)
+            click_at(mut w, add.x+add.w/2, add.y+ch)
+            assert w.client.actions_open()
+            desktop_paste(mut w, "terminal tab")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            expect(mut w, mut t, "blood-os >")?
+            assert w.client.tab(2) == .Some((true, false))
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            click_at(mut w, x+3*u, area.y+11*ch)
+            assert w.client.input_prompt() == .Pane && !w.client.actions_open()
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert !w.client.actions_open() && t.sessions()?.len() == 3
+            w.frame.w = 70*u
+            assert !show_pane_tools(w)
+        }
+    }
+}

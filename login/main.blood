@@ -1,0 +1,117 @@
+/// Blood Login owns presentation and the authenticated session handoff.
+/// Both tty1 modes use the system's login PAM policy.
+namespace blood_login
+
+priv const HELP: str = """
+blood-login --preview     Display the text fallback without reading any input
+blood-login --session     Enter Blood Rex from an authenticated tty1 login
+blood-login --desktop     Enter the Blood desktop from an authenticated tty1 login
+blood-login --graphical   Set up graphical tty1 sign-in from the workspace
+blood-login --text        Restore the previous tty1 sign-in on next login
+blood-login --install     Install the tty1 welcome screen and enable tty2 recovery
+blood-login --remove      Remove only the Blood tty1 system configuration
+blood-login --status      Check the installed tty1 configuration
+"""
+
+/// Only literal ASCII and Linux VT color sequences. Keep the cursor at
+/// column one so that agetty and login can both draw their own prompts.
+priv fn welcome() -> str {
+    let red = "\x1b[1;31m"
+    let white = "\x1b[1;37m"
+    let dim = "\x1b[0;37m"
+    let reset = "\x1b[0m"
+    let out = "\x1b[0m\x1b[2J\x1b[H\x1b[?25h\n\n"
+    out.push("    $red        ##$reset\n")
+    out.push("    $red    ##  ##    $white")
+    out.push("Blood OS$reset\n")
+    out.push("    $red##  ##  ##    $dim")
+    out.push("Console 01$reset\n")
+    out.push("    $red    ##  ##$reset\n")
+    out.push("    $red        ##$reset\n\n")
+    out.push("    $white")
+    out.push("Sign in$reset\n")
+    out.push("    $dim")
+    out.push("Blood Rex  /  Full screen     Alt+F2  /  Recovery$reset\n\n")
+    out
+}
+
+priv fn client_args(path: str, server: bool) -> Vec<str> {
+    let argv: Vec<str> = [path.clone()]
+    if !server { argv.push("--standalone") }
+    argv
+}
+
+priv fn session(desktop: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, std.sys.ProcSys }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed }
+{
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) ||
+        std.sys.Fs.read_link("/proc/self/fd/0")? != "/dev/tty1" ||
+        std.sys.Fs.read_link("/proc/self/fd/1")? != "/dev/tty1" {
+        std.sys.Stdio.eprintln("Blood Login starts sessions only on tty1.")
+        return 2
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { return 2 }
+    // A graphical login skips the interactive Bash profile. Both clients
+    // look up the Rex CLI on PATH for remote hosts.
+    let bin = "$home/.local/bin"
+    let old = std.sys.Env.var("PATH") ?? "/usr/bin"
+    let env = std.sys.EnvMap.set(std.sys.Env.snapshot(), "PATH", "$bin:$old")?
+    let path = if desktop { "$bin/blood-os" } else { "$bin/blood-rex" }
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("Blood is not installed for this account. Opening the console.")
+        std.sys.exec_replace("/usr/bin/bash", ["/usr/bin/bash", "-l"], env)?
+        return 1
+    }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    // Match Blood Rex when PAM omits XDG_RUNTIME_DIR on a tty login.
+    if runtime.is_empty() {
+        let uid = std.os.current_euid() ?? 0u32
+        if uid != 0 { runtime = "/run/user/$uid" }
+    }
+    let server = false
+    if runtime.starts_with("/") {
+        // pam_systemd can return while the per-user socket unit is starting.
+        for i in 0..40u64 {
+            if std.sys.Fs.exists("$runtime/rex/server.sock")? { server = true; break }
+            let _ = std.sys.SleepSys.usleep(50_000)
+        }
+    }
+    std.sys.exec_replace(path, client_args(path, server), env)?
+    1
+}
+
+priv fn run() -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, std.sys.ProcSys, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed }
+{
+    let args = std.os.args()
+    if args.len() == 1 {
+        if args[0] == "--session" || args[0] == "--desktop" { return session(args[0] == "--desktop")? }
+        if args[0] == "--graphical" { return graphical()? }
+        if args[0] == "--text" { return text_login()? }
+        if args[0] == "--preview" {
+            std.sys.Stdio.write_out(welcome())?
+            std.sys.Stdio.write_out("login:  [preview only]\n")?
+            return 0
+        }
+        if args[0] == "--install" { return install()? }
+        if args[0] == "--remove" { return remove_config()? }
+        if args[0] == "--status" { return status()? }
+        if args[0] == "--help" { std.sys.Stdio.eprintln(HELP); return 0 }
+    }
+    std.sys.Stdio.eprintln(HELP)
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.sys.ProcSys } {
+        try { run()? } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("Blood Login failed at $path ($kind)"); 1u8 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("Could not start the session (errno $code)"); 1u8 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid configuration text"); 1u8 },
+        }
+    }
+}

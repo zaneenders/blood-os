@@ -1,0 +1,78 @@
+/// Supply glyphs to the in-memory Rex surface. The desktop owns the font
+/// and any display resources for the lifetime of the render pass.
+namespace desktop
+
+priv layer RexGlyphs: blood_rex.Glyphs needs { linuxvt.Console } {
+    fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32) {
+        linuxvt.Console.glyph(mut pixels, stride, x, y, cp, fg, style)
+    }
+    fn symbol(mut pixels: [u32], stride: u64, ch: u64, x: u64, y: u64, width: u64, cp: u32, fg: u32) {
+        linuxvt.draw_symbol(mut pixels, stride, ch, x, y, width, cp, fg)
+    }
+}
+
+priv fn render_client(mut client: blood_rex.Client, now: u64) -> bool needs { linuxvt.Console } {
+    provide { RexGlyphs } { client.render(now) }
+}
+
+priv fn load_interface_font(mut client: blood_rex.Client)
+    needs { std.sys.Env, linuxvt.Fonts, std.Unsafe, std.mem.Arena }
+{
+    let cache = rail_letters(client.cell_height()*4/5)
+    client.set_interface_font(move cache)
+}
+
+/// Rasterize printable ASCII once. No native pointers are stored in Rex.
+priv fn letter_cache(path: std.ffi.CStr, height: u64) -> Vec<blood_rex.Letter> needs { linuxvt.Fonts, std.Unsafe } {
+    let .Some(f) = linuxvt.Typeface.open(path, false) else { return [] }
+    defer linuxvt.Typeface.close(move f)
+    let cache = Vec.with_capacity<blood_rex.Letter>(3 * blood_rex.LETTERS)
+    let main = std.num.clamp(height * 11 / 12, 8u64, 40u64)
+    for style in 0..3u64 {
+        let size = if style == 2 { main - main / 7 } else { main }
+        if !f.style(size, if style == 1 { 640 } else { 490 }) { return [] }
+        for cp in 32..127u64 {
+            let .Some(g) = f.render(cp) else { return [] }
+            if g.advance_x <= 0 || g.advance_x > 8192 || g.rows > 128 || g.width > 128 ||
+                g.left < -128 || g.left > 128 || g.top < -128 || g.top > 128 { return [] }
+            let glyph = blood_rex.Letter { advance: (g.advance_x.to_u64() + 32) / 64 }
+            if g.rows != 0 && g.width != 0 {
+                let baseline = ((size * 35 + 50) / 100).to_i32()
+                for row in 0..g.rows.to_u64() {
+                    for col in 0..g.width.to_u64() {
+                        let alpha = g.alpha(col, row)
+                        if alpha == 0 { continue }
+                        glyph.dots.push(blood_rex.LetterPixel {
+                            x: g.left + col.to_i32(), y: baseline - g.top + row.to_i32(), alpha,
+                        })
+                    }
+                }
+            }
+            cache.push(move glyph)
+        }
+    }
+    cache
+}
+
+priv fn rail_letters(height: u64) -> Vec<blood_rex.Letter>
+    needs { std.sys.Env, std.Unsafe, std.mem.Arena, linuxvt.Fonts }
+{
+    let local = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if local.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.starts_with("/") { local = "$home/.local/share" }
+    }
+    if local.starts_with("/") {
+        let path = "$local/blood-rex/Figtree.ttf"
+        let name = std.ffi.CStr.from_str(path) ?? c""
+        let cache = letter_cache(name, height)
+        if !cache.is_empty() { return cache }
+    }
+    letter_cache(c"/usr/local/lib/blood-login/Figtree.ttf", height)
+}
+
+test "an unavailable Rex interface font selects the terminal fallback" {
+    provide { linuxvt.Fonts, std.Unsafe } {
+        assert letter_cache(c"/dev/null", 24).is_empty()
+    }
+}

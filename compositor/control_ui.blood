@@ -1,0 +1,196 @@
+/// Shared geometry for menu hit testing, keyboard selection and painting.
+namespace desktop
+
+priv const CONTROL_ON: u32 = 0xff83e3c5
+priv const CONTROL_DIM: u32 = 0xff88839a
+
+priv fn tray_button(w: Workspace, kind: Control) -> Bounds {
+    let cw = w.cell_width
+    let ch = w.cell_height
+    let x = w.width-std.num.min(ch, 2*cw)-w.status.clock.len()*cw
+    let battery = if w.status.battery.is_some() { 11*cw } else { 0u64 }
+    x -= battery
+    if kind == .Battery { return box(x, 0, battery, 2*ch) }
+    // Compact layouts retain all controls in Settings and the launcher.
+    let width = if w.cols < 52 || w.way.dedicated { 0u64 } else { 4*cw }
+    if kind == .Wifi { x -= width }
+    else { x -= 2*width }
+    box(x, 0, width, 2*ch)
+}
+
+priv fn tray_hit(w: Workspace) -> Control {
+    if w.way.dedicated || w.capture == .Toolbar || w.py.to_u64() >= w.cell_height*2 { return .None }
+    for kind in [Control.Wifi, Control.Bluetooth, Control.Battery] {
+        if over_bounds(w, tray_button(w, kind)) { return kind }
+    }
+    .None
+}
+
+priv fn control_bounds(w: Workspace) -> Bounds {
+    let cw = w.cell_width
+    let ch = w.cell_height
+    let width = std.num.min(43u64, w.cols-2)*cw
+    let rows = std.num.min(launch_rows(w), w.launcher.items.len())
+    let h = (control_start(w)+2*rows+2)*ch
+    box(w.width-width-cw, 2*ch+ch/3, width, h)
+}
+
+priv fn control_start(w: Workspace) -> u64 { if w.launcher.secured { 6 } else { 4 } }
+
+// Sample at 4x coverage so the Wi-Fi rings and Bluetooth rune remain
+// legible on the plain console font and at fractional cell sizes.
+priv fn radio_shape(kind: Control, x: f64, y: f64) -> u64 {
+    let dx = x-8.0
+    if kind == .Bluetooth {
+        let dy = std.f64.abs(y-8.0)
+        if dy <= 7.3 && std.f64.abs(dx) < 0.83 { return 1 }
+        if dx >= 0.0 && dx <= 4.94 && std.f64.abs(dy+dx*0.78-7.0) < 1.0 { return 1 }
+        if std.f64.abs(dx) <= 4.94 && std.f64.abs(dy-std.f64.abs(dx)*0.78) < 1.0 { return 1 }
+        return 0
+    }
+    let dy = 13.0-y
+    let r2 = dx*dx+dy*dy
+    if r2 < 2.4 { return 1 }
+    if std.f64.abs(dx) > dy*1.12 { return 0 }
+    if r2 >= 11.0 && r2 <= 26.0 { return 2 }
+    if r2 >= 42.0 && r2 <= 68.0 { return 3 }
+    if r2 >= 90.0 && r2 <= 127.0 { return 4 }
+    0
+}
+
+priv fn radio_icon(mut c: Canvas, kind: Control, x: u64, y: u64, size: u64, levels: u64, color: u32) {
+    if size == 0 || x+size > c.width || y+size > c.height { return }
+    let scale = 4.0/size.to_f64()
+    for row in 0..size {
+        for col in 0..size {
+            let dim = 0u32
+            let bright = 0u32
+            for a in 0..4u64 {
+                for b in 0..4u64 {
+                    let sx = ((col*4+a).to_f64()+0.5)*scale
+                    let sy = ((row*4+b).to_f64()+0.5)*scale
+                    let part = radio_shape(kind, sx, sy)
+                    if levels == 0 && sx > 1.3 && sx < 14.7 && std.f64.abs(sx-sy) < 1.0 { dim += 16 }
+                    else if part != 0 {
+                        if levels >= part { bright += 16 } else { dim += 16 }
+                    }
+                }
+            }
+            let i = (y+row)*c.width+x+col
+            if dim != 0 { c.pixels[i] = mix(c.pixels[i], CONTROL_DIM, dim) }
+            if bright != 0 { c.pixels[i] = mix(c.pixels[i], color, bright) }
+        }
+    }
+}
+
+priv fn wifi_levels(state: Wifi) -> u64 {
+    if !state.powered { return 0 }
+    for ap in state.networks {
+        if ap.active { return if ap.signal >= 70 { 4 } else if ap.signal >= 40 { 3 } else { 2 } }
+    }
+    1
+}
+
+priv fn tray(mut c: Canvas, w: Workspace) {
+    let hover = tray_hit(w)
+    let size = std.num.min(c.ch, c.cw*2)
+    for kind in [Control.Bluetooth, Control.Wifi, Control.Battery] {
+        let b = tray_button(w, kind)
+        if b.w == 0 { continue }
+        let active = w.launcher.control == kind
+        if active || hover == kind {
+            let fill = if active { 0xff4e354du32 } else { 0xff393649u32 }
+            let gap = if kind == .Battery { c.cw } else { 0u64 }
+            rounded(mut c, box(b.x, c.ch/4, b.w-gap, 3*c.ch/2), c.ch/3, fill, fill)
+        }
+        if kind == .Battery { continue }
+        let blue = w.status.radios.blue
+        let known = if kind == .Wifi { w.status.radios.wifi.known } else { blue.known }
+        let linked = !blue.devices.is_empty() && blue.devices[0].connected
+        let levels = if !known { 4u64 } else if kind == .Wifi { wifi_levels(w.status.radios.wifi) } else if blue.powered { 1u64 } else { 0u64 }
+        let color = if !known { CONTROL_DIM } else if kind == .Bluetooth && linked { CONTROL_ON } else { BAR_FG }
+        radio_icon(mut c, kind, b.x+(b.w-size)/2, c.ch-size/2, size, levels, color)
+    }
+}
+
+priv fn control_switch(mut c: Canvas, x: u64, y: u64, on: bool) {
+    let width = 4*c.cw
+    let h = std.num.min(c.ch, width/2)
+    let color = if on { CONTROL_ON } else { 0xff696177u32 }
+    let pad = std.num.max(1u64, h/8)
+    let knob = h-2*pad
+    rounded(mut c, box(x, y, width, h), h/2, color, color)
+    let left = if on { x+width-h+pad } else { x+pad }
+    let ink = if on { 0xff123835u32 } else { BAR_FG }
+    rounded(mut c, box(left, y+pad, knob, knob), knob/2, ink, ink)
+}
+
+priv fn draw_controls(mut c: Canvas, w: Workspace) needs { Display } {
+    let b = control_bounds(w)
+    let panel = w.launcher
+    let kind = panel.control
+    let cw = c.cw
+    let ch = c.ch
+    let cols = b.w/cw
+    let edge = std.num.max(1u64, cw/8)
+    let left = b.x+2*cw
+    let right = b.x+b.w-2*cw
+    pill(mut c, b, ch, 0xff201d2b, 0xff62586e, edge)
+    let pair = kind == .Bluetooth && !w.status.radios.code.is_empty()
+    let title = if pair { "Confirm pairing" } else if panel.confirm != .Idle { confirm_action(panel.confirm) } else { control_title(kind) }
+    interface_label(mut c, w, left, b.y+3*ch/4, cols-14, title, SESSION_INK, true)
+    if pair { label(mut c, right-6*cw, b.y+3*ch/4, w.status.radios.code, CONTROL_ON, 1) }
+    else if kind == .Battery && w.status.battery is .Some(battery) {
+        let percent = "${battery.percent}%"
+        label(mut c, right-percent.len()*cw, b.y+3*ch/4, percent, if battery.percent > 15 { CONTROL_ON } else { SESSION_ACCENT }, 1)
+    } else if kind == .Wifi || kind == .Bluetooth {
+        let size = std.num.min(2*cw, ch)
+        radio_icon(mut c, kind, right-size, b.y+3*ch/4, size, 4, SESSION_ACCENT)
+    }
+    interface_label(mut c, w, left, b.y+2*ch, cols-4, control_detail(w), 0xffc2bbd1, false)
+    if panel.secured {
+        let y = b.y+ch*7/2
+        rounded(mut c, box(left, y, b.w-4*cw, 2*ch), ch/2, 0xff12111c, 0xff12111c)
+        if panel.password.is_empty() {
+            interface_label(mut c, w, left+cw, y+ch/2, cols-6, "Password or Enter for saved key", SESSION_MUTED, false)
+        }
+        let n = std.num.min(cols-7, std.text.char_count(panel.password))
+        for i in 0..n {
+            let dot = std.num.max(2u64, cw/2)
+            rounded(mut c, box(left+(1+i)*cw, y+ch-dot/2, dot, dot), dot/2, BAR_FG, BAR_FG)
+        }
+        rect(mut c, left+(1+n)*cw-edge, y+ch/2, edge, ch, SESSION_ACCENT)
+    } else if kind == .Battery && w.status.battery is .Some(battery) {
+        let h = std.num.max(3u64, ch/4)
+        let ink = if battery.percent <= 15 && !battery.charging { SESSION_ACCENT } else { CONTROL_ON }
+        rounded(mut c, box(left, b.y+ch*13/4, right-left, h), h/2, 0xff464053, 0xff464053)
+        rounded(mut c, box(left, b.y+ch*13/4, (right-left)*battery.percent/100, h), h/2, ink, ink)
+    } else { rect(mut c, left, b.y+ch*7/2, right-left, edge, 0xff40394d) }
+    let rows = launch_rows(w)
+    let start = control_start(w)
+    for i in panel.first..std.num.min(panel.first+rows, panel.items.len()) {
+        let item = panel.items[i]
+        let y = b.y+(start+2*(i-panel.first))*ch
+        let active = i == panel.selected && item.action != .Info
+        if active { rounded(mut c, box(b.x+cw, y, b.w-2*cw, 2*ch), ch/2, 0xff49374f, 0xff403049) }
+        let toggle = item.action == .Radio(.WifiOn) || item.action == .Radio(.WifiOff) ||
+            item.action == .Radio(.BlueOn) || item.action == .Radio(.BlueOff)
+        let count = if toggle { 4u64 } else { std.text.char_count(item.detail) }
+        interface_label(mut c, w, left, y+ch/2, cols-5-count, item.name, SESSION_INK, active)
+        if toggle {
+            control_switch(mut c, right-4*cw, y+ch/2, item.action == .Radio(.WifiOff) || item.action == .Radio(.BlueOff))
+        } else {
+            let ink = if item.detail.starts_with("Connected") { CONTROL_ON } else if active { SESSION_ACCENT } else { 0xffafa7c2 }
+            label(mut c, right-count*cw, y+ch/2, item.detail, ink, 0)
+        }
+    }
+    let footer = b.y+b.h-3*ch/2
+    let hint = if kind == .Battery { if panel.items.len() > rows { "↑↓  Scroll    Esc  Close" } else { "Esc  Close" } }
+        else if panel.confirm != .Idle || pair { "Enter  Confirm    Esc  Cancel" }
+        else { "↑↓  Select    Enter    Esc" }
+    label(mut c, left, footer, hint, SESSION_MUTED, 0)
+    if panel.items.len() > rows {
+        let count = "${panel.selected+1}/${panel.items.len()}"
+        label(mut c, right-count.len()*cw, footer, count, SESSION_MUTED, 0)
+    }
+}

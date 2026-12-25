@@ -1,0 +1,32 @@
+namespace graphics
+
+test "reject invalid dimensions before accessing a device" {
+    provide { Gpu, std.os.Libc, std.mem.Arena } {
+        let pixels = [0xdeadbeefu32; 1]
+        for width in [0u64, 2u64, 16385u64, 0xffffffffffffffffu64] {
+            let rejected = try {
+                let _ = render_rgba(width, 1, "", mut pixels)?
+                false
+            } catch { Error.InvalidSize => true, _ => ? }
+            assert rejected && pixels[0] == 0xdeadbeef
+        }
+    }
+}
+
+test "a shader failure releases its context before the next readback" {
+    provide { Gpu, std.os.Libc, std.mem.Arena } {
+        let pixels = [0u32; 1]
+        let rejected = try {
+            let _ = render_rgba(1, 1, "invalid shader", mut pixels)?
+            false
+        } catch {
+            Error.Unavailable => return,
+            Error.Shader(message) => message.contains("Compilation failed"),
+            _ => ?,
+        }
+        assert rejected
+        let shader = "#version 300 es\nprecision highp float; out vec4 c; void main(){c=vec4(1,0,0,1);}"
+        let _ = render_rgba(1, 1, shader, mut pixels)?
+        assert pixels[0] == 0xff0000ff
+    }
+}

@@ -1,0 +1,46 @@
+/// Draw proportional text directly into the compositor's XRGB surface.
+namespace desktop
+
+priv fn open_font(preview: bool) -> Option<linuxvt.Typeface> needs { linuxvt.Fonts, std.Unsafe } {
+    let path = if preview { c"login/assets/Figtree.ttf" } else { c"/usr/local/lib/blood-login/Figtree.ttf" }
+    // Register in this process only. The shared KMS adapter also asks
+    // Fontconfig for cell metrics on machines with no system-wide fonts.
+    linuxvt.Typeface.open(path, true)
+}
+
+priv fn measure(f: linuxvt.Typeface, text: str) -> u64 needs { linuxvt.Fonts, std.Unsafe } {
+    let advance = 0u64
+    for cp in text.chars() { advance += f.advance(cp.to_u64()) }
+    advance
+}
+
+priv fn type_line(mut c: Canvas, mut f: linuxvt.Typeface, box: Bounds, text: str, size: u64, weight: u64,
+    color: u32, centered: bool) needs { linuxvt.Fonts, std.Unsafe }
+{
+    if !f.style(size, weight) { return }
+    let x = box.x
+    if centered {
+        let width = measure(f, text)
+        if width < box.w { x += (box.w - width) / 2 }
+    }
+    let baseline = (box.y + box.h / 2 + (size * 35 + 50) / 100).to_i64()
+    let stop = std.num.min(box.x + box.w, c.width)
+    for cp in text.chars() {
+        if x >= stop { break }
+        let .Some(g) = f.render(cp.to_u64()) else { break }
+        if g.advance_x < 0 { continue }
+        let next = x + (g.advance_x.to_u64() + 32) / 64
+        if next > stop { break }
+        for j in 0..g.rows.to_u64() {
+            let y = baseline - g.top.to_i64() + j.to_i64()
+            if y < 0 || y >= c.height.to_i64() { continue }
+            for i in 0..g.width.to_u64() {
+                let dx = x.to_i64() + g.left.to_i64() + i.to_i64()
+                if dx < box.x.to_i64() || dx >= stop.to_i64() { continue }
+                let at = y.to_u64() * c.width + dx.to_u64()
+                c.pixels[at] = mix(c.pixels[at], color, g.alpha(i, j).to_u32())
+            }
+        }
+        x = next
+    }
+}

@@ -1,0 +1,241 @@
+namespace blood_rex
+
+test "Rex captions remove only Codex progress prefixes and shorten shell paths" {
+    let title = std.json.Value.parse(r#"{"title":"⠴ Fix parser | café","owner":{"name":"codex"}}"#)?
+    assert terminal_caption(title, false) == Caption { title: "Fix parser | café", codex: true }
+    let plain = std.json.Value.parse(r#"{"title":"⠴ Read notes"}"#)?
+    assert terminal_caption(plain, false).title == "⠴ Read notes"
+    assert terminal_caption(plain, true).title == "Read notes"
+    let shell = std.json.Value.parse(r#"{"title":"user@machine:~/src","owner":{"name":"bash"}}"#)?
+    assert terminal_caption(shell, false) == Caption { title: "bash ~/src" }
+    assert terminal_caption(.Null, true).title == "Codex"
+    assert terminal_caption(.Null, false).title == "Terminal"
+    let status = std.json.Value.parse(r#"{"records":[{"effective_app":"codex","state":"working"}]}"#)?
+    assert reports_codex(status)
+}
+
+test "an event only invalidates the reporting block and a removed session leaves no cached state" {
+    let cache = ActivityCache {}
+    cache.sessions.insert("s", ["a", "b"])
+    cache.blocks.insert("a", .Working)
+    cache.blocks.insert("b", .Done)
+    cache.captions.insert("a", Caption { title: "Previous" })
+    let _ = cache.codex.insert("a")
+    let title = std.json.Value.parse(r#"{"event":{"type":"block_event","payload":{"name":"title_changed","block_id":"a","payload":{"title":"⠧ New title"}}}}"#)?
+    activity_event(mut cache, "session_event", "s", title)
+    assert cache.captions.get_cloned("a") == .Some(Caption { title: "New title", codex: true })
+    let change = std.json.Value.parse(r#"{"event":{"type":"block_event","payload":{"name":"program_status_changed","block_id":"a","payload":{"reason":"clear"}}}}"#)?
+    activity_event(mut cache, "session_event", "s", change)
+    assert !cache.blocks.contains("a") && cache.blocks.get_cloned("b") == .Some(.Done)
+    assert !cache.captions.contains("a") && !cache.codex.contains("a")
+    assert cache.sessions.contains("s")
+    cache.blocks.insert("a", .Working)
+    let removed = std.json.Value.parse(r#"{"event":{"type":"block_event","payload":{"name":"program_status_removed","block_id":"a"}}}"#)?
+    activity_event(mut cache, "session_event", "s", removed)
+    assert !cache.blocks.contains("a") && cache.blocks.contains("b")
+    activity_event(mut cache, "session_destroyed", "s", .Null)
+    assert !cache.sessions.contains("s") && !cache.blocks.contains("b")
+}
+
+test "program reports distinguish idle, completion and reasons for waiting" {
+    assert program_activity(std.json.Value.parse(r#"{"records":[]}"#)?) == .None
+    for state in ["idle", "future"] {
+        assert program_activity(std.json.Value.parse("{\"records\":[{\"state\":\"$state\"}]}")?) == .Idle
+    }
+    assert program_activity(std.json.Value.parse(r#"{"records":[{"state":"done"},{"state":"working"}]}"#)?) == .Working
+    assert program_activity(std.json.Value.parse(r#"{"records":[{"state":"error"},{"state":"working"}]}"#)?) == .Error
+    for (kind, expected) in [("auth", Activity.Auth), ("question", Activity.Question),
+        ("permission", Activity.Permission), ("unknown", Activity.Blocked)] {
+        let data = std.json.Value.parse("{\"records\":[{\"state\":\"blocked\",\"kind\":\"$kind\"},{\"state\":\"working\"}]}")?
+        assert program_activity(data) == expected
+    }
+}
+
+test "status icons have distinct pixels and working advances without touching adjacent cells" {
+    let frames = Vec.new<Vec<u32>>()
+    for state in [Activity.Idle, Activity.Done, Activity.Error, Activity.Blocked, Activity.Working,
+        Activity.Auth, Activity.Question, Activity.Permission, Activity.Working] {
+        let pixels = Vec.filled<u32>(32*32, 0)
+        draw_activity(mut pixels.view_of_mut(), 32, 16, 16, 24, state, if frames.len() == 8 { 1 } else { 0 })
+        let count = 0u64
+        for i in 0..pixels.len() {
+            if pixels[i] == 0 { continue }
+            assert i/32 >= 4 && i/32 < 28 && i%32 >= 4 && i%32 < 28
+            count += 1
+        }
+        assert count > 10 && !frames.contains(pixels)
+        frames.push(move pixels)
+    }
+}
+
+test "the Codex badge stays in place while only the trailing dots change and stop on idle" {
+    provide { TestGlyphs } {
+        let entry = DirectoryEntry { kind: .Session, label: "tools",
+            caption: Caption { title: "Fix parser", codex: true } }
+        let frames = Vec.new<Vec<u32>>()
+        for phase in 0..3u64 {
+            entry.activity = if phase == 0 { .Idle } else { .Working }
+            let c = Canvas { width: 300, height: 60, cw: 10, ch: 20,
+                pixels: Vec.filled<u32>(300*60, RAIL_BG) }
+            session_group(mut c, Sidebar { phase }, entry, 0, 0, 30, 3, true, false)
+            assert c.pixels.contains(0xfff8f8f9)
+            assert !frames.contains(c.pixels)
+            frames.push(move c.pixels)
+        }
+        for i in 0..frames[0].len() {
+            if frames[0][i] != frames[1][i] || frames[1][i] != frames[2][i] {
+                assert i%300 >= 260 && i%300 < 280 && i/300 >= 38 && i/300 < 42
+            }
+        }
+    }
+}
+
+test "rename keeps duplicate session IDs stable, handles Unicode and never types drafts into a shell" {
+    let c = Client.new(120, 36, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "b"
+    c.state.session_label = "work"
+    c.resume_sidebar(false)
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"work"},{"session_id":"b","label":"work"}]"#)?
+    build_directory(mut c.state.sidebar, "b")
+    c.mouse(terminal.MOUSE_PRESS, 2, 1170, 60, 0)
+    assert c.actions_open()
+    c.key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, .None)
+    c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.rename.id == "a" && c.state.sidebar.target is .None
+    c.paste("café図\nhidden")
+    c.key(terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.rename.name == "café"
+    c.key(terminal.KEY_LEFT, 0, terminal.KEY_PRESS, .None)
+    c.paste("图")
+    assert c.state.sidebar.rename.name == "caf图é"
+    c.key(terminal.KEY_DELETE, 0, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.rename.name == "caf图"
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"b","label":"work"},{"session_id":"a","label":"work"}]"#)?
+    build_directory(mut c.state.sidebar, "b")
+    assert c.state.sidebar.rename.id == "a" && c.state.sidebar.selected == 2
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !c.search_focused() && c.take_input().is_empty()
+    c.mouse(terminal.MOUSE_PRESS, 2, 980, 120, 0)
+    c.key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, .None)
+    c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.rename.id == "a"
+    c.key(' ', 0, terminal.KEY_PRESS, .None)
+    c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !c.state.sidebar.rename.submit && !c.state.sidebar.rename.error.is_empty()
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    c.search_sessions()
+    c.paste("wor")
+    c.key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, .None)
+    c.key(terminal.KEY_F1+1, 0, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.rename.id == "a"
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert c.search_focused() && c.search_query() == "wor"
+    c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    c.key('r', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.rename.id == "b" && c.state.sidebar.rename.name == "work"
+    c.key('z', terminal.MOD_SHIFT, terminal.KEY_PRESS, .Some('Z'))
+    c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert c.state.sidebar.rename.name == "Z" && c.state.sidebar.rename.submit
+    assert c.take_input().is_empty()
+}
+
+test "layout-only changes keep the activity of surviving panes and forget removed processes" {
+    let cache = ActivityCache {}
+    let layout = split_fixture()?
+    cache_layout(mut cache, "s", layout)
+    cache.blocks.insert("docs", .Working)
+    cache.captions.insert("docs", Caption { title: "Current task", codex: true })
+    cache.blocks.insert("editor", .Done)
+    let payload = std.json.Value.parse(r#"{"event":{"type":"session_view_changed","payload":{"revision":99}}}"#)?
+    activity_event(mut cache, "session_event", "s", payload)
+    assert cache.stale.contains("s") && cache.blocks.contains("docs")
+    layout.focused = "tests"
+    cache_layout(mut cache, "s", layout)
+    assert !cache.stale.contains("s") && cache.sessions.get_cloned("s") is .Some(ids) && ids[0] == "tests"
+    assert cache.blocks.get_cloned("docs") == .Some(.Working) && cache.captions.get_cloned("docs") is .Some(record) && record.codex
+    let _ = layout.creators.remove("editor")
+    layout.blocks = ["docs", "tests"]
+    cache_layout(mut cache, "s", layout)
+    assert !cache.blocks.contains("editor") && cache.captions.contains("docs")
+}
+
+test "text activity fits the original tab hit areas and cannot appear on a remote preview" {
+    let w = pair()
+    w.rex = true
+    w.session_label = "build"
+    w.views[0].caption = Caption { codex: true }
+    let out = std.bytes.Bytes.new()
+    let vtbar = vt.Terminal.new(24, 80)
+    for (state, mark, status) in [(Activity.Working, "~", "working"), (.Done, "+", "done"), (.Idle, ".", "idle"),
+        (.Error, "!", "error"), (.Blocked, "?", "waiting"), (.Question, "?", "question"),
+        (.Auth, "?", "sign in"), (.Permission, "?", "approval")] {
+        w.views[0].activity = state
+        w.views[1].activity = .Working
+        w.views[1].unread = true
+        out.clear()
+        let _ = footer(mut out, w)
+        vtbar.feed(out.view_of())
+        let text = vtbar.row_text(23)
+        assert text.contains(" 1$mark*2~") && text.contains("Codex $status  build")
+        for i in 11..14u64 { assert tab_at(w, i) == .Some(1) && tab_at(w, i + 3) == .Some(2) }
+    }
+    w.sidebar = Sidebar { open: true, host: "remote", preview: Preview { session: "peer", label: "remote tests", blocks: ["other"] } }
+    out.clear()
+    let _ = footer(mut out, w)
+    vtbar.feed(out.view_of())
+    assert vtbar.row_text(23).contains("remote tests") && !vtbar.row_text(23).contains("Codex")
+}
+
+test "text split headings keep each program's own state" {
+    let w = pane_fixture()?
+    w.embedded = false
+    w.views[0].block_label = "Editor"
+    w.views[0].activity = .Working
+    w.views[1].block_label = "Docs"
+    w.views[1].activity = .Done
+    let out = std.bytes.Bytes.new()
+    paint(mut w, mut out, 1)
+    let screen = vt.Terminal.new(w.rows, w.cols)
+    screen.feed(out.view_of())
+    assert screen.row_text(0).contains("[working] Editor") && screen.row_text(0).contains("[done] Docs")
+}
+
+test "a notification received during a status or title request wins over its earlier reply" {
+    provide { std.os.Libc, std.sys.Random.Fixed, std.sys.SystemProcess } {
+        for topic in ["program_status_changed", "program_status_removed", "title_changed"] {
+            let (fd, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            let c = RexControl { socket: RexSocket { fd: move fd, binary: false }, path: RexEndpoint { socket: "" } }
+            defer close_control(move c)
+            c.activity.sessions.insert("s", ["b"])
+            let status = topic == "program_status_changed"
+            if !status { c.activity.blocks.insert("b", .Idle) }
+            let block = "{\"name\":\"$topic\",\"block_id\":\"b\",\"payload\":{\"title\":\"New title\"}}"
+            let event = "{\"type\":\"block_event\",\"payload\":$block}"
+            let msg = "{\"type\":\"event\",\"seq\":9,\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"s\",\"event\":$event}}}"
+            let stale = if status { r#"{"records":[]}"# } else { r#"{"title":"Old title"}"# }
+            let reply = "{\"type\":\"response\",\"id\":\"1\",\"seq\":8,\"payload\":$stale}"
+            for frame in [msg, reply] {
+                c.socket.rx.push_bytes(http.ws_encode_frame(true, 1, frame, .None).view_of())
+            }
+            let budget = 1u64
+            let report = session_activity(mut c, "s", mut budget)?
+            assert budget == 0 && c.seq == 1
+            if topic == "title_changed" {
+                assert report == .Some((Activity.Idle, Caption { title: "New title" }))
+                continue
+            }
+            assert report is .None && !c.activity.blocks.contains("b") && !c.activity.captions.contains("b")
+            for frame in [
+                r#"{"type":"response","id":"2","seq":9,"payload":{"records":[{"state":"working","app":"codex"}]}}"#,
+                r#"{"type":"response","id":"3","seq":9,"payload":{"title":"⠴ New title"}}"#,
+            ] {
+                c.socket.rx.push_bytes(http.ws_encode_frame(true, 1, frame, .None).view_of())
+            }
+            budget = 2
+            assert session_activity(mut c, "s", mut budget)? == .Some((Activity.Working, Caption { title: "New title", codex: true }))
+            assert budget == 0 && c.seq == 3
+        }
+    }
+}

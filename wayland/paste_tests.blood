@@ -1,0 +1,69 @@
+namespace wayland
+
+test "desktop selection reads are asynchronous and stop at EOF, invalid input and deadlines" {
+    provide { Linux, std.os.Libc, std.sys.ProcSys } {
+        assert text_type(["text/html", "text/plain", "text/plain;charset=UTF-8"]) == .Some("text/plain;charset=UTF-8")
+        assert text_type(["image/png"]).is_none()
+        for invalid in [false, true] {
+            let ends = std.sys.PipePair { read: -1, write: -1 }
+            let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+            let r = SelectionRead { fd: ends.read, until: 100 }
+            assert read_text(mut r, 1).is_none()
+            std.os.write_raw_all(ends.write, b"before")?
+            assert read_text(mut r, 2).is_none()
+            if invalid { std.os.write_raw_all(ends.write, b"\x00")? }
+            std.os.write_raw_all(ends.write, b"\nafter")?
+            drop_fd(ends.write)
+            assert read_text(mut r, 3) == .Some(if invalid { "" } else { "before\nafter" })
+            assert r.fd == -1 && r.bytes.is_empty()
+        }
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+        let r = SelectionRead { fd: ends.read, until: 20 }
+        assert read_text(mut r, 20) == .Some("") && r.fd == -1
+        drop_fd(ends.write)
+    }
+}
+
+test "terminal paste uses a bounded nonblocking pipe and expires with focus" {
+    provide { std.os.Libc, Linux, std.sys.ProcSys } {
+        let c = test_data_peer()?
+        defer close_peer(move c)
+        let text: str = ""
+        for n in 0..20000u64 { text.push("Café λ") }
+        assert !offer_paste(mut c, text, 8)
+        focus(mut c, 5)
+        assert offer_paste(mut c, text, 9)
+        let file = Linux.file(c"paste-file", 1)?
+        defer drop_fd(file)
+        let dup = std.os.Libc.fcntl(file, 1030, 3)?
+        receive_offer(mut c, 0xff000000, dup)?
+        assert c.data.writers.is_empty() && (try std.os.Libc.fcntl(dup, 1, 0)) is .Err(_)
+        let st = std.sys.zero_stat()
+        let _ = std.os.Libc.fstat(file, mut st)?
+        assert std.sys.stat_size(st) == 0
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+        defer drop_fd(ends.read)
+        receive_offer(mut c, 0xff000000, ends.write)?
+        flush_paste(mut c)
+        assert c.data.writers.len() == 1 && c.data.writers[0].sent > 0
+        let buf = [0u8; 8192]
+        let result = std.bytes.Bytes.new()
+        for turn in 0..128u64 {
+            flush_paste(mut c)
+            let n = std.os.Libc.read(ends.read, mut buf)?
+            if n == 0 { break }
+            result.push_bytes(buf[0..n.to_u64()])
+        }
+        assert c.data.writers.is_empty() && result.to_str()? == text
+        let pending = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe2(mut pending, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+        defer drop_fd(pending.read)
+        receive_offer(mut c, 0xff000000, pending.write)?
+        focus(mut c, 0)
+        flush_paste(mut c)
+        assert c.data.paste.is_empty() && c.data.writers.is_empty()
+        assert std.os.Libc.read(pending.read, mut buf)? == 0
+    }
+}

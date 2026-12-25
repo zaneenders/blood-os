@@ -1,0 +1,6 @@
+Package {
+    name: "kitty"
+    src: "."
+    deps: [Dep { name: "vt" }, Dep { name: "ui.terminal" }]
+    ffi: Ffi {}
+}

@@ -1,0 +1,288 @@
+# Blood OS desktop guide
+
+Blood OS is a Linux desktop prototype written in Blood. Graphical sign-in on tty1 opens the desktop. The compositor owns the display, keyboard and pointer and embeds the [Blood Rex client](rex/CLIENT.md).
+
+## Set up and install
+
+Blood OS runs on an existing Linux installation. You can try the GUI without changing how your machine boots or signs in.
+
+1. Install [Blood](https://github.com/anomalyco/blood#get-started) and the [build dependencies](#build-and-verify). Run the following commands from the root of your Blood OS checkout as your regular user. Skip the clone if you already have the Blood source at `../blood` or have set `BLOOD_SOURCE`.
+
+   ```console
+   git clone https://github.com/anomalyco/blood.git ../blood
+   (cd bootstrap && blood run main.blood)
+   blood build --release desktop.main -o bin/blood-os
+   ```
+
+2. Choose one way to try the desktop. Both options use local shells and work without a Rex server. On the native desktop, press **Enter** to open a terminal. Nested mode opens the terminal immediately.
+
+   | Where you are | Command | Exit |
+   | --- | --- | --- |
+   | Terminal with Kitty graphics support | `bin/blood-os --nested --standalone` | **F12** |
+   | Foreground Linux text console with an active display and DRM access | `bin/blood-os --standalone` | **Ctrl+Alt+Esc** |
+
+3. To run the desktop from any directory, link the build into your user account once. Keep the checkout in place and include `$HOME/.local/bin` in your `PATH`. Rebuilding `bin/blood-os` updates the next launch.
+
+   ```console
+   mkdir -p "$HOME/.local/bin"
+   ln -s "$PWD/bin/blood-os" "$HOME/.local/bin/blood-os"
+   export PATH="$HOME/.local/bin:$PATH"
+   blood-os --help
+   ```
+
+4. **Optional graphical login.** To launch Blood OS after signing in on tty1, follow the [Blood Login installation guide](login/README.md#graphical-sign-in). It covers the greeter build, preview, installation, tty2 recovery and restoring text login. Skip this step to keep your current display manager.
+
+### Update an existing desktop
+
+After updating your checkout, rerun bootstrap and rebuild the desktop. The last command updates a copied installation and skips a link that already points to this build. Start a new desktop session to use the update. The greeter can stay installed.
+
+```console
+(cd bootstrap && blood run main.blood)
+blood build --release desktop.main -o bin/blood-os
+test bin/blood-os -ef "$HOME/.local/bin/blood-os" || install -Dm755 bin/blood-os "$HOME/.local/bin/blood-os"
+```
+
+### Keyboard defaults
+
+On the native desktop, hold **Caps Lock** as **Left Ctrl**. For example, **Caps Lock+C** sends **Ctrl+C** in the terminal and **Caps Lock+Alt+Esc** exits the desktop. This applies to the embedded Rex client and native Wayland apps on every launch. Both physical Ctrl keys still work.
+
+The login screen, other virtual consoles and the separate `blood-rex` program keep their usual keyboard mapping. Nested mode receives keyboard input from the host terminal. No system-wide remap or `sudo` is needed for this shortcut.
+
+## Launcher and spaces
+
+Press **Command+Space** or click **Launcher** in the top bar. On small displays click **Blood OS**. Type to filter results, use **↑/↓** to select, then press **Enter** or click a result. **Esc** goes back or dismisses the launcher. **Settings** controls the Rex window size, tab numbers, sidebar and screen capture. Window settings last for the current desktop space.
+
+Click the clock or choose **Settings → Time zone**. Search for a city such as Denver or type **Mountain Time**. The desktop clock and capture filenames follow the city's daylight saving rules across all spaces. The choice persists in `$XDG_CONFIG_HOME/blood-os/timezone` (normally `~/.config/blood-os/timezone`). Choose **System default** to follow the machine again. The login screen and applications keep their own time settings.
+
+**Command+1–9** switches desktop spaces from Rex or a graphical app. On wider screens you can also click a number in the top bar. The highlighted number is the current space. An underline marks another space with a running terminal or app. A new space starts empty and opens no shells until you choose one.
+
+For example, leave Rex in space 1, press **Command+2**, then click **Ladybird** at the bottom of the desktop or press **Command+Space** and **Enter**. Both use space 2’s saved browser profile. **Command+1** returns to Rex. **Command+Tab** cycles windows within a space. You can open either app in any space. Spaces are local to this login. Rex sessions are shared, so select **New session** for an independent shell or choose an existing session to see the same work.
+
+## Blood Shell and Ladybird
+
+New local terminals use [Blood Shell](shell/README.md) when `~/.local/bin/bsh` is executable. In Rex, new Blood Shell tabs display `bsh` and the current directory. The path updates at each prompt. Without it, standalone terminals use Bash and persistent terminals use the Rex server default. Existing terminals keep their shell. Run `bash` for Bash syntax or set `BLOOD_REX_SHELL=/bin/bash` before starting the desktop to override the default.
+
+When a Mac or CLI client creates a blank session on this Linux host, the server can start the account login shell directly. The [Rex login hook](shell/README.md#select-blood-shell-in-rex) starts `bsh` in those new sessions, tabs and splits while preserving the Bash account used by the greeter.
+
+At the `bsh>` prompt, try `= 6i64 * 7` or `run examples/hello.blood "Blood OS"` from the repository root.
+
+In a new local terminal on Blood OS, run `ladybird https://example.org`. **Ctrl+L** focuses the address bar and **Ctrl+Q** closes the browser. This uses Ladybird's normal profile. Use `ladybird --temporary-profile https://example.org` for a disposable one.
+
+## Wayland display
+
+The desktop starts a private Wayland display for each space by default. The [Rex client](rex/app/embedded.blood) has its own Wayland window. New local shells in Rex and in standalone mode inherit the space's display address. A remote shell uses its own host's environment.
+
+After updating the desktop, start a new desktop session and open a new shell. Reattaching a persistent shell preserves its previous environment. Run `blood-os --wayland-info` in a fresh shell to check the live connection. To try the new build without ending an older session, run `blood-os --nested --standalone` in a Kitty graphics terminal and launch Ladybird inside it. **F12** exits nested mode.
+
+If Ladybird appears inside a terminal, the installed wrapper may have selected terminal mode because the shell had no graphical display address. **Command+Space → Ladybird** opens a graphical browser with a saved profile for the current space. Return to the same space for your settings, bookmarks and history. The desktop uses 175% scale at 2560×1600 and lets Ladybird select GPU painting when available. **Ctrl+L** focuses the address bar. **Ctrl+Q** closes the browser. **Super+B** opens Ladybird if no external app is open, otherwise it toggles the front app. See [Wayland setup, controls and troubleshooting](wayland/README.md).
+
+## Run
+
+From a foreground Linux text console, run `bin/blood-os` as your login user. Graphical sign-in opens a fresh, maximized Rex session. The right sidebar follows the server’s session order and lists the terminals in each session, followed by saved hosts. Click a terminal to focus that exact tab or split pane. The eye button switches to a list grouped by **Needs attention**, **Working** and **Done**. Click it again to return to the previous scroll position. **Command+/** hides it and brings back the same full list. At sign-in and after reopening, you can type straight into the shell. On Apple keyboards, **Command** is **Super**.
+
+| Action | Mouse | Keyboard |
+| --- | --- | --- |
+| Show or hide the sidebar | Click the panel icon beside the maximize button | **Super+/** |
+| Find a session | Click the magnifying glass, **Filter** at the bottom of the sidebar, or **Rex** on the desktop | **Super+K** in Rex or **Enter** on the desktop |
+| Edit the current filter | Click the filter text | **Super+Alt+F** |
+| Toggle activity | Click the eye | **Super+.** |
+| Resume or switch | Click a session | In search, type a name or ID, then **↑/↓** and **Enter** |
+| Rename a session on the current host | Right-click the session and choose **Rename Session** | **Super+R** for the current session, or **F2** or **Super+R** for a selected sidebar search result |
+| Create a session | Click **+** beside **Filter**. Type a name in the filter first to name it | **Super+N** or **Enter** when a name has no matches |
+| Create a session on a saved host | Hover over the host and click **+**, or expand an empty host and click **New session** | **Super+Alt+N**, filter the hosts, press **Enter** to open one, then **Enter** on **New session** |
+| Clear the filter | Click **×** in the search field | **Ctrl+U** |
+| Return to the shell | Click the terminal | **Esc** while searching also clears the filter |
+| Create a group | Click **+ Group** beside the computer name and enter a name | **Command+Space**, search for **New session group** |
+| Add to a group | Click **+ Session** beside the group name and enter a session name | Search for `Group / Name` and press **Super+N** |
+| Add a block | Click **+** at the top of the sidebar | **Command+Space**, search for **New block** |
+| Select or add a tab | Click a terminal to select it. Hover over the session name and click **+** to add a tab, or right-click and choose **New Tab in Session** | **Alt+1–9** selects or opens a tab. **Super+T** adds one. **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through tabs. **Super+[** and **Super+]** work with or without **Shift** |
+| Split the focused pane | Click the vertical or horizontal split button | **Super+D** or **Super+E** splits right. Add **Shift** to split down. **Super+Alt+Shift+arrow** splits in any direction |
+| Change pane focus | Click a pane | **Super+Alt+arrow** moves by direction. **Super+Alt+[** and **Super+Alt+]** cycle in layout order |
+| Resize a pane | Drag a divider | **Super+Shift+arrow** moves the divider |
+| Zoom or restore | Click the four corners | **Super+Shift+Enter** or **Super+Z** |
+| Find a command | Click **⌘** at the top of the sidebar | **Super+P** |
+| Close a pane or tab | Hover over a terminal and click **×** to close that pane. The **×** on a numbered tab closes its whole window | **Super+W** closes a pane. **Super+Alt+W** or **Super+Shift+W** closes a tab. **Enter** confirms and **Esc** cancels |
+| Close a session | Right-click a session, choose **Close Session** and confirm | **Command+Space**, choose **Close session**, then **Enter** to confirm or **Esc** to cancel |
+
+The sidebar’s **×** closes an unfocused, unsplit shell tab in one click when Rex can confirm the original shell is in the foreground and there is no program status. The focused pane, splits, other programs and whole sessions ask for confirmation. Closing a session closes every tab and disconnects peers. Stay connected and press **Super+Shift+T** within 30 seconds to undo a pane, tab or session close. Use **Ctrl+]** to detach and leave the session running.
+
+**+ Group** creates the group's first session, called **Main**. Groups use the shared Rex label format `Group / Session` with a space on each side of the slash. Rename an existing session to `Work / Logs` to put it in **Work**, or remove the prefix to take it out. Groups disappear when their last session leaves. Search shows the full labels. The top **+** menu offers terminal splits, a new tab, a floating terminal and available server blocks.
+
+Click **Filter** to search session names, IDs and terminal titles. Exact session names come first. A short ID distinguishes duplicate names. Search with the full ID or at least four characters from it. Clearing the filter brings hosts back. Clicking a result keeps the list and filter in place and sends typing to the selected shell. **Enter** opens the selection and hides the sidebar. Other shells keep running.
+
+When renaming, type to replace the selected name or use the arrow keys to edit it. Press **Enter** to save or **Esc** to cancel. The name changes on the Rex server, so other clients see the update. Renaming a background session keeps the active shell in place.
+
+The numbers in the desktop bar switch spaces. The native Rex title bar starts with tab numbers hidden. Press **Super+0** to show or hide them. Each tab can contain multiple panes. Right-click a session in the sidebar to move or rename it without leaving the current shell. Hover over a session name and click the chevron to collapse or expand its terminals. Search and the eye view include collapsed terminals.
+
+The [command palette](rex/CLIENT.md#windows-and-panes) also lets you find, label, move or swap panes, reorder windows and sessions, open files on the current server and control who sets a shared terminal's size. Choose **Detach Pane and Keep Running** to hide a shell and **Restore Detached Pane** to bring it back beside the focused pane.
+
+Drag over text to copy it, or hold **Shift** as you drag if the program tracks the mouse. **Super+C** copies the selection again and **Super+V** pastes into the focused terminal. The desktop shares UTF-8 text across Rex sessions, standalone shells, spaces and Wayland applications. In Ladybird, **Super+C**, **Super+X** and **Super+V** work alongside the usual Ctrl shortcuts. See [clipboard and file controls](rex/CLIENT.md#copy-paste-and-files).
+
+On taller displays the sidebar lists each session’s terminals under its name. Pause over a clipped title or path to read it. Codex conversations have a white badge and shells have a green prompt. Explicit window and pane labels take priority in the title bar. Otherwise, the window shows the active title while the sidebar is open and the session name when it is hidden. For terminals without a title, the sidebar uses the foreground process name and the shell’s working directory when available. Search matches program titles as well as session names. Rename changes the session name.
+
+The graphical client uses Figtree for the controls when available and keeps the terminal on its monospace grid. Local terminals and remote previews share a dark palette for the 16 standard ANSI colors. Applications can override those colors or supply their own RGB values.
+
+The sidebar and numbered tabs show [Rex program status](https://www.superlogical.com/rex/docs/build/program-status). Animated dots beside a conversation and a spinner in its tab mean work is in progress. The dots disappear when Codex is idle. A green check means done and a red cross means error. Amber icons indicate a question, permission request (shield), sign-in request (lock) or other wait (pause). The sidebar shows each terminal’s status separately. The eye view puts the most recent updates first within each group. On a numbered tab with several panes, requests for input take priority, followed by errors, work in progress, completion and idle.
+
+Click a saved host in the desktop sidebar to expand or collapse it. Multiple hosts can stay open alongside the local terminal. Reopen a group to refresh its session list. Click a remote session for a live, read-only preview. The title shows the host and session. Use the numbered tabs to view other blocks. Scrolling up pauses updates while you read history. Scroll to the bottom or press **R** to return to live output. **Back** or **Esc** returns to the local session with the sidebar open.
+
+To start a shell, click **+** beside a saved host. An empty host also shows **New session** inside the group. In the separate host browser, choose **New session** or press **Super+N**. If a connection fails, press **R** to check the list before trying again.
+
+To type on the remote host, press **I** or click **Connect** from the live preview. Check the host name in the title before sending commands. Session creation, switching, renaming and file actions now use that host. **Super+Shift+L** returns to the original local session. If a disconnect interrupts input, check the terminal before pressing **Enter** to resume. See [saved hosts and recovery](rex/CLIENT.md#saved-hosts-and-recovery).
+
+**Super+Shift+Space** returns from an app or switches between Rex and the desktop while the shell keeps running. **Ctrl+Alt+Esc** exits the desktop and ends a graphical login. **Alt+Fn** switches virtual consoles.
+
+Press **Command+Shift+5** (**Super+Shift+5**) or click the circular button near the clock to open the screen capture toolbar on the desktop or in Rex. Press **Esc** or click outside to cancel.
+
+| Action | Mouse | Keyboard |
+| --- | --- | --- |
+| Save a full-screen PNG to `~/Pictures/Screenshots/` | Click **Capture** | **Enter** |
+| Start a silent full-screen movie | Click **Record** | **R** |
+| Stop and save the movie to `~/Videos/Recordings/` | Click the red stop button near the clock | **Command+Shift+5** |
+
+The desktop bar shows elapsed time while recording and briefly shows the filename or an error after capture. Captures stay local and include the native pointer. In nested mode the host pointer is outside the captured image. Movies use QuickTime Photo-JPEG with up to 20 changed frames per second. Long recordings with constant motion can use substantial disk space. To share feedback with Codex in this workspace, ask it to look at your latest screenshot.
+
+### Wi-Fi, Bluetooth and power
+
+Click the status icons beside the clock, or press **Super+Space** and search for **wifi**, **bluetooth** or **battery**. Settings contains the same controls on narrow screens. Use the arrow keys to move, **Enter** to choose and **Esc** to cancel. Each desktop controls the hardware of the machine running Blood OS.
+
+- **Wi-Fi** shows the connected network, signal strengths and security. Choose **Scan for networks** to refresh the list. Choose a network and press **Enter** to join. For a secured network, type its password or leave the field empty to try a saved key. NetworkManager handles connection profiles. Use `nmtui` for hidden networks and advanced authentication.
+- **Bluetooth** shows connected and paired devices first. Select a connected device to disconnect, a paired device to reconnect or **Find devices** to scan. Select a nearby device to request pairing. Only approve a matching code shown on both devices. More complex PIN flows may require `bluetoothctl`.
+- **Battery** shows the charge, power source, estimated remaining time, power draw, full capacity relative to design and cycles when the hardware provides them. The gauge turns red at 15% or below when unplugged. Blood OS checks Linux power supplies every five seconds and hides the gauge if no system battery reports a percentage.
+
+The desktop reads cached status with `/usr/bin/nmcli` and `/usr/bin/busctl`. Bluetooth actions use `/usr/bin/bluetoothctl`. Radio operations use the signed-in user's existing permissions. Passwords go to NetworkManager's client through standard input. The local desktop log records the operation and outcome and omits network names, device IDs and credentials.
+
+### Clipboard and Neovim
+
+In a fresh Blood OS shell, `blood-os --copy` reads stdin and `blood-os --paste` writes the current text to stdout. Both preserve trailing newlines. The desktop holds one UTF-8 selection in memory, accessible through a same-user socket in the private runtime directory. The limit is 4 MiB minus 12 bytes reserved for terminal paste delimiters. Logging out clears the text. Each nested desktop has a separate socket.
+
+```console
+echo "From Blood Shell" | blood-os --copy
+blood-os --paste
+```
+
+For Neovim, put the following local provider before the SSH or Rex fallback in your options file. Keep the existing remote provider in an `elseif` branch. Open a fresh local shell and restart Neovim after changing the provider. Use `yy` to copy a line, `y` in visual mode to copy a selection and `p` to paste. Both `"+` and `"*` use the desktop clipboard.
+
+```lua
+vim.opt.clipboard = "unnamedplus"
+local ssh = vim.env.SSH_TTY or vim.env.SSH_CONNECTION
+local socket = not ssh and vim.env.BLOOD_OS_CLIPBOARD
+local clip = socket and vim.uv.fs_stat(socket)
+if clip and clip.type == "socket" and clip.uid == vim.uv.getuid() and vim.fn.executable("blood-os") == 1 then
+  local copy, paste = { "blood-os", "--copy" }, { "blood-os", "--paste" }
+  vim.g.clipboard = {
+    name = "Blood OS",
+    copy = { ["+"] = copy, ["*"] = copy },
+    paste = { ["+"] = paste, ["*"] = paste },
+    cache_enabled = 0,
+  }
+end
+```
+
+Run `:echo provider#clipboard#Executable()` in Neovim to check for `Blood OS`. Reattaching a Rex shell preserves its environment. If `printenv BLOOD_OS_CLIPBOARD` prints nothing, use **Super+T** to open a fresh local tab in the updated desktop and start Neovim there.
+
+Remote hosts receive no local clipboard address. For an OSC 52 yank in a remote Rex program, choose **Copy Program Clipboard** from **Super+P** to bring the text into the desktop. Paste into a remote terminal with **Super+V**.
+
+### Native and nested sessions
+
+Use `bin/blood-os --standalone` for local shells or `bin/blood-os -s LABEL` to open an existing Rex session immediately. Native mode needs a foreground text VT with an active mode, DRM access, a supported keyboard layout and a monospace font. Keyboard controls remain available if logind declines pointer access.
+
+To try the windowed terminal inside a Rex tab or another terminal with Kitty graphics support, run
+
+```console
+bin/blood-os --nested --standalone
+```
+
+Drag the title bar to move the window. Click its square or press **Super+Enter** to maximize and restore. **F12** exits the nested desktop. In standalone mode, closing the desktop ends its local shells.
+
+For persistent sessions, use `--nested` to open session search or `--nested -s LABEL` to resume a session. The client rejects attempts to attach to the session running the nested desktop.
+
+## Desktop logs
+
+Logging starts automatically with the native desktop. When something feels wrong, press **Command+Space**, type **mark issue** and press **Enter**. This puts a marker in the local journal with the space, app category, recording status and recent desktop timings. It leaves your app and any screen recording running. From a terminal, `blood-os --mark` adds a timestamp only. A command marker uses `space=0` because a shell can outlive the space that started it.
+
+Run `blood-os --logs` to review events for your account in the desktop time zone. Look for **Issue marked**. The command merges the last 100 desktop records, up to 30 crash records for Blood OS, Rex and Ladybird, and the last 10 markers. Busy frame reports cannot crowd crashes or markers out of their own lists. The journal controls retention and access.
+
+The native desktop records Ladybird launches and exits, Wayland protocol errors, Rex connection changes and saved host session counts. A count of zero means the host answered. A directory failure means the list could not be loaded. The event descriptions omit host and session names, URLs, window titles, terminal text, clipboard contents and keystrokes.
+
+**Slow frame** means desktop processing took at least 50 ms. Timing excludes the wait for input. The report breaks down work on other spaces, Rex, Wayland and display updates, including screen capture. Each space reports at most one slow frame every 30 seconds. `suppressed` counts additional slow frames since the previous report.
+
+**Busy desktop** summarizes sustained work across spaces at most once a minute. It appears when processing took at least 20% of the interval, at least 12 passes took over 16 ms, or at least three took 50 ms or more. `updates` counts display updates. `work_ms` is elapsed processing time within `window_ms`, including time waiting on services during a pass. `peak_ms` is the longest pass. A launcher marker includes the current and preceding 30-second intervals when available.
+
+Watch live desktop events with `journalctl --user -t blood-os -f -o cat`. Set `BLOOD_OS_LOG=0` when launching the desktop to disable these diagnostics. Nested sessions and offline previews log only with `BLOOD_OS_LOG=1`. Keep full journal exports, core dumps and [verbose browser traces](wayland/README.md) private. They can contain application data that the summary omits.
+
+## GPU wallpaper
+
+Edit the GLSL fragment shader in [wallpaper.blood](compositor/wallpaper.blood). Build and render a frame without taking over a console or starting Rex. Use a new output filename.
+
+```console
+blood build --release desktop.main -o bin/blood-os
+bin/blood-os --gpu-preview wallpaper.png
+```
+
+The [Blood graphics package](graphics/gpu.blood) opens a DRM render node through GBM and creates a surfaceless EGL context for OpenGL ES 3. The shader draws the wallpaper once at startup. The desktop reads the result into the CPU canvas and releases the GPU context. The CPU composites the window, controls and pointer for DRM/KMS output. If GPU rendering fails, the desktop draws the wallpaper on the CPU. The GPU preview reports the renderer and requires hardware rendering.
+
+Blood OS and the greeter use [linuxvt](linuxvt/) for display ownership, VT switching and font rendering. The desktop supplies glyphs to the embedded Rex window. The separate `blood-rex` executable draws through a terminal and shares only the [VT input driver](linuxvt/input/) with the desktop. It needs no DRM device or display privileges.
+
+## Reproduce the preview
+
+```console
+bin/blood-os --preview desktop.png
+bin/blood-os --preview-panes panes.png
+bin/blood-os --preview-activity activity.png
+bin/blood-os --preview-session-menu session-menu.png
+bin/blood-os --preview-palette palette.png
+bin/blood-os --preview-launcher launcher.png
+```
+
+Use new filenames. Each command connects the embedded client to a temporary Rex server and saves the rendered pixels. The panes, palette and launcher scenes show a nested split. The temporary server has its own home, socket and state. It does not attach to your existing sessions.
+
+Run `bin/blood-os --wayland-preview browser.png` to check the installed Ladybird with an offline page, mouse, keyboard, clipboard and popup test. It uses a temporary browser profile.
+
+## Build and verify
+
+Build on little-endian 64-bit Linux with Blood 0.0.21, Git, tar and Clang. The Blood Rex client, console driver and fixtures live in this repository. Install the separate [Rex](https://www.superlogical.com/rex/docs) CLI and server for persistent sessions, the live desktop preview and integration tests.
+
+Bootstrap reads the packages pinned in [bootstrap/main.blood](bootstrap/main.blood) from a local [Blood](https://github.com/anomalyco/blood) Git checkout. From the Blood OS root, run `git clone https://github.com/anomalyco/blood.git ../blood` once, or set `BLOOD_SOURCE` to the absolute path of an existing checkout containing the pinned commit. A shallow clone may lack that commit.
+
+Install the development files for libdrm, GBM, EGL, GLESv2 with ES 3 support, FreeType, Fontconfig, libinput, libudev, libsystemd and PAM. The desktop needs a monospace font. The [Blood Shell](shell/README.md) editor uses Blood's terminal and TUI packages. The [Linux PTY backend](platform/README.md) uses glibc 2.36 or newer for pidfds. The console tests also use kbd's `loadkeys`.
+
+On Arch Linux with a working graphics stack, these packages cover the common build and test dependencies. Keep the Mesa or other GBM provider appropriate for your hardware. Check that `fc-match monospace` finds a font and `blood --version` reports the expected compiler.
+
+```console
+sudo pacman -S --needed git tar clang bash kbd libdrm libglvnd freetype2 fontconfig libinput systemd-libs pam
+```
+
+For the full build and test suite, run these commands from the repository root.
+
+```console
+(cd bootstrap && blood run main.blood)
+blood build --release desktop.main -o bin/blood-os
+blood build --release desktop.greeter_main -o bin/blood-greeter
+blood build --release blood_login.main -o bin/blood-login
+blood build --release blood_rex.main -o bin/blood-rex
+blood build --release blood_rex_pty.main -o bin/blood-rex-probe
+blood build --release blood_shell.main -o bin/bsh
+blood test --release pkg/time pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app --timeout 180
+BLOOD_NO_VERDICT_CACHE=1 blood test --release rex/tests --timeout 180
+blood check pkg/time pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app rex/tests
+blood lint pkg/time pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app rex/tests
+```
+
+Bootstrap stages the pinned libraries and the [Blood platform adapters](platform/README.md) in `pkg/`. It also stages shared input files from `rex/app/` and desktop display files from `platform/desktop/` into `compositor/platform/`. Both generated directories are ignored. Rerun bootstrap after editing an adapter. The tests exercise the release binaries with private PTYs and Rex servers and build separate simulators with fake displays and input devices.
+
+To exercise the installed Ladybird through both the Wayland display and the terminal renderer, set `BLOOD_TEST_LADYBIRD=1` and `BLOOD_NO_VERDICT_CACHE=1` for the compositor and Rex tests. Both use local pages and temporary browser profiles.
+
+For a machine with Wi-Fi, Bluetooth and a battery, `BLOOD_TEST_RADIOS=1` enables read-only checks against NetworkManager, BlueZ and Linux power supplies. Join, scan and pairing tests use simulated tools. Set `BLOOD_TEST_NVIM_CONFIG` to the absolute path of a trusted Neovim options file to test a real yank and paste in a private Rex shell. The test uses the clipboard of a temporary nested desktop.
+
+## Sign in
+
+[Blood Login](login/README.md) draws a native graphical sign-in screen on tty1 with mouse and trackpad support. Run `USER=demo bin/blood-greeter --preview login-preview.png` from this directory for an offscreen preview. Type the password and press **Enter** to start Blood OS. Click the name or press **Tab** to edit it. **Ctrl+Alt+Esc** at the greeter opens text login and tty2 remains available for recovery.
+
+**Command+/** toggles the sidebar in both the desktop and full-screen Rex clients. On a preview server, **New block** offers the file browser, viewer and compatible plugins. See [Swatches](rex/README.md#swatches) for a small editable Lua block.
+
+## Boundaries
+
+FreeType draws terminal text on the CPU. Nested output sends a 1280 × 800 PNG through the Kitty graphics protocol and uses the host mouse pointer. Each changed frame is encoded in full, so nested mode is intended for development.
+
+The [client](rex/app/embedded.blood) connects to the local Rex socket and reads block streams. Each space can have one Rex window with a tab for each server window. **Alt+1–9** reaches the first nine directly. Local shells in `--standalone` use their own PTYs and have nine slots. A space shows one toplevel window with its popups and subsurfaces at a time. Clients need shared-memory rendering. With `--no-wayland`, Rex draws directly to the desktop.

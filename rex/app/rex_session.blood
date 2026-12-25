@@ -1,0 +1,272 @@
+/// One control connection owns the attachment. Closing it detaches the client.
+/// The server keeps the session and all its shell processes.
+namespace blood_rex
+
+priv struct RexOptions {
+    priv path: str = "",
+    priv selection: str = "",
+    priv create: bool = false,
+    priv exact: bool = false,
+    priv cwd: str = "",
+    priv inside: str = "",
+    priv include_home: bool = false,
+}
+
+priv fn rex_dimensions(w: Workspace) -> str {
+    grid_request(content_cols(w), content_rows(w), w.cell_width, w.cell_height)
+}
+
+priv fn grid_request(cols: u64, rows: u64, width: u64, height: u64) -> str {
+    "{\"columns\":$cols,\"rows\":$rows,\"cell_width_px\":$width,\"cell_height_px\":$height}"
+}
+
+priv fn shell_layout(w: Workspace, dir: str, from_server: bool = false) -> str {
+    let size = rex_dimensions(w)
+    if !w.remote.host.is_empty() {
+        let extra = if from_server { ",\"cwd\":" } else { "" }
+        if from_server { extra.push(quoted(dir)) }
+        return "{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"size\":$size$extra}}}"
+    }
+    let cwd = quoted(dir)
+    // Rex restores the account SHELL after applying its env options. Set it
+    // at exec time with literal arguments so the prompt and children agree.
+    let extra = if w.shell.is_empty() { "" } else {
+        let command: Vec<str> = ["/usr/bin/env", "SHELL=${w.shell}", w.shell.clone(), "-i"]
+        ",\"shell\":\"none\",\"command\":${std.json.encode(command)}"
+    }
+    if !w.display_env.is_empty() {
+        extra.push(",\"env\":{\"WAYLAND_SOCKET\":null")
+        for (k, v) in w.display_env { extra.push(",\"$k\":${quoted(v)}") }
+        extra.push("}")
+    }
+    "{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{\"cwd\":$cwd,\"size\":$size$extra}}}"
+}
+
+// A split should start beside the work already in progress. Only accept
+// process metadata from the same server, never an OSC title, an OSC 7 URL,
+// a path on a forwarded host or the local client's environment on a peer.
+priv fn split_shell(mut c: RexControl, w: Workspace, fallback: str) -> str
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let block = active_block(w)
+    if !w.layout.forwarded.contains(block) && w.views[w.active].creator == "com.superlogical.terminal" {
+        let data = try { terminal_rpc(mut c, block, "process", "{}")? } catch {
+            RexError { rejected: true, .. } => std.json.Value.Null,
+            _ => ?,
+        }
+        for key in ["foreground", "child"] {
+            let .Some(proc) = data.get_view(key) else { continue }
+            let cwd = text_field(proc, "cwd")
+            if cwd.starts_with("/") && !cwd.contains("\x00") && !cwd.ends_with(" (deleted)") {
+                return shell_layout(w, cwd, true)
+            }
+        }
+    }
+    shell_layout(w, fallback)
+}
+
+priv fn select_session(sessions: std.json.Value, name: str) -> str fails { RexError } {
+    if name.is_empty() { return "" }
+    let chosen: str = ""
+    let ambiguous = false
+    for i in 0..sessions.len() {
+        let .Some(item) = sessions.at_view(i) else { continue }
+        let id = text_field(item, "session_id")
+        let label = text_field(item, "label")
+        if id == name { return id }
+        if label == name {
+            if !chosen.is_empty() { ambiguous = true }
+            chosen = id.clone()
+        }
+    }
+    if ambiguous { fail rex_error("Ambiguous Rex session. Use an ID from blood-rex --list.") }
+    if chosen.is_empty() {
+        fail rex_error("No matching Rex session. Use blood-rex --list or create one with --new.")
+    }
+    chosen
+}
+
+/// Older Rex versions identify shells by creator alone. Newer plugins
+/// can expose the same terminal stream and methods under their own name.
+priv fn terminal_ui(item: std.json.Value) -> bool {
+    let .Some(ui) = item.get_view("ui") else { return false }
+    for i in 0..ui.len() {
+        let .Some(kind) = ui.at_view(i) else { continue }
+        if (kind.as_str() ?? "") == "terminal" { return true }
+    }
+    false
+}
+
+/// Status labels come from another client. Keep the footer printable and single-line.
+priv fn status_label(label: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for cp in label.chars() {
+        if bytes.len() >= 30 { break }
+        bytes.push_byte(if cp >= 32 && cp < 127 { cp.to_u8() } else { '?' })
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn session_label(label: str, embedded: bool) -> str {
+    if !embedded { return status_label(label) }
+    if label.trim().is_empty() { return "Unnamed" }
+    // The desktop draws scalars directly, so names can keep their Unicode.
+    // Strip control characters and bound the work on server-supplied labels.
+    let bytes = std.bytes.Bytes.new()
+    let count = 0u64
+    for cp in label.chars() {
+        if count == 128 { break }
+        let _ = bytes.push_scalar(if cp < 32 || (cp >= 127 && cp < 160) { '?' } else { cp })
+        count += 1
+    }
+    bytes.to_str() ?? "Unnamed"
+}
+
+priv const RECURSIVE_ATTACH: str = "Already inside this Rex session. Detach from the outer client first."
+
+// A client launched from a Rex shell can reject its own session before
+// entering raw mode. Otherwise a late resize or keyboard report can become
+// part of the next command at the parent prompt.
+priv fn resolve_nested_session(mut opts: RexOptions)
+    needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
+{
+    if opts.inside.is_empty() || opts.create || opts.selection.is_empty() { return }
+    let c = connect_control(opts.path)?
+    defer close_control(move c)
+    let id = select_session(rex_sessions(mut c)?, opts.selection)?
+    let block = quoted(opts.inside)
+    let data = try { rpc(mut c, "target.resolve", "{\"kinds\":[\"session\"],\"queries\":[$block]}")? } catch {
+        // Older servers still get the layout check at attach time.
+        RexError { rejected: true, .. } => return,
+        _ => ?,
+    }
+    let results = field(data, "results")
+    if results.at_view(0) is .Some(result) {
+        if text_field(field(result, "target"), "session_id") == id { fail rex_error(RECURSIVE_ATTACH) }
+    }
+    opts.selection = id.clone()
+    opts.exact = true
+}
+
+priv fn attach_rex(mut c: RexControl, mut w: Workspace, opts: RexOptions) -> RexLayout
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if opts.exact {
+        // A picker row already has the full ID. Never fall back to a label
+        // when another client closes that session between listing and attach.
+        c.session = opts.selection.clone()
+    } else if opts.create || opts.selection.is_empty() {
+        let label = quoted(opts.selection)
+        let layout = shell_layout(w, opts.cwd)
+        let created = rpc(mut c, "session.create", "{\"label\":$label,\"initial_windows\":[{\"layout\":$layout}]}")?
+        c.session = text_field(created, "session_id")
+    } else { c.session = select_session(rex_sessions(mut c)?, opts.selection)? }
+    if c.session.is_empty() { fail rex_error("Missing Rex session ID.") }
+    let sid = quoted(c.session)
+    let data = if opts.exact && c.seq == 0 && c.startup.available {
+        bootstrap_rex(mut c, w.embedded && w.sidebar.open)?
+    } else {
+        let response = rpc(mut c, "session.attach", "{\"session_id\":$sid}")?
+        field(response, "view")
+    }
+    if text_field(data, "session_id") != c.session { fail rex_error("Rex attached to an unexpected session.") }
+    c.revision = number_field(data, "revision")
+    w.session_id = c.session.clone()
+    w.session_label = session_label(text_field(data, "label"), true)
+    w.rex = true
+    let layout = rex_layout(data)
+    // Recheck the attached layout in case it changed or this is a live switch.
+    if !opts.inside.is_empty() && layout.blocks.contains(opts.inside) { fail rex_error(RECURSIVE_ATTACH) }
+    if layout.blocks.is_empty() && field(data, "windows").len() != 0 {
+        fail rex_error("This session has no terminal blocks. Use blood-rex --new to start a terminal session.")
+    }
+    layout
+}
+
+priv fn new_rex_window(mut c: RexControl, w: Workspace, cwd: str) -> str
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    new_block_window(mut c, shell_layout(w, cwd))?
+}
+
+priv fn new_block_window(mut c: RexControl, layout: str) -> str
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let sid = quoted(c.session)
+    let window = rpc(mut c, "session.new_window", "{\"session_id\":$sid,\"layout\":$layout}")?
+    let ids = field(window, "block_ids")
+    let .Some(id) = ids.at_view(0) else { fail rex_error("Rex created a window without a block.") }
+    id.as_str() ?? fail rex_error("Missing Rex block ID.")
+}
+
+priv fn terminal_rpc(mut c: RexControl, block: str, method: str, args: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let session = c.session.clone()
+    session_terminal_rpc(mut c, (session, block.clone()), method, args)?
+}
+
+priv fn session_terminal_rpc(mut c: RexControl, target: (str, str), method: str, args: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let (session, block) = target
+    let sid = quoted(session)
+    let id = quoted(block)
+    rpc(mut c, "block.method", "{\"session_id\":$sid,\"block_id\":$id,\"method\":\"$method\",\"args\":$args}")?
+}
+
+priv fn mouse_payload(e: vt.MouseEvent) -> str {
+    let x = e.col
+    let y = e.row
+    let dx: i32 = if e.button is .WheelRight { 1 } else if e.button is .WheelLeft { -1 } else { 0 }
+    let dy: i32 = if e.button is .WheelDown { 1 } else if e.button is .WheelUp { -1 } else { 0 }
+    if dx != 0 || dy != 0 {
+        return "{\"type\":\"wheel\",\"payload\":{\"x\":$x,\"y\":$y,\"delta_x\":$dx,\"delta_y\":$dy}}"
+    }
+    let action = match e.action { .Press => "press", .Move => "motion", .Release => "release" }
+    let button = match e.button {
+        .Left => ",\"button\":\"left\"", .Middle => ",\"button\":\"middle\"",
+        .Right => ",\"button\":\"right\"", _ => "",
+    }
+    let mods: str = if e.mods.shift { "shift" } else { "" }
+    if e.mods.alt { mods = if mods.is_empty() { "alt" } else { "$mods+alt" } }
+    if e.mods.ctrl { mods = if mods.is_empty() { "ctrl" } else { "$mods+ctrl" } }
+    "{\"type\":\"mouse\",\"payload\":{\"x\":$x,\"y\":$y,\"action\":\"$action\",\"mods\":\"$mods\"$button}}"
+}
+
+priv fn finished_notice(code: i64) -> str {
+    if code < 0 { "Program ended. Super+W to close" }
+    else { "Exited with status $code. Super+W to close" }
+}
+
+priv fn input_pending(p: View) -> bool { !p.tx.is_empty() || !p.rex_mouse.is_empty() }
+
+priv fn write_rex(mut c: RexControl, mut p: View)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !input_pending(p) { return }
+    if p.exit_code is .Some(_) { discard_input(mut p); return }
+    let n = std.num.min(65536u64, p.tx.len())
+    if !p.rex_mouse.is_empty() {
+        if p.rex_mouse[0].at == p.sent {
+            // As for terminal writes, retain the pending marker until the
+            // acknowledgement. Recovery discards it without replaying.
+            let event = mouse_payload(p.rex_mouse[0].event)
+            let sid = quoted(c.session)
+            let id = quoted(p.block_id)
+            let _ = rpc(mut c, "block.event", "{\"session_id\":$sid,\"block_id\":$id,\"event\":$event}")?
+            let _ = p.rex_mouse.remove(0) ?? fail rex_error("Missing Rex mouse event.")
+            return
+        }
+        n = std.num.min(n, p.rex_mouse[0].at - p.sent)
+    }
+    let bytes = p.tx.view_of()
+    while n < bytes.len && n > 0 && (bytes[n] & 0xc0) == 0x80 { n -= 1 }
+    if n == 0 { fail rex_error("Invalid terminal input for Rex.") }
+    let input = std.text.from_utf8_slice(bytes[0..n]) ?? fail rex_error("Rex requires UTF-8 terminal input.")
+    let data = quoted(input)
+    let response = terminal_rpc(mut c, p.block_id, "write", "{\"data\":$data}")?
+    if number_field(response, "bytes_written") != n { fail rex_error("Incomplete Rex terminal write.") }
+    p.tx.consume(n)
+    p.sent += n
+}

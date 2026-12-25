@@ -1,0 +1,65 @@
+namespace blood_rex_pty
+
+priv fn expect_size(path: str, size: str)
+    needs { std.sys.Fs, std.sys.SleepSys, std.sys.Stdio } fails { std.sys.IoError }
+{
+    wait_file(path)?
+    let value = std.sys.Fs.read(path)?
+    if !std.bytes.eq(value.view_of(), size) {
+        let actual = std.text.from_utf8_lossy(value.view_of())
+        std.sys.Stdio.eprintln("Expected $size at $path, got $actual")
+        fail std.sys.io(.Invalid, path)
+    }
+}
+
+/// The text console inherits its PTY dimensions and overlays the sidebar.
+/// Resizing and switching sessions must keep those dimensions in sync.
+priv fn console_sizes(home: str, laptop: str, socket: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.SleepSys, std.os.Libc,
+        std.sys.ProcSys, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let root = std.sys.Fs.resolve(".")?
+    let _ = std.sys.Fs.copy_file("$root/bin/blood-rex-probe", "$home/probe")?
+    {
+        let d = start(home, ["--new", "-s", "first"], Options { socket: socket.clone() })?
+        defer stop(move d)
+        d.expect("REX_READY>")?
+        d.send(b"BLOOD_REX_TEST_PROBE=1 ./probe size-first\r")?
+        d.expect("SIZE_FIRST")?
+        d.send(b"\x1d")?
+        d.finish(.Exited(0))?
+    }
+    let profile = "BLOOD_REX_TEST_PROBE=1 ./probe size-second\n"
+    std.sys.write_text("$laptop/.bash_profile", profile)?
+    std.sys.write_text("$laptop/.bashrc", profile)?
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut pipe, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+    let reader = std.os.from_raw(pipe.read)
+    let writer = std.os.from_raw(pipe.write)
+    defer std.os.close_quiet(move reader)
+    defer std.os.close_quiet(move writer)
+    let _ = std.os.Libc.fcntl(pipe.read, std.os.F_SETFD, 0)?
+    let opts = Options { socket: socket.clone(), native: true, pointer: pipe.read }
+    let d = start(home, ["--new", "-s", "second"], opts)?
+    defer stop(move d)
+    wait_file("$home/size-ready")?
+    d.send(b"\x31\xb1\x1c\x9c")? // n, Enter
+    expect_size("$home/narrow", "23 90\n")?
+    d.child.resize(pty.WinSize.new(40, 120))?
+    d.expect("\x1b[40;1H")?
+    d.send(b"\x13\x93\x1c\x9c")? // r, Enter
+    expect_size("$home/wide", "39 120\n")?
+    d.send(b"\x7d\x35\xb5\xfd")?
+    d.expect("SESSIONS")?
+    d.expect("first")?
+    // First session on the third line of the list.
+    let _ = std.os.Libc.write(pipe.write, b"X\x64Y\x02d\x00u\x00")?
+    d.expect("SIZE_FIRST")?
+    d.send(b"\x7d\x35\xb5\xfd")? // close the list
+    d.expect("SIZE_FIRST")?
+    d.send(b"\x14\x94\x1c\x9c")? // t, Enter
+    expect_size("$home/selected", "39 120\n")?
+    d.send(b"\x7d\x20\xa0\xfd")?
+    d.finish(.Exited(0))?
+}

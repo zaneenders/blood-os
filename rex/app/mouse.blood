@@ -1,0 +1,174 @@
+/// Translate host mouse reports using the focused terminal's current modes.
+namespace blood_rex
+
+priv fn mouse_button(kind: u8, button: u8) -> vt.MouseButton {
+    if kind == terminal.MOUSE_SCROLL_UP { return .WheelUp }
+    if kind == terminal.MOUSE_SCROLL_DOWN { return .WheelDown }
+    if kind == terminal.MOUSE_SCROLL_LEFT { return .WheelLeft }
+    if kind == terminal.MOUSE_SCROLL_RIGHT { return .WheelRight }
+    if kind == terminal.MOUSE_MOVE { return .None }
+    match button {
+        0 => .Left,
+        1 => .Middle,
+        2 => .Right,
+        4 | 5 => .Extra(button - 4),
+        _ => .None,
+    }
+}
+
+/// Legacy X10 mouse reports use arbitrary bytes for coordinates. Rex's write
+/// method accepts UTF-8, so send those as ordered block events instead.
+@derive(Copy)
+priv struct RexMouse {
+    priv at: u64,
+    priv event: vt.MouseEvent,
+}
+
+priv fn enqueue_mouse(mut p: View, ev: vt.MouseEvent, bytes: [u8]) -> bool {
+    if !p.block_id.is_empty() && p.term.modes().mouse_encoding is .X10 &&
+        bytes.len == 6 && std.bytes.starts_with(bytes, b"\x1b[M") {
+        if p.rex_mouse.len() >= 1024 { return false }
+        p.rex_mouse.push(RexMouse { at: p.sent + p.tx.len(), event: ev })
+        return true
+    }
+    enqueue(mut p, bytes)
+}
+
+/// Finish a drag before changing windows or entering history. The physical
+/// release may arrive over a different application, which must not receive it.
+priv fn release_mouse(mut p: View) {
+    cancel_selection_drag(mut p)
+    for b in 0..6u64 {
+        if p.pressed[b] is .Some(ev) {
+            let release = vt.MouseEvent { action: .Release, ..ev }
+            let data = p.term.encode_mouse(release)
+            let _ = enqueue_mouse(mut p, release, data.view_of())
+            p.pressed[b] = .None
+        }
+    }
+}
+
+priv fn mouse_input(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mods: u8, sub_x: u8, sub_y: u8) {
+    let dx = sub_x.to_u64() * w.cell_width / 256
+    let dy = sub_y.to_u64() * w.cell_height / 256
+    mouse_at(mut w, kind, button, col, row, mods, dx, dy)
+}
+
+priv fn mouse_at(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mods: u8, dx: u64, dy: u64) {
+    if !w.sidebar.closing.block.is_empty() {
+        if kind == terminal.MOUSE_RELEASE && button == 0 {
+            release_sidebar_close(mut w, col, row)
+            return
+        }
+        if kind == terminal.MOUSE_DRAG { return }
+        w.sidebar.closing = ContextTarget {}
+    }
+    if remote_blocked(w) || action_mouse(mut w, kind, button, col, row) { return }
+    if pane_pending(w) || w.panes.empty || !w.panes.confirm.is_empty() { return }
+    if drag_pane(mut w, kind, button, col, row) || remote_click(mut w, kind, button, col, row) { return }
+    if docked(w) {
+        let inside = w.sidebar.open && col >= content_cols(w)
+        let release = kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE
+        if w.sidebar.open && (inside || kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE) {
+            sidebar_mouse(mut w, kind, button, col, row)
+        }
+        if inside && !release { return }
+        if sidebar_focused(w) && !release {
+            // A click leaving search should select the pane under the
+            // pointer without sending a mouse press to the application.
+            if w.sidebar.host.is_empty() && !selecting_session(w.sidebar) && kind == terminal.MOUSE_PRESS &&
+                button == 0 && pane_mode(w) {
+                pane_mouse(mut w, kind, button, col, row, mods, dx, dy)
+            } else if kind != terminal.MOUSE_MOVE { sidebar_mouse(mut w, kind, button, col, row) }
+            return
+        }
+        terminal_mouse(mut w, kind, button, col, row, mods, dx, dy)
+        return
+    }
+    if w.rex && w.bar && w.rows >= 3 && row == w.rows - 1 &&
+        kind == terminal.MOUSE_PRESS && button == 0 && w.notice.is_empty() {
+        let (left, right) = w.session_link ?? (0u64, 0u64)
+        if (w.cols >= 45 && col < 11) || (col >= left && col < right) {
+            toggle_sidebar(mut w)
+            return
+        }
+        if tab_at(w, col) is .Some(slot) { browse_slot(mut w, slot); return }
+    }
+    if w.sidebar.open { sidebar_mouse(mut w, kind, button, col, row); return }
+    terminal_mouse(mut w, kind, button, col, row, mods, dx, dy)
+}
+
+priv fn terminal_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mods: u8, dx: u64, dy: u64) {
+    if kind == terminal.MOUSE_LEAVE { release_mouse(mut w.views[w.active]); return }
+    if pane_mode(w) { pane_mouse(mut w, kind, button, col, row, mods, dx, dy); return }
+    view_mouse(mut w, w.active, kind, button, col, row, mods, dx, dy)
+}
+
+priv fn view_mouse(mut w: Workspace, i: u64, kind: u8, button: u8,
+    col: u64, row: u64, mods: u8, dx: u64, dy: u64)
+{
+    let rows = w.views[i].term.rows()
+    let cols = w.views[i].term.cols()
+    if w.rex && kind == terminal.MOUSE_PRESS && button == 0 && mods == terminal.MOD_CTRL &&
+        col < cols && row < rows && copy_terminal_link(mut w, i, col, row) { return }
+    if selection_mouse(mut w, i, kind, button, col, row, mods) { return }
+    let b = button.to_u64()
+    if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_DRAG {
+        if b >= 6 || w.views[i].pressed[b] is .None { return }
+        if kind == terminal.MOUSE_RELEASE { w.views[i].pressed[b] = .None }
+    }
+    let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    if w.views[i].exit_code is .Some(_) {
+        if wheel { scroll_view(mut w, i, .Delta(if kind == terminal.MOUSE_SCROLL_UP { 3 } else { -3 })) }
+        return
+    }
+    let history = w.views[i].term.viewport_offset() != 0
+    let tracking = w.views[i].term.modes().mouse_tracking
+    let alt = w.views[i].term.is_alt_screen()
+    if wheel && !alt && (history || tracking is .None || tracking is .X10 || (mods & terminal.MOD_SHIFT) != 0) {
+        scroll_view(mut w, i, .Delta(if kind == terminal.MOUSE_SCROLL_UP { 3 } else { -3 }))
+        return
+    }
+    // Keep history read-only. A drag ending on the bar still needs its release.
+    if history || (tracking is .None && (!alt || !wheel)) { return }
+    if (row >= rows || col >= cols) && kind != terminal.MOUSE_RELEASE { return }
+    let x = std.num.min(col, cols - 1)
+    let y = std.num.min(row, rows - 1)
+    let action: vt.MouseAction = if kind == terminal.MOUSE_RELEASE { .Release }
+        else if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_MOVE { .Move } else { .Press }
+    let ev = vt.MouseEvent {
+        button: mouse_button(kind, button), action, mods: vt.KeyMods.from_ui_bits(mods),
+        col: x, row: y,
+        px_x: (x * w.cell_width + dx).to_u32(),
+        px_y: (y * w.cell_height + dy).to_u32(),
+    }
+    let data = w.views[i].term.encode_mouse(ev)
+    if data.is_empty() { return }
+    if !enqueue_mouse(mut w.views[i], ev, data.view_of()) {
+        w.notice = "Input queue full"
+        w.status_dirty = true
+    } else if b < 6 && !(tracking is .X10) && (kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_DRAG) {
+        w.views[i].pressed[b] = .Some(ev)
+    }
+}
+
+/// When the pointer is hidden, keep scrolling at the middle of the
+/// application so an invisible pointer over a prompt cannot swallow input.
+priv fn console_scroll(mut w: Workspace, ticks: i32, mods: u8) {
+    if ticks == 0 || !w.mouse { return }
+    let kind = if ticks > 0 { terminal.MOUSE_SCROLL_UP } else { terminal.MOUSE_SCROLL_DOWN }
+    let count = if ticks > 0 { ticks } else { -ticks }
+    if sidebar_focused(w) && !w.pointer.visible {
+        move_sidebar(mut w.sidebar, ticks < 0, count.to_u64())
+        w.sidebar.first = sidebar_first(w)
+        w.status_dirty = true
+        return
+    }
+    for step in 0..count.to_u64() {
+        if w.pointer.visible { point_event(mut w, kind, 0, mods) }
+        else {
+            view_mouse(mut w, w.active, kind, 0, w.views[w.active].term.cols() / 2, w.views[w.active].term.rows() / 2, mods,
+                w.cell_width / 2, w.cell_height / 2)
+        }
+    }
+}

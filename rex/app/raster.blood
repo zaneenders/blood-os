@@ -1,0 +1,171 @@
+/// Shared software image compositor. A block terminal gets two samples per
+/// cell. Desktop windows use the full cell resolution.
+namespace blood_rex
+
+priv struct Canvas {
+    priv width: u64 = 0,
+    priv height: u64 = 0,
+    priv cw: u64 = 1,
+    priv ch: u64 = 2,
+    priv left: u64 = 0,
+    priv top: u64 = 0,
+    // Source offset when the server owner's terminal exceeds the local pane.
+    priv origin_x: u64 = 0, priv origin_y: u64 = 0,
+    priv pixels: Vec<u32> = Vec.new<u32>(),
+    priv letters: Vec<Letter> = [],
+    priv png: Vec<u8> = Vec.new<u8>(),
+    priv png_gen: u64 = 0,
+    priv owner: u64 = 0,
+}
+
+priv fn canvas_size(mut c: Canvas, t: vt.Terminal, cw: u64, ch: u64, rows: u64) {
+    canvas_grid(mut c, t, cw, ch, t.cols(), rows, 0, 0)
+}
+
+priv fn canvas_grid(mut c: Canvas, t: vt.Terminal, cw: u64, ch: u64, cols: u64, rows: u64, left: u64, top: u64) {
+    c.cw = cw
+    c.ch = ch
+    c.origin_x = 0
+    c.origin_y = 0
+    c.left = left
+    c.top = top
+    c.width = cols * cw
+    c.height = rows * ch
+    if c.owner != t.instance_id() {
+        c.png.clear()
+        c.png_gen = 0
+        c.owner = t.instance_id()
+    }
+    let count = c.width * c.height
+    let base = if top == 0 { 0u32 } else { packed(t.palette_color(.Background)) }
+    if c.pixels.len() != count { c.pixels = Vec.filled<u32>(count, base) }
+    else { for i in 0..count { c.pixels[i] = base } }
+}
+
+priv fn packed(rgb: vt.Rgb) -> u32 {
+    0xff000000u32 | (rgb.r.to_u32() << 16) | (rgb.g.to_u32() << 8) | rgb.b.to_u32()
+}
+
+priv fn unpack(v: u32) -> vt.Color {
+    .Rgb { r: ((v >> 16) & 255).to_u8(), g: ((v >> 8) & 255).to_u8(), b: (v & 255).to_u8() }
+}
+
+priv fn resolve_color(t: vt.Terminal, color: vt.Color, bg: bool) -> u32 {
+    match color {
+        .Default => packed(t.palette_color(if bg { .Background } else { .Foreground })),
+        .Indexed(i) => packed(t.palette_color(.Palette(i))),
+        .Rgb { r, g, b } => packed(vt.Rgb.new(r, g, b)),
+    }
+}
+
+priv fn mix_channel(a: u32, b: u32, alpha: u32) -> u32 {
+    ((a & 255) * alpha + (b & 255) * (255 - alpha) + 127) / 255
+}
+
+priv fn composite(src: u32, dst: u32, alpha: u32) -> u32 {
+    if alpha == 255 { return src }
+    0xff000000u32 | (mix_channel(src >> 16, dst >> 16, alpha) << 16)
+        | (mix_channel(src >> 8, dst >> 8, alpha) << 8) | mix_channel(src, dst, alpha)
+}
+
+priv fn raster_bytes(mut c: Canvas, t: vt.Terminal, d: ImageDraw, img: vt.KittyImage,
+                     data: [u8], channels: u64, blocks: bool) {
+    let stride = img.width.to_u64()
+    if data.len != stride * img.height.to_u64() * channels { return }
+    if d.x + d.width > stride || d.y + d.height > img.height.to_u64() { return }
+    let x = d.col * c.cw + (if blocks { 0 } else { d.dx })
+    let y = d.row * c.ch + (if blocks { 0 } else { d.dy })
+    let width = if !blocks { d.pixel_width } else { d.cols * c.cw }
+    let height = if !blocks { d.pixel_height } else { d.rows * c.ch }
+    let ox = c.origin_x * c.cw
+    let oy = c.origin_y * c.ch
+    let right = std.num.min(ox + c.width - c.left * c.cw, std.num.min(t.cols() * c.cw, x + width))
+    let bottom = std.num.min(oy + c.height - c.top * c.ch, std.num.min(t.rows() * c.ch, y + height))
+    if x >= right || y >= bottom { return }
+    for py in std.num.max(y, oy)..bottom {
+        let sy = d.y + ((py - y) * 2 + 1) * d.height / (height * 2)
+        for px in std.num.max(x, ox)..right {
+            let sx = d.x + ((px - x) * 2 + 1) * d.width / (width * 2)
+            let start = (sy * stride + sx) * channels
+            let a = if channels == 4 { data[start + 3].to_u32() } else { 255u32 }
+            if a == 0 { continue }
+            let dest = (py - oy + c.top * c.ch) * c.width + px - ox + c.left * c.cw
+            let bg = c.pixels[dest]
+            if blocks && (d.z < 0 || (bg == 0 && a < 255)) {
+                let style = t.style_at(py / 2, px)
+                if d.z < 0 {
+                    let cell = t.cell(py / 2, px)
+                    if cell.codepoint() > 32 || cell.tag() is .Grapheme || cell.width() is .WideTail { continue }
+                    if d.z < -1073741824 && !(style.bg() is .Default) { continue }
+                }
+                if bg == 0 { bg = resolve_color(t, style.bg(), true) }
+            }
+            let rgb = vt.Rgb.new(data[start], data[start + 1], data[start + 2])
+            c.pixels[dest] = composite(packed(rgb), bg, a)
+        }
+    }
+}
+
+priv fn raster_data(mut c: Canvas, t: vt.Terminal, d: ImageDraw, img: vt.KittyImage, data: vt.KittyImageData, blocks: bool) {
+    match data {
+        .Rgb(b) => raster_bytes(mut c, t, d, img, b.view_of(), 3, blocks),
+        .Rgba(b) => raster_bytes(mut c, t, d, img, b.view_of(), 4, blocks),
+        .Png { bytes, .. } => {
+            if c.png_gen != d.generation {
+                c.png.clear()
+                c.png_gen = d.generation
+                let caps = image.Caps { max_pixels: 16_777_216, max_chunks: image.DEFAULT_MAX_CHUNKS }
+                let decoded = try { image.png_decode(bytes.view_of(), caps, .Libpng)? } catch {
+                    image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return,
+                }
+                if decoded.w != img.width || decoded.h != img.height { return }
+                c.png = move decoded.pixels
+            }
+            let png = move c.png
+            c.png = Vec.new<u8>()
+            raster_bytes(mut c, t, d, img, png.view_of(), 4, blocks)
+            c.png = move png
+        },
+    }
+}
+
+priv fn raster_image(mut c: Canvas, t: vt.Terminal, d: ImageDraw, blocks: bool) {
+    let img = t.sink.kitty.images[d.index]
+    if img.current_frame < 2 { raster_data(mut c, t, d, img, img.root, blocks) }
+    else { raster_data(mut c, t, d, img, img.frames[img.current_frame.to_u64() - 2].data, blocks) }
+}
+
+priv fn paint_blocks(mut out: std.bytes.Bytes, c: Canvas, t: vt.Terminal, console: bool) {
+    paint_blocks_at(mut out, c, t, console, 0, 0)
+}
+
+priv fn paint_blocks_at(mut out: std.bytes.Bytes, c: Canvas, t: vt.Terminal, console: bool, x: u64, y: u64) {
+    for row in 0..std.num.min(t.rows() - c.origin_y, c.height/2) {
+        let next = t.cols()
+        let last_fg: u32 = 0
+        let last_bg: u32 = 0
+        for col in 0..std.num.min(t.cols() - c.origin_x, c.width) {
+            let at = row * 2 * c.width + col
+            let fg = c.pixels[at]
+            let bg = c.pixels[at + c.width]
+            if fg == 0 && bg == 0 { continue }
+            if fg == 0 || bg == 0 {
+                let base = resolve_color(t, t.style_at(row + c.origin_y, col + c.origin_x).bg(), true)
+                if fg == 0 { fg = base }
+                if bg == 0 { bg = base }
+            }
+            if col != next { position(mut out, row + y, col + x) }
+            if fg != last_fg || bg != last_bg {
+                out.push_str("\x1b[0")
+                color_code(mut out, t, unpack(fg), false, console)
+                color_code(mut out, t, unpack(bg), true, console)
+                out.push_byte('m')
+                last_fg = fg
+                last_bg = bg
+            }
+            out.push_str(if fg == bg { " " } else { "▀" })
+            next = col + 1
+        }
+        if next != t.cols() || last_fg != 0 { out.push_str("\x1b[0m") }
+    }
+}

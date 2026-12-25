@@ -1,0 +1,240 @@
+namespace desktop
+
+test "launcher opens graphical Ladybird beside a live Rex xdg window and cycles focus" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena,
+        linuxvt.Native, pty.PtySys, wayland.Linux } {
+        if std.sys.Env.var("BLOOD_TEST_LADYBIRD") != .Some("1") { return }
+        provide { linuxvt.Driver } {
+            let temp = std.test.TempDir.new_in("/tmp", "bos-launch")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let home = temp.path()
+            let socket = "$home/rex.sock"
+            let server = private_server(home, socket)?
+            defer stop_server(move server)
+            let grid = [0u32; 4]
+            assert linuxvt.Console.offscreen(mut grid, 1280, 800, 18)
+            defer linuxvt.Console.close()
+            let w = layout(1280, 800, grid[2].to_u64(), grid[3].to_u64(), true)
+            let t = blood_rex.Transport.new(socket, home)
+            defer blood_rex.Transport.close(move t)
+            let h = open_way(w)?
+            defer close_way(move h)
+            assert h.profile == "blood-os-1" || std.sys.Env.var("BLOOD_LADYBIRD_TEMPORARY") == .Some("1")
+            h.profile = ""
+            prepare_way(mut h, mut w, mut t, WayOptions {})?
+            t.attach(mut w.client, "launcher", .Create)?
+            expect(mut w, mut t, "blood-os >")?
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert h.servers[0].local_active() && h.servers[0].title() == "Rex"
+            assert !w.way.local_pixels.is_empty() && w.way.local_pixels == w.client.frame_pixels()
+            let id = w.client.session()
+            handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            desktop_paste(mut w, "lady")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            let until = std.perf.now_ns()+15_000_000_000
+            while !w.way.shown {
+                way_turn(mut h, mut w, std.perf.now_ns())
+                assert !h.clients.is_empty() && std.perf.now_ns() < until
+                let _ = std.sys.SleepSys.usleep(10000)
+            }
+            assert !w.way.opening && !h.servers[0].local_active() && w.way.front != 0
+            assert !w.way.pixels.is_empty() && w.client.session() == id
+            let spaces = Vec.new_linear<Space>()
+            defer close_spaces(move spaces)
+            let first = h.path.clone()
+            let keys = ConsoleKeys {}
+            provide { KeyboardDriver } {
+                keys.layout[57] = ' '
+                desktop_console_input(mut keys, mut w, b"\x7d\x39\xb9\xfd")
+                assert w.launcher.open && w.way.shown
+                desktop_console_input(mut keys, mut w, b"\x01\x81")
+                assert !w.launcher.open && w.way.shown
+                desktop_console_input(mut keys, mut w, b"\x7d\x03\x83\xfd")
+                spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+                assert w.space == 2 && w.home && !w.way.shown && w.occupied[0]
+                assert h.path != first && !t.active() && w.client.tab(2) is .None
+                desktop_console_input(mut keys, mut w, b"\x7d\x02\x82\xfd")
+                spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+                way_turn(mut h, mut w, std.perf.now_ns())
+                assert w.space == 1 && w.way.shown && h.path == first && w.client.session() == id
+            }
+            for shown in [false, true, false] {
+                handle_key(mut w, terminal.KEY_TAB, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                way_turn(mut h, mut w, std.perf.now_ns())
+                assert w.way.shown == shown && h.servers[0].local_active() != shown
+            }
+            handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert w.way.shown && h.clients.len() == 1
+            handle_key(mut w, 'q', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            while w.way.shown {
+                way_turn(mut h, mut w, std.perf.now_ns())
+                assert std.perf.now_ns() < until
+                let _ = std.sys.SleepSys.usleep(10000)
+            }
+            assert h.servers[0].local_active() && w.client.session() == id
+            // Start the browser on an empty desktop. Its lifetime and input
+            // must be independent of the terminal left on the first one.
+            handle_key(mut w, '2', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+            let web = browser_button(w)
+            assert h.profile == "blood-os-2" || std.sys.Env.var("BLOOD_LADYBIRD_TEMPORARY") == .Some("1")
+            h.profile = ""
+            click_at(mut w, web.x+web.w/2, web.y+web.h/2)
+            let deadline = std.perf.now_ns()+15_000_000_000
+            while !w.way.shown {
+                way_turn(mut h, mut w, std.perf.now_ns())
+                assert !h.clients.is_empty() && std.perf.now_ns() < deadline
+                let _ = std.sys.SleepSys.usleep(10000)
+            }
+            assert w.space == 2 && !t.active() && w.home && w.way.browser
+            assert w.client.session().is_empty() && !w.picker.open
+            let window = w.way.front
+            handle_key(mut w, '1', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert w.space == 1 && w.occupied[1] && !w.way.shown && w.client.session() == id
+            handle_key(mut w, '2', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert w.way.shown && w.way.front == window && h.clients.len() == 1
+            handle_key(mut w, 'q', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            while w.way.shown {
+                way_turn(mut h, mut w, std.perf.now_ns())
+                assert std.perf.now_ns() < deadline
+                let _ = std.sys.SleepSys.usleep(10000)
+            }
+            assert w.home && !w.picker.open && !t.active()
+        }
+    }
+}
+
+test "launcher intercepts search paste repeats and mouse over Rex and Wayland" {
+    for browser in [true, false] {
+        let w = sample()
+        w.way.enabled = true
+        if browser { w.way.front = 1; show_way(mut w, true) }
+        handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_REPEAT, .None)
+        assert w.launcher.open
+        let count = w.way.events.len()
+        desktop_paste(mut w, "LADY")
+        assert w.launcher.items.len() == 1 && w.launcher.items[0].action == .Browser
+        let b = launch_bounds(w)
+        click_at(mut w, b.x+4*w.cell_width, b.y+5*w.cell_height)
+        assert !w.launcher.open && w.way.launch && w.client.take_input().is_empty()
+        assert w.way.events.len() == count
+        handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        desktop_paste(mut w, "missing")
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert w.launcher.open && w.launcher.items.is_empty()
+        handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert !w.launcher.open && w.way.shown == browser
+    }
+}
+
+test "settings and numbered spaces work at minimum layout without consuming Rex tabs" {
+    let w = layout(400, 285, 10, 19, false)
+    click_at(mut w, 40, 15)
+    let b = launch_bounds(w)
+    assert w.launcher.open && b.x+b.w <= w.width && b.y+b.h <= w.height
+    desktop_paste(mut w, "settings")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.launcher.settings
+    desktop_paste(mut w, "tabs")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.launcher.open && !w.show_tabs
+    let edge = Nested {}
+    nested_input(mut edge, mut w, b"\x1b[50;9u\x1b[32;9u", false, 1)
+    assert w.next_space == 2 && !w.launcher.open && !w.after_space.events.is_empty()
+    assert w.client.tab(2) is .None && w.client.take_input().is_empty()
+}
+
+test "an empty space launches Ladybird without opening Rex even on a small display" {
+    for cols in [40u64, 43u64, 128u64] {
+        let w = layout(cols*10, 285, 10, 19, true)
+        w.home = true
+        assert browser_button(w).w == 0
+        w.way.enabled = true
+        let web = browser_button(w)
+        let rex = rex_button(w)
+        assert rex.x+rex.w < web.x && web.x+web.w <= w.width && web.w >= 16*w.cell_width
+        click_at(mut w, web.x+web.w/2, web.y+web.h/2)
+        assert w.home && w.way.launch && !w.picker.open && w.target is .None
+        assert !w.desktop_press && w.client.take_input().is_empty()
+    }
+}
+
+test "launcher takes focus from a running terminal and gives it back once" {
+    let w = sample()
+    w.client.feed(b"\x1b[?1004h")
+    toggle_launcher(mut w)
+    assert (w.client.take_input().to_str() ?? "") == "\x1b[O"
+    desktop_paste(mut w, "lady")
+    assert w.launcher.items[0].detail == "Wayland off"
+    close_launcher(mut w)
+    close_launcher(mut w)
+    assert (w.client.take_input().to_str() ?? "") == "\x1b[I"
+}
+
+test "desktop bar targets agree with the displayed spaces and launcher" {
+    let w = sample()
+    let b = launcher_button(w)
+    click_at(mut w, b.x+5, b.y+4)
+    assert w.launcher.open
+    click_at(mut w, 1, 1)
+    assert !w.launcher.open
+    let strip = space_strip(w)
+    click_at(mut w, strip.x+strip.w-1, 5)
+    assert w.next_space == 9
+}
+
+test "spaces preserve separate Rex desktops and service the background display" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys, wayland.Linux } {
+        provide { linuxvt.Driver } {
+            let w = sample()
+            w.rex = false
+            w.client.feed(b"space one")
+            let spaces = Vec.new_linear<Space>()
+            defer close_spaces(move spaces)
+            let t = blood_rex.Transport.new("", "")
+            defer blood_rex.Transport.close(move t)
+            let h = start_way(mut w, .Required)?
+            defer close_way(move h)
+            prepare_way(mut h, mut w, mut t, WayOptions {})?
+            let path = h.path.clone()
+            w.capture = .Recording
+            w.diagnostics.enabled = true
+            let _ = account_frame(mut w.diagnostics.frames, 1, 2, 3, 4, 5, true)
+            // Mouse release and the space shortcut can arrive together,
+            // before the next clipboard turn.
+            w.client.mouse(terminal.MOUSE_PRESS, 0, 0, 0, 0)
+            w.client.mouse(terminal.MOUSE_RELEASE, 0, 8*w.cell_width, 0, 0)
+            handle_key(mut w, '2', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+            assert w.space == 2 && w.home && w.launcher.open && w.capture == .Recording
+            assert w.status.clip.text == "space one" && w.status.clip.revision == 1
+            assert w.launcher.query == "space one"
+            set_clipboard(mut w.status.clip, "new text", 0)
+            assert h.path == "$path-2" && w.way.enabled && !t.active()
+            assert !w.client.line(0).contains("space one")
+            w.client.feed(b"space two")
+            for n in [3u64, 1, 2, 3, 2, 1] {
+                handle_key(mut w, 48+n.to_u32(), terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+                assert w.space == n && !w.launcher.open && w.capture == .Recording
+                assert w.client.take_copy().is_none() && w.status.clip.text == "new text"
+                assert w.diagnostics.enabled && recent_work(w.diagnostics.frames).updates == 1
+                if n == 1 { assert w.client.line(0).contains("space one") && h.path == path }
+                if n == 2 { assert w.client.line(0).contains("space two") && w.home }
+                assert spaces.len() == 2 && !spaces[0].desktop.way.focused && !spaces[1].desktop.way.focused
+            }
+        }
+    }
+}

@@ -1,0 +1,198 @@
+/// Drive a real Blood Rex process on a private Linux pseudo-terminal. Each test
+/// owns its home directory and passes a minimal environment to the child.
+namespace blood_rex_pty
+
+priv const STARTUP: str = "PS1='window-'\"\x24BLOOD_REX_WINDOW\"'> '\n"
+priv const PROMPT: str = "window-1>"
+priv const TIMEOUT_NS: u64 = 4_000_000_000
+
+priv struct Options {
+    priv term: str = "linux",
+    priv socket: str = "",
+    priv launch_dir: str = "",
+    priv shell: str = "",
+    priv native: bool = false,
+    priv deny: bool = false,
+    priv pointer: i32 = -1,
+}
+
+pub struct Session {
+    priv child: pty.Pty,
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv home: str,
+}
+
+priv fn start(home: str, args: [str], opts: Options) -> Session
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+    fails { std.sys.IoError }
+{
+    let root = std.sys.Fs.resolve(".")?
+    let bin = if opts.native { "$home/blood-rex" } else { "$root/bin/blood-rex" }
+    let env: Vec<(str, str)> = [
+        ("HOME", home.clone()), ("TERM", opts.term.clone()), ("LANG", "C.UTF-8"),
+        ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"),
+        ("BLOOD_REX_TEST_PROBE", "$root/bin/blood-rex-probe"),
+        ("BLOOD_REX_TEST_PROGRAM", bin.clone()),
+    ]
+    if !opts.shell.is_empty() { env.push(("BLOOD_REX_SHELL", opts.shell.clone())) }
+    let mode = "$home/mode"
+    std.sys.Fs.write_atomic(mode, b"\x03\x00\x00\x00")?
+    if opts.native {
+        if opts.deny { env.push(("BLOOD_REX_TEST_DENY", "1")) }
+        if opts.pointer >= 0 {
+            let reader = opts.pointer
+            env.push(("BLOOD_REX_TEST_POINTER", "$reader"))
+        }
+    }
+    let cwd = if opts.launch_dir.is_empty() { home.clone() } else { opts.launch_dir.clone() }
+    let settings = pty.SpawnOptions { size: pty.WinSize.new(24, 90), cwd, env: .Clear(move env) }
+    let argv: Vec<str> = []
+    if opts.socket.is_empty() { argv.push("--standalone") }
+    else { argv.push("--socket"); argv.push(opts.socket.clone()) }
+    for arg in args { argv.push(arg.clone()) }
+    let child = pty.Pty.spawn(bin, argv.view_of(), settings)?
+    Session { child: move child, home: home.clone() }
+}
+
+priv fn stop(move d: Session) needs { std.os.Libc, pty.PtySys } {
+    let Session { child, .. } = move d
+    let _ = pty.Pty.kill_and_close(move child)
+}
+
+pub fn Session.has(d: Session, token: [u8]) -> bool {
+    std.bytes.find(d.out.view_of(), 0, d.out.len(), token) < d.out.len()
+}
+
+pub fn Session.send(mut d: Session, data: [u8])
+    needs { std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    d.out.clear()
+    d.child.write_all(data)?
+}
+
+pub fn Session.drain(mut d: Session, wait_ms: i64)
+    needs { std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let deadline = std.perf.now_ns() + 80_000_000u64
+    let delay = wait_ms
+    while !d.child.is_eof() && std.perf.now_ns() < deadline {
+        let n = try { d.child.read_within(mut d.out, std.time.millis(delay))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return,
+            _ => ?,
+        }
+        if n == 0 { break }
+        delay = 2
+    }
+}
+
+pub fn Session.expect(mut d: Session, token: str, start: u64 = 0)
+    needs { std.os.Libc, pty.PtySys, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let deadline = std.perf.now_ns() + TIMEOUT_NS
+    while std.bytes.find(d.out.view_of(), start, d.out.len(), token) == d.out.len() {
+        if d.child.is_eof() || std.perf.now_ns() >= deadline {
+            let at = if d.out.len() > 600 { d.out.len() - 600 } else { 0u64 }
+            let text = std.text.from_utf8_lossy(d.out.view_of()[at..d.out.len()])
+            std.sys.Stdio.eprintln("Expected '$token' in terminal output '$text'")
+            fail std.sys.io(.TimedOut, token)
+        }
+        d.drain(40)?
+    }
+}
+
+// Repainting the command echo can include an earlier prompt. Wait for the
+// shell to regain the terminal before sending Ctrl+D or another command.
+pub fn Session.prompt_after(mut d: Session, output: str)
+    needs { std.os.Libc, pty.PtySys, std.sys.Stdio } fails { std.sys.IoError }
+{
+    d.expect(output)?
+    let end = std.bytes.find(d.out.view_of(), 0, d.out.len(), output) + output.len()
+    d.expect(PROMPT, end)?
+}
+
+pub fn Session.mode(d: Session) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.read("${d.home}/mode")?
+    if mode.len() != 4 { fail std.sys.io(.Invalid, "test keyboard mode") }
+    std.bytes.load_u32_le(mode.view_of(), 0)
+}
+
+pub fn Session.cooked(d: Session) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.os.SockValue { bytes: [0; 128] }
+    // Linux TCGETS, c_lflag at offset 12, check ISIG | ICANON | ECHO.
+    let _ = std.os.Libc.ioctl(d.child.wait_handle().as_raw_fd() ?? -1, 0x5401, mut buf)?
+    (buf.load_u32_le(12) & 11) == 11
+}
+
+pub fn Session.finish(mut d: Session, expected: pty.ExitStatus)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let deadline = std.perf.now_ns() + TIMEOUT_NS
+    loop {
+        d.drain(10)?
+        if d.child.try_wait() is .Some(status) { assert status == expected; break }
+        if std.perf.now_ns() >= deadline {
+            let at = if d.out.len() > 600 { d.out.len() - 600 } else { 0u64 }
+            std.sys.Stdio.eprintln(std.text.from_utf8_lossy(d.out.view_of()[at..d.out.len()]))
+            fail std.sys.io(.TimedOut, "Blood Rex exit")
+        }
+        let _ = std.sys.SleepSys.usleep(5_000)
+    }
+    // The keyboard guard can restore the VT just after the main process exits.
+    while d.mode()? != 3 || !d.cooked()? {
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "keyboard restoration") }
+        let _ = std.sys.SleepSys.usleep(5_000)
+    }
+    d.drain(10)?
+}
+
+priv fn with_home(body: |str| -> () from { body } fails E)
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E }
+{
+    // The test runner already nests TMPDIR. Leave room for two Linux
+    // sockaddr_un paths even when both random directory names are long.
+    let dir = std.test.TempDir.with_prefix("br")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let home = dir.path()
+    std.sys.write_text("$home/.bashrc", STARTUP)?
+    body(home)?
+}
+
+test "standalone terminals fall back for a nonexecutable bsh and respect an explicit shell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let root = std.sys.Fs.resolve(".")?
+            std.sys.Fs.make_dir_all("$home/.local/bin")?
+            std.sys.write_text("$home/.local/bin/bsh", "not executable")?
+            for choice in ["", "/bin/bash"] {
+                if !choice.is_empty() {
+                    std.sys.Fs.remove("$home/.local/bin/bsh")?
+                    std.sys.Fs.symlink("$root/bin/bsh", "$home/.local/bin/bsh")?
+                }
+                let d = start(home, [], Options { term: "xterm-256color", shell: choice.clone() })?
+                defer stop(move d)
+                d.expect(PROMPT)?
+                d.send(b"\x04")?
+                d.finish(.Exited(0))?
+            }
+        })?
+    }
+}
+
+test "the remap command runs inside Blood Rex and ./remap still opens a directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            std.sys.Fs.make_dir_all("$home/remap")?
+            std.sys.write_text("$home/remap/marker", "INSIDE_REMAP\n")?
+            let d = start(home, ["./remap"], Options { term: "xterm-256color" })?
+            defer stop(move d)
+            d.expect(PROMPT)?
+            d.send(b"cat marker\r")?
+            d.prompt_after("INSIDE_REMAP")?
+            d.send(b"\"\x24BLOOD_REX_TEST_PROGRAM\" remap --help\r")?
+            d.prompt_after("Restore Caps Lock.")?
+            d.send(b"\x04")?
+            d.finish(.Exited(0))?
+        })?
+    }
+}

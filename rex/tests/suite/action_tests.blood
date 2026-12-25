@@ -1,0 +1,171 @@
+namespace blood_rex_pty
+
+/// The action only returns fixture values. It never writes to the PTY, so
+/// the final command checks that keyboard and paste interception was complete.
+priv const ACTION_CONFIG: str = r#"
+rex.action {
+    name = "test_prompt", title = "Exercise prompt",
+    run = function(ctx)
+        local text, why = rex.ui.input{ title = "Fixture name", placeholder = "Name here" }
+        if text == nil then return "input-" .. why end
+        local ids = rex.ui.pick{ title = "Fixture choices", multiple = true,
+            items = { {id="first", title="Alpha", selected=true}, {id="second", title="Beta"} } }
+        if ids == nil then return "pick-cancelled" end
+        return text .. "/" .. table.concat(ids, ",")
+    end
+}
+rex.bind("cmd+g", "test_prompt")
+rex.bind("cmd+[KeyQ]", "test_prompt")
+rex.bind("shift+cmd+/", "test_prompt")
+rex.bind("ctrl+b>g", "test_prompt")
+rex.bind("cmd+j", function(ctx, key) return true end)
+rex.bind("q", function(ctx, key) return false end)
+rex.action { name = "commands", title = "Open Commands",
+    run = function(ctx) rex.client.queue("client.palette") end }
+rex.bind("cmd+y", "commands")
+"#
+
+test "Rex bindings, Lua prompts, cancellation and palette input never reach the shell" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            std.sys.Fs.make_dir_all("$home/.config/rex")?
+            std.sys.write_text("$home/.config/rex/init.lua", ACTION_CONFIG)?
+            with_server(home, |socket: str| {
+                let original = "an-action-fixture-longer-than-the-footer"
+                let d = start(home, ["--new", "-s", original.clone()], Options { socket: socket.clone(), term: "xterm-256color" })?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                d.send(b"\x1b[103;9u")?
+                d.expect("Fixture name")?
+                d.send(b"\x1b[200~chosen\x1b[201~\r")?
+                d.expect("Fixture choices")?
+                d.send(b"\x1b[B\r\x13")?
+                d.expect("chosen/first,second")?
+                // Logical a at the Q position, then shifted / at the 1 position.
+                d.send(b"\x1b[97::113;9u")?
+                d.expect("Fixture name")?
+                d.send(b"\x1b")?
+                d.expect("input-cancelled")?
+                d.send(b"\x1b[47:63:49;10u")?
+                d.expect("Fixture name")?
+                d.send(b"\x1b")?
+                d.expect("input-cancelled")?
+                d.send(b"\x1b[112;10u")?
+                d.expect("Command Palette")?
+                d.send(b"exercise prompt\r")?
+                d.expect("Fixture name")?
+                d.send(b"\x1b")?
+                d.expect("input-cancelled")?
+                d.send(b"\x02g")?
+                d.expect("Fixture name")?
+                d.send(b"text\r")?
+                d.expect("Fixture choices")?
+                d.send(b"\x1b")?
+                d.expect("pick-cancelled")?
+                d.send(b"\x1b[121;9u")?
+                d.expect("Command Palette")?
+                d.send(b"\x1b")?
+                d.expect("REX_READY>")?
+                d.send(b"\x1b[112;9urename session\r")?
+                d.expect("Rename Session")?
+                d.expect(original)?
+                d.send(b"\x1b[F-edited\r")?
+                d.expect("REX_READY>")?
+                d.send(b"\x1b[114;9u")?
+                d.expect("Rename Session")?
+                d.expect("$original-edited")?
+                d.send(b"renamed-through-hotkey\r")?
+                d.expect("renamed-through-hotkey")?
+                d.send(b"printf 'q-ordered-%d\\n' 211\r")?
+                d.expect("q-ordered-211")?
+                d.send(b"\x1b[106;9uprintf 'uninterrupted-%d\\n' 147\r")?
+                d.expect("uninterrupted-147")?
+                assert !d.has(b"not found")
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+priv fn fixture_action_api(socket: str, method: str, args: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command("rex")
+    cmd.args = ["--autostart=false", "--server=unix://$socket", "api", "call", method.clone(), args.clone()]
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail std.sys.io(.Invalid, method)
+    }
+    std.json.Value.parse(result.stdout) ?? fail std.sys.io(.Invalid, method)
+}
+
+test "Rex registers palette actions, reloads shortcuts and dismisses a prompt answered on another client" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            std.sys.Fs.make_dir_all("$home/.config/rex")?
+            std.sys.write_text("$home/.config/rex/init.lua", ACTION_CONFIG)?
+            with_server(home, |socket: str| {
+                let opts = Options { socket: socket.clone(), term: "xterm-256color" }
+                let a = start(home, ["--new", "-s", "first"], opts)?
+                defer stop(move a)
+                a.expect("REX_READY>")?
+                let all = fixture_action_api(socket, "client.list", "{}")?
+                let clients = all.get("clients") ?? .Null
+                let target: str = ""
+                let session: str = ""
+                for i in 0..clients.len() {
+                    let .Some(client) = clients.at_view(i) else { continue }
+                    let sessions = client.get("session_ids") ?? .Null
+                    let .Some(first) = sessions.at_view(0) else { continue }
+                    session = first.as_str() ?? ""
+                    target = (client.get("client_id") ?? .Null).as_str() ?? ""
+                }
+                assert session.starts_with("session:") && target.starts_with("client:")
+                let sid = std.json.encode(session)
+                let view = fixture_action_api(socket, "session.view", "{\"session_id\":$sid}")?
+                let windows = view.get("windows") ?? .Null
+                let .Some(window) = windows.at_view(0) else { fail std.sys.io(.Invalid, "no window") }
+                let block = (window.get("focused_block_id") ?? .Null).as_str() ?? ""
+                assert block.starts_with("block:")
+                let client = std.json.encode(target)
+                let bid = std.json.encode(block)
+                let args = "{\"client_id\":$client,\"session_id\":$sid,\"block_id\":$bid,\"action\":\"client.palette\"}"
+                let result = fixture_action_api(socket, "client.perform", args)?
+                assert (result.get("performed_by") ?? .Null).as_str() == .Some(target)
+                a.expect("Command Palette")?
+                a.send(b"\x1b")?
+                a.expect("REX_READY>")?
+                let b = start(home, ["--new", "-s", "second"], opts)?
+                defer stop(move b)
+                b.expect("REX_READY>")?
+                let more = "rex.bind(\"cmd+m\", \"test_prompt\")\nrex.bind(\"cmd+r\", \"client.palette\")"
+                std.sys.write_text("$home/.config/rex/init.lua", "$ACTION_CONFIG\n$more\n")?
+                let _ = fixture_action_api(socket, "server.config_reload", "{}")?
+                // Verify that the new binding reached the client's palette.
+                a.send(b"\x1b[112;9uexercise prompt")?
+                a.expect("cmd+m")?
+                a.send(b"\x1b")?
+                a.expect("REX_READY>")?
+                a.send(b"\x1b[114;9u")?
+                a.expect("Command Palette")?
+                a.send(b"\x1b")?
+                a.expect("REX_READY>")?
+                a.send(b"\x1b[109;9u")?
+                a.expect("Fixture name")?
+                b.expect("Fixture name")?
+                b.send(b"\x1b")?
+                a.expect("input-cancelled")?
+                a.send(b"printf 'peer-%d\\n' 81\r")?
+                a.expect("peer-81")?
+                a.send(b"\x1d")?
+                b.send(b"\x1d")?
+                a.finish(.Exited(0))?
+                b.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+

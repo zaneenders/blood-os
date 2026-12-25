@@ -1,0 +1,262 @@
+/// The same logical rows drive text rendering, the native card and hit tests.
+namespace blood_rex
+
+@derive(Copy)
+priv struct MenuGeometry {
+    priv x: u64,
+    priv y: u64,
+    priv width: u64,
+    priv height: u64,
+    priv step: u64,
+    priv first: u64,
+    priv visible: u64,
+}
+
+priv fn menu_geometry(w: Workspace) -> MenuGeometry {
+    let area = if content_cols(w) >= 38 { content_cols(w) } else { w.cols }
+    let step = if w.embedded && w.rows >= 16 && area >= 32 { 2u64 } else { 1u64 }
+    if w.actions.menu.kind == .Context {
+        let menu = w.actions.menu
+        let width = std.num.min(w.cols, 20u64)
+        let height = std.num.min(w.rows, menu.items.len()*step)
+        let left = if menu.context.col+width <= w.cols { menu.context.col }
+            else if menu.context.col >= width { menu.context.col-width+1 } else { w.cols-width }
+        return MenuGeometry { x: std.num.min(left, w.cols-width),
+            y: std.num.min(menu.context.row, w.rows-height), width, height, step,
+            first: 0, visible: height/step }
+    }
+    let limit_cols = if pane_dialog(w) { 46u64 } else { 66u64 }
+    let width = std.num.min(limit_cols, if area > 36 { area - 6 } else { area })
+    let space = w.rows / step
+    let rows = if menu_listing(w.actions.menu) { 8u64 } else { 0u64 }
+    let capacity = if space > 3 { std.num.min(rows, space - 3) } else { 0u64 }
+    let visible = std.num.min(capacity, std.num.max(1u64, w.actions.menu.matches.len()))
+    let height = std.num.min(w.rows, (visible + 3)*step)
+    let tallest = std.num.min(w.rows, (capacity + 3)*step)
+    let selected = w.actions.menu.selected
+    let limit = std.num.max(visible, w.actions.menu.matches.len()) - visible
+    let first = std.num.min(limit, std.num.min(selected,
+        std.num.max(w.actions.menu.first, std.num.max(visible, selected + 1) - visible)))
+    MenuGeometry { x: (area-width)/2, y: (w.rows-tallest)/3, width, height, step, first, visible }
+}
+
+priv fn action_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    if w.actions.mouse_down && kind == terminal.MOUSE_DRAG { return true }
+    if w.actions.mouse_down && (kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE) {
+        w.actions.mouse_down = false
+        return true
+    }
+    if dialog_mouse(mut w, kind, button, col, row) { return true }
+    if !actions_open(w) { return w.actions.waiting }
+    if !w.actions.menu.reply.is_empty() { return true }
+    let box = menu_geometry(w)
+    w.actions.menu.first = box.first
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        menu_step(mut w.actions.menu, kind == terminal.MOUSE_SCROLL_UP, 1)
+        w.redraw = true
+        return true
+    }
+    let click = kind == terminal.MOUSE_PRESS && button == 0
+    if !click && kind != terminal.MOUSE_MOVE { return true }
+    if click { w.actions.mouse_down = true }
+    if col < box.x || col >= box.x + box.width || row < box.y || row >= box.y + box.height {
+        if click { cancel_menu(mut w) }
+        return true
+    }
+    let line = (row - box.y) / box.step
+    if w.actions.menu.kind == .Context {
+        if line < box.visible && !w.actions.menu.items[line].disabled {
+            if w.actions.menu.selected != line { w.actions.menu.selected = line; w.redraw = true }
+            if click { submit_menu(mut w, false) }
+        }
+        return true
+    }
+    if line >= 2 && line < box.visible + 2 {
+        let index = box.first + line - 2
+        if index < w.actions.menu.matches.len() {
+            if index != w.actions.menu.selected { w.actions.menu.selected = index; w.redraw = true }
+            if click { submit_menu(mut w, false); w.redraw = true }
+        }
+    } else if click && line == box.visible + 2 {
+        submit_menu(mut w, true)
+        w.redraw = true
+    } else if click && line == 0 && col + 4 >= box.x + box.width { cancel_menu(mut w) }
+    true
+}
+
+priv struct MenuLine {
+    priv text: str,
+    priv detail: str = "",
+    priv ink: PanelInk = .Text,
+}
+
+priv fn menu_field(menu: ActionMenu, width: u64) -> MenuLine {
+    if menu.query.is_empty() {
+        let hint = if !menu.hint.is_empty() { menu.hint.clone() } else if menu.kind == .Pick { "Filter choices" } else { "Enter text" }
+        return MenuLine { text: "| $hint", ink: .Muted }
+    }
+    let room = if width > 8 { width - 8 } else { 1u64 }
+    let piece = ui.tokens.fit(menu.query[0..menu.cursor].clone(), room, .Left)
+    if !menu.select_all { piece.push("|") }
+    piece.push(menu.query[menu.cursor..menu.query.len()])
+    MenuLine { text: action_label(piece), ink: if menu.select_all { .Selected } else { .Current } }
+}
+
+priv fn menu_line(menu: ActionMenu, box: MenuGeometry, line: u64) -> MenuLine {
+    if menu.kind == .Dialog { return dialog_line(menu, line) }
+    if line == 0 {
+        let origin = if menu.source.is_empty() { "Esc" } else { "Rex / ${menu.source}   Esc" }
+        return MenuLine { text: menu.title.clone(), detail: origin, ink: .Title }
+    }
+    if line == 1 { return menu_field(menu, box.width) }
+    if line == box.visible + 2 {
+        if !menu.error.is_empty() { return MenuLine { text: menu.error.clone(), ink: .Current } }
+        if !menu.reply.is_empty() { return MenuLine { text: "Waiting for Rex", ink: .Muted } }
+        if menu.multiple {
+            let label = if menu.confirm.is_empty() { "Confirm" } else { menu.confirm.clone() }
+            return MenuLine { text: "$label (${menu.marked.len()})", detail: "Enter toggles   Ctrl+S confirms", ink: .Current }
+        }
+        if menu_listing(menu) {
+            let count = menu.matches.len()
+            let detail = if count == 0 { "" } else { "${menu.selected+1} / $count" }
+            let text = if menu.kind == .Commands { "Enter to run" } else if !menu.confirm.is_empty() {
+                menu.confirm.clone()
+            } else { "Enter to select" }
+            return MenuLine { text, detail, ink: .Muted }
+        }
+        let label = if menu.confirm.is_empty() { "Confirm" } else { menu.confirm.clone() }
+        return MenuLine { text: label, detail: "Enter", ink: .Current }
+    }
+    let index = box.first + line - 2
+    if index >= menu.matches.len() {
+        return MenuLine { text: if index == 0 { "No matches" } else { "" }, ink: .Muted }
+    }
+    let item = menu.items[menu.matches[index]]
+    let mark = if !menu.multiple { "" } else if menu.marked.contains(item.id) { "[x] " } else { "[ ] " }
+    let text = "$mark${item.title}"
+    let detail = if !item.shortcut.is_empty() { item.shortcut.clone() } else if !item.detail.is_empty() { item.detail.clone() }
+        else if item.kind == .Choice { item.keywords.clone() } else { "" }
+    MenuLine { text, detail, ink: if index == menu.selected { .Selected } else { .Text } }
+}
+
+priv fn paint_actions(mut out: std.bytes.Bytes, w: Workspace) {
+    if !actions_open(w) && !pane_dialog(w) { return }
+    let box = menu_geometry(w)
+    let dialog = if pane_dialog(w) { dialog_menu(w) } else { ActionMenu {} }
+    for row in 0..box.height {
+        let line = if dialog.kind == .Dialog { dialog_line(dialog, row/box.step) }
+            else { menu_line(w.actions.menu, box, row/box.step) }
+        position(mut out, box.y + row, box.x)
+        out.push_str(panel_color(line.ink, w.console))
+        panel_line(mut out, box.width, " ${line.text}", line.detail)
+        out.push_str("\x1b[0m")
+    }
+}
+
+priv fn menu_card(mut c: Canvas, x: u64, y: u64, width: u64, height: u64, color: u32) {
+    let radius = std.num.min(c.cw*2, std.num.min(width, height)/2)
+    if radius == 0 { fill_rect(mut c, x, y, width, height, color); return }
+    fill_rect(mut c, x, y+radius, width, height - 2*radius, color)
+    for i in 0..radius {
+        let d = (radius - i).to_f64() - 0.5
+        let inset = radius - std.f64.sqrt((radius * radius).to_f64() - d*d).to_u64()
+        fill_rect(mut c, x+inset, y+i, width - 2*inset, 1, color)
+        fill_rect(mut c, x+inset, y+height-i-1, width - 2*inset, 1, color)
+    }
+}
+
+priv fn native_actions(mut w: Workspace) needs { Glyphs } {
+    if !actions_open(w) && !pane_dialog(w) { return }
+    let box = menu_geometry(w)
+    if pane_dialog(w) { draw_action_menu(mut w.graphics.canvas, dialog_menu(w), box) }
+    else { draw_action_menu(mut w.graphics.canvas, w.actions.menu, box) }
+}
+
+priv fn menu_icon(mut c: Canvas, item: RexCommand, cx: u64, cy: u64, ink: u32, multiple: bool, marked: bool) {
+    let side = std.num.min(c.ch, c.cw*2)
+    let x = cx-side/2
+    let y = cy-side/2
+    let id = item.id
+    if multiple {
+        rail_stroke(mut c, x, y, side, [5,3, 19,3, 21,5, 21,19, 19,21, 5,21, 3,19, 3,5, 5,3], ink)
+        if marked { rail_stroke(mut c, x, y, side, [7,12, 11,16, 17,8], RAIL_ACTIVE) }
+    } else if item.kind == .Choice { rail_icon(mut c, .Next, cx, cy, ink) }
+    else if item.kind == .Server { rail_icon(mut c, .Terminal, cx, cy, ink) }
+    else if id.starts_with("pane.split.") {
+        rail_stroke(mut c, x, y, side, [4,4, 20,4, 22,6, 22,18, 20,20, 4,20, 2,18, 2,6, 4,4], ink)
+        if id.ends_with(".right") { rail_stroke(mut c, x, y, side, [15,4, 15,20], ink) }
+        else if id.ends_with(".left") { rail_stroke(mut c, x, y, side, [9,4, 9,20], ink) }
+        else if id.ends_with(".up") { rail_stroke(mut c, x, y, side, [2,9, 22,9], ink) }
+        else { rail_stroke(mut c, x, y, side, [2,15, 22,15], ink) }
+    } else if id == "pane.zoom" {
+        draw_title_tool(mut c.pixels.view_of_mut(), c.width, cx, cy, side, .Zoom, ink)
+    } else if id.ends_with(".rename") { rail_icon(mut c, .Pencil, cx, cy, ink) }
+    else if id.ends_with(".new") { rail_icon(mut c, .Plus, cx, cy, ink) }
+    else if id.ends_with(".close") || id == "cancel" { rail_icon(mut c, .Clear, cx, cy, ink) }
+    else if id.ends_with(".previous") { rail_stroke(mut c, x, y, side, [15,6, 9,12, 15,18], ink) }
+    else if id.ends_with(".next") { rail_icon(mut c, .Next, cx, cy, ink) }
+    else if id.starts_with("session.") { rail_icon(mut c, .Search, cx, cy, ink) }
+    else if item.kind == .File { rail_icon(mut c, .Computer, cx, cy, ink) }
+    else { rail_icon(mut c, .Panel, cx, cy, ink) }
+}
+
+priv fn draw_action_menu(mut c: Canvas, menu: ActionMenu, box: MenuGeometry) needs { Glyphs } {
+    let x = box.x*c.cw
+    let y = box.y*c.ch
+    let width = box.width*c.cw
+    let height = box.height*c.ch
+    if width == 0 || height == 0 || width+x > c.width || height+y > c.height { return }
+    let edge = std.num.max(1u64, c.cw/8)
+    let inset = if box.width > 12 { if menu.kind == .Context { 1u64 } else { 2u64 } } else { 0u64 }
+    let cols = box.width - inset*2
+    let step = box.step*c.ch
+    menu_card(mut c, x, y, width, height, 0xff675d7c)
+    if width > edge*2 && height > edge*2 {
+        menu_card(mut c, x+edge, y+edge, width-edge*2, height-edge*2, 0xff201b2d)
+    }
+    if menu.kind == .Context {
+        for row in 0..box.visible {
+            let hot = row == menu.selected
+            let top = y+row*step
+            if hot && step > 6*edge {
+                menu_card(mut c, x+3*edge, top+3*edge, width-6*edge, step-6*edge, 0xffb84d17)
+            }
+            let item = menu.items[row]
+            if row > 0 && (item.id == "rename" || item.id == "up" || item.id == "close") {
+                fill_rect(mut c, x+c.cw, top, width-2*c.cw, edge, 0xff3e374c)
+            }
+            let color = if item.disabled { 0xff766e82u32 } else if hot { 0xffffffffu32 }
+                else if item.id.starts_with("close") { 0xffffa0aeu32 } else { RAIL_TEXT }
+            rail_line(mut c, x+inset*c.cw, top+(step-c.ch)/2, cols, item.title, "", color, false)
+        }
+        return
+    }
+    for row in 0..box.height/box.step {
+        let line = menu_line(menu, box, row)
+        let top = y + row*step
+        let baseline = top + (step-c.ch)/2
+        let active = line.ink is .Selected
+        let accent = line.ink is .Current || line.ink is .Title || active
+        if (active || (row == 1 && menu.kind != .Dialog)) && cols > 3 && step > 2*edge {
+            pill(mut c, x+inset*c.cw/2, top+edge, width-inset*c.cw, step-2*edge,
+                if menu.kind == .Dialog && menu.source == "Enter" { 0xff552d45 }
+                else if active { 0xff44395e } else { 0xff14101f })
+        }
+        let color = if line.ink is .Muted { RAIL_MUTED } else if line.ink is .Current { RAIL_ACTIVE } else { RAIL_TEXT }
+        if row == 1 && box.width > 16 && menu.kind != .Dialog {
+            rail_icon(mut c, if menu_listing(menu) { .Search } else { .Pencil }, x+3*c.cw, top+step/2, RAIL_ACTIVE)
+            if menu.query.is_empty() {
+                fill_rect(mut c, x+5*c.cw, baseline, edge+1, c.ch, RAIL_ACTIVE)
+                rail_line(mut c, x+6*c.cw, baseline, cols-4, line.text[2..line.text.len()], "", color, false)
+            } else { rail_cells(mut c, x+5*c.cw, baseline, cols-3, line.text, "", color, false) }
+        } else if row >= 2 && row < box.visible + 2 && box.first + row - 2 < menu.matches.len() && box.width > 16 {
+            let item = menu.items[menu.matches[box.first + row - 2]]
+            menu_icon(mut c, item, x+3*c.cw, top+step/2, if active { RAIL_ACTIVE } else { RAIL_MUTED },
+                menu.multiple, menu.marked.contains(item.id))
+            rail_line(mut c, x+5*c.cw, baseline, cols-3, item.title, line.detail, color, accent)
+        } else {
+            rail_line(mut c, x+inset*c.cw, baseline, cols, line.text, line.detail, color, accent)
+        }
+    }
+}
+

@@ -1,0 +1,193 @@
+namespace desktop
+
+priv enum WayEvent {
+    Paste(str),
+    Key { evdev: u32, mods: u32 },
+    Physical { evdev: u32, down: bool, mods: u32, locked: u32 },
+    Scroll { x: i64, y: i64, source: u32, value: i64, steps: i64 },
+    ReleaseKeys,
+    Mouse { x: i64, y: i64, button: u32, down: bool },
+    Close, Next, Leave,
+}
+
+priv struct WayView {
+    priv local_pixels: Vec<u32> = [], priv local_dirty: bool = false,
+    priv local_damage: Option<(u64, u64)> = .None,
+    priv raise: bool = false, priv generation: u64 = 0,
+    priv opening: bool = false, priv browser: bool = false,
+    priv enabled: bool = false, priv dedicated: bool = false, priv launch: bool = false,
+    priv cursor: Option<wayland.Cursor> = .None,
+    priv focused: bool = true, priv failure: str = "",
+    priv held: bool = false, priv shown: bool = false, priv refresh: bool = false, priv front: u64 = 0,
+    priv pixels: Vec<u32> = [], priv title: str = "", priv events: Vec<WayEvent> = [],
+}
+
+priv fn show_way(mut w: Workspace, shown: bool) {
+    if w.way.shown == shown { return }
+    reset_pointer(mut w)
+    w.way.shown = shown
+    w.way.raise = true
+    w.way.refresh = shown
+    w.redraw = true
+    if !w.home && !w.way.dedicated && w.way.focused && !w.launcher.open { w.client.focus(!shown) }
+}
+
+priv fn way_mods(mods: u8) -> u32 {
+    let mask = 0u32
+    if (mods & terminal.MOD_SHIFT) != 0 { mask = mask | 1 }
+    if (mods & terminal.MOD_CTRL) != 0 { mask = mask | 4 }
+    if (mods & terminal.MOD_ALT) != 0 { mask = mask | 8 }
+    if (mods & terminal.MOD_SUPER) != 0 { mask = mask | 64 }
+    mask
+}
+
+priv fn way_key(code: u32, mods: u8) -> Option<WayEvent> {
+    let mask = way_mods(mods)
+    let evdev: u32 = if wayland.printable(code) is .Some(pair) {
+        let (ev, upper) = pair
+        if upper { mask = mask | 1 }
+        ev
+    } else if code >= terminal.KEY_F1 && code < terminal.KEY_F1+12 {
+        let offset = code-terminal.KEY_F1
+        if offset < 10 { 59 + offset } else { 87 + offset - 10 }
+    } else if code == terminal.KEY_ENTER || code == 13 || code == 10 { 28 }
+    else if code == terminal.KEY_ESCAPE { 1 }
+    else if code == terminal.KEY_BACKSPACE { 14 }
+    else if code == terminal.KEY_TAB || code == 9 { 15 }
+    else if code == terminal.KEY_HOME { 102 }
+    else if code == terminal.KEY_UP { 103 }
+    else if code == terminal.KEY_PAGE_UP { 104 }
+    else if code == terminal.KEY_LEFT { 105 }
+    else if code == terminal.KEY_RIGHT { 106 }
+    else if code == terminal.KEY_END { 107 }
+    else if code == terminal.KEY_DOWN { 108 }
+    else if code == terminal.KEY_PAGE_DOWN { 109 }
+    else if code == terminal.KEY_INSERT { 110 }
+    else if code == terminal.KEY_DELETE { 111 }
+    else { return .None }
+    .Some(.Key { evdev, mods: mask })
+}
+
+// Alt+B moves back a word in a shell. Only use it as a fallback for
+// switching to an existing window in terminals that cannot send Super.
+priv fn way_toggle(w: Workspace, code: u32, mods: u8) -> bool {
+    if !w.way.enabled || w.way.dedicated || (code != 'b' && code != 'B') { return false }
+    if mods == terminal.MOD_ALT { return !w.native_desktop && w.way.front != 0 }
+    window_modifier(mods)
+}
+
+priv fn way_edit(code: u32, mods: u8) -> bool {
+    (mods == terminal.MOD_SUPER || mods == 32) &&
+        (code == 'c' || code == 'C' || code == 'v' || code == 'V' || code == 'x' || code == 'X')
+}
+
+priv fn route_way_key(mut w: Workspace, code: u32, mods: u8, kind: u8) -> bool {
+    if !w.way.enabled { return false }
+    if way_toggle(w, code, mods) {
+        if kind == terminal.KEY_PRESS {
+            if w.way.front == 0 { w.way.launch = true }
+            else { show_way(mut w, !w.way.shown) }
+        }
+        return true
+    }
+    if window_modifier(mods) && code == terminal.KEY_TAB && w.way.front != 0 {
+        if kind == terminal.KEY_PRESS {
+            if w.home && !w.way.shown { show_way(mut w, true) }
+            else { w.way.events.push(.Next) }
+        }
+        return true
+    }
+    if !w.way.shown { return w.way.dedicated }
+    if kind == terminal.KEY_RELEASE { return true }
+    if way_edit(code, mods) {
+        if kind == terminal.KEY_PRESS {
+            if way_key(code | 32, terminal.MOD_CTRL) is .Some(ev) { w.way.events.push(ev) }
+        }
+        return true
+    }
+    if mods == terminal.MOD_SUPER && code == ' ' { return true }
+    if mods == terminal.MOD_ALT && code == terminal.KEY_F1 + 3 {
+        if kind == terminal.KEY_PRESS { w.way.events.push(.Close) }
+    } else if way_key(code, mods) is .Some(ev) { w.way.events.push(ev) }
+    true
+}
+
+priv fn way_mouse(mut w: Workspace, button: u32, down: bool) {
+    if button != 0 { w.way.held = down }
+    let x = w.px.to_i64()
+    let y = w.py.to_i64() - (w.cell_height*2).to_i64()
+    w.way.events.push(.Mouse { x, y, button, down })
+}
+
+priv fn way_scroll(mut w: Workspace, source: u32, delta: f64) {
+    if !std.f64.is_finite(delta) || w.capture == .Toolbar { return }
+    let amount = std.num.clamp(delta, -3840.0, 3840.0)
+    let steps = if source == 0 { amount.to_i64() } else { 0i64 }
+    let value = (amount * (if source == 0 { 32.0 } else { 256.0 })).to_i64()
+    if value == 0 && delta != 0.0 { return }
+    w.way.events.push(.Scroll { x: w.px.to_i64(), y: w.py.to_i64() - (2*w.cell_height).to_i64(), source, value, steps })
+}
+
+// The shared console decoder tracks modifiers, LEDs and extended sequences.
+// Send raw transitions to the seat only while the app owns the keyboard.
+priv fn desktop_console_input(mut k: ConsoleKeys, mut w: Workspace, data: [u8]) needs { ConsoleSys } {
+    if !w.way.enabled { console_input(mut k, mut w, data); return }
+    for n in 0..data.len {
+        if !w.way.shown || w.capture == .Toolbar || w.launcher.open || w.next_space != 0 {
+            console_input(mut k, mut w, data[n..n+1])
+            if w.done { break }
+            continue
+        }
+        let byte = data[n]
+        let index = (byte & 127).to_u64()
+        let skip = index == 0 || (k.extended != 0 && byte >= 128) || k.consumed[index]
+        let was_ctrl = left_ctrl(k)
+        let input = console_event(mut k, byte)
+        if skip { continue }
+        // Wayland sees one logical Left Ctrl, even when both keys overlap.
+        let evdev = index.to_u32()
+        if k.caps_as_ctrl && (index == 58 || index == 29) {
+            if was_ctrl == left_ctrl(k) { continue }
+            evdev = 29
+        }
+        match input {
+            .Activate(number) => {
+                w.way.events.push(.ReleaseKeys)
+                let _ = ConsoleSys.activate(number)
+                w.redraw = true
+                continue
+            },
+            .Leds(flags) => { let _ = ConsoleSys.leds(flags) },
+            .Key { code, mods, kind, shifted } => {
+                let desktop = way_toggle(w, code, mods) || way_edit(code, mods) || (window_modifier(mods) && code == terminal.KEY_TAB)
+                    || desktop_shortcut(w, code, mods)
+                    || (mods == (terminal.MOD_CTRL | terminal.MOD_ALT) && code == terminal.KEY_ESCAPE)
+                    || capture_shortcut(code, mods)
+                if desktop {
+                    k.consumed[index] = true
+                    handle_key(mut w, code, mods, kind, shifted)
+                    if w.done { break }
+                    continue
+                }
+                k.consumed[index] = false
+            },
+            .None => (),
+        }
+        let locked = (if caps_locked(k) { 2u32 } else { 0u32 }) | (if (k.leds & 2) != 0 { 16u32 } else { 0u32 })
+        w.way.events.push(.Physical { evdev, down: byte < 128, mods: way_mods(console_mods(k)), locked })
+    }
+}
+
+priv fn way_bar(w: Workspace, room: u64) -> str {
+    let hint = if w.way.dedicated { "Alt+F4 close   F12 exit" }
+        else if w.way.shown && w.way.browser { "⌘Tab Windows   Ctrl+L Address" }
+        else { "⌘Tab Windows" }
+    if hint.len() > room { return "⌘Tab" }
+    if !w.way.shown || room < hint.len()+10 { return hint }
+    let title: str = ""
+    for cp in w.way.title.chars() {
+        if title.len()+hint.len()+5 >= room { break }
+        if cp >= 32 && cp < 127 { std.text.push_char(mut title, cp) }
+    }
+    if title.is_empty() { hint } else { "$title     $hint" }
+}

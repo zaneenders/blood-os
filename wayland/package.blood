@@ -1,0 +1,7 @@
+Package {
+    name: "wayland"
+    src: "."
+    ffi: Ffi {
+        symbols: ["recvmsg", "sendmsg", "memfd_create", "calloc", "free", "memcpy", "memcmp", "pread", "pwrite", "socketpair"]
+    }
+}

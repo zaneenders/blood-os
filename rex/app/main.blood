@@ -1,0 +1,252 @@
+/// Blood Rex connects to a local server and saved hosts.
+namespace blood_rex
+
+priv const VERSION: str = "0.0.5"
+
+priv const HELP: str = """
+blood-rex [--session LABEL|ID] [--new] [--socket PATH] [options] [directory]
+blood-rex --list [--socket PATH]
+blood-rex --standalone [options] [directory]
+blood-rex --ladybird [URL]         Run Ladybird inside a Kitty graphics terminal
+blood-rex remap [--status | --undo | --help]
+
+Start a fresh terminal session in your home directory on the local Rex server.
+Pass a directory for new shells, or . to use the current directory.
+Use --list to see existing sessions and -s LABEL or --session ID to resume one.
+Use --new -s LABEL to name a new session.
+Ctrl+] or Command+D detaches. --standalone opens a local shell.
+New local terminals prefer ~/.local/bin/bsh when installed.
+Set BLOOD_REX_SHELL to an absolute shell path for new terminals.
+
+Command+/ (Super+/) toggles the sidebar. Click a session to keep
+browsing. Choose a saved host and session for a read-only preview.
+I connects for typing from a live preview. Super+Shift+L returns to local.
+New block opens a compatible terminal plugin. In the session list, N starts
+a session on the current host. R refreshes the list or preview. Escape goes back.
+
+Super+P opens the command palette. Super+R renames the session.
+Super+T opens a window. Super+[ and Super+] switch windows.
+Super+E splits right, Super+Shift+E splits down, Super+Z toggles zoom.
+Super+Alt+Shift+arrows split in any direction. Super+Alt+arrows move focus.
+Super+Alt+[ and Super+Alt+] cycle panes. Super+Shift+arrows resize a split.
+Super+W closes a pane and Super+Shift+W closes a window after confirmation.
+Super+Shift+T undoes a pane, window or session close for 30 seconds.
+Use Go to Pane or Go to Window to search by name or ID. Detach Pane and Keep
+Running hides one shell. Restore Detached Pane brings it back.
+Press Tab in a server file prompt to browse. Rex keymaps can change shortcuts.
+Drag to copy text. Super+C and Super+V use the current attachment's clipboard.
+
+Use --bare to hide the status bar. Use --tty-keys for the original Linux keymap.
+Run blood-rex remap to make Caps Lock act as Left Control on the M1 Apple SPI keyboard.
+
+Use --local-images only with trusted programs to allow file and shared memory images.
+Linux consoles use text mode. --graphics=auto uses Kitty graphics in supported
+terminal emulators. Use --graphics=blocks for text or --graphics=kitty for Kitty.
+
+Super, Command or Meta + 1-9 opens or selects a window.
+Use the same modifier + 0 to toggle the bar. Alt/Option also works.
+Scroll with the wheel, two fingers, Shift+Page Up/Down or Command+Up/Down.
+Escape returns to live output. --no-mouse leaves the mouse to the host.
+On the Linux console, move one finger to show the pointer. Click a sidebar
+row to open it. Drag two fingers up for earlier lines.
+Use --natural-scroll to reverse the trackpad direction.
+Type exit in a shell to close it. After Super+W closes the last pane, Esc detaches.
+"""
+
+priv fn run(words: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process,
+        std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, ConsoleSys, PointerSys, terminal.HostSys, std.os.ExitCleanup, std.os.Libc, pty.PtySys }
+{
+    let rex = RexOptions {}
+    let standalone = false
+    let list = false
+    let cwd: str = ""
+    let bar = true
+    let tty_keys = false
+    let mouse = true
+    let natural = false
+    let local_images = false
+    let graphics: str = "auto"
+    let browser = Vec.new<str>()
+    let i = 0u64
+    while i < words.len() {
+        let word = words[i]
+        i += 1
+        if word == "--help" || word == "-h" { std.sys.Stdio.eprintln(HELP); return 0 }
+        else if word == "--version" { std.sys.Stdio.eprintln("blood-rex $VERSION"); return 0 }
+        else if word == "--list" || (word == "ls" && cwd.is_empty()) { list = true }
+        else if word == "--new" { rex.create = true }
+        else if word == "--standalone" { standalone = true }
+        else if word == "--ladybird" {
+            if i != 1 || words.len() > 2 || (words.len() == 2 && words[1].starts_with("-")) {
+                std.sys.Stdio.eprintln("Usage: blood-rex --ladybird [URL]")
+                return 2
+            }
+            let .Some(path) = std.sys.which("ladybird", .BinaryOnly) else {
+                std.sys.Stdio.eprintln("Install Ladybird on PATH to use --ladybird.")
+                return 1
+            }
+            browser = [path, "--headless=terminal", "--temporary-profile"]
+            if words.len() == 2 { browser.push(words[1].clone()) }
+            standalone = true
+            graphics = "kitty"
+            bar = false
+            break
+        }
+        else if word == "--session" || word == "-s" || word == "--socket" {
+            if i >= words.len() || words[i].is_empty() || words[i].starts_with("-") {
+                std.sys.Stdio.eprintln("Expected a value after $word.")
+                return 2
+            }
+            if word == "--socket" { rex.path = words[i].clone() }
+            else { rex.selection = words[i].clone() }
+            i += 1
+        }
+        else if word.starts_with("--session=") && word.len > 10 { rex.selection = word[10..word.len].clone() }
+        else if word.starts_with("--socket=") && word.len > 9 { rex.path = word[9..word.len].clone() }
+        else if word == "--graphics=kitty" { graphics = "kitty" }
+        else if word == "--graphics=blocks" { graphics = "blocks" }
+        else if word == "--graphics=auto" { graphics = "auto" }
+        else if word.starts_with("--graphics=") {
+            std.sys.Stdio.eprintln("Expected --graphics=auto, --graphics=blocks or --graphics=kitty.")
+            return 2
+        }
+        else if word == "--local-images" { local_images = true }
+        else if word == "--bare" { bar = false }
+        else if word == "--no-mouse" { mouse = false }
+        else if word == "--natural-scroll" { natural = true }
+        else if word == "--no-natural-scroll" { natural = false }
+        else if word == "--tty-keys" { tty_keys = true }
+        else if word.starts_with("-") || !cwd.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
+        else { cwd = word.clone() }
+    }
+    if (standalone && (list || rex.create || !rex.selection.is_empty() || !rex.path.is_empty()))
+        || (list && (rex.create || !rex.selection.is_empty() || !cwd.is_empty())) {
+        std.sys.Stdio.eprintln("Incompatible options. See blood-rex --help.")
+        return 2
+    }
+    if !standalone {
+        rex.include_home = rex.path.is_empty()
+        rex.path = rex_path(rex.path)
+        if !rex.path.starts_with("/") {
+            std.sys.Stdio.eprintln("Use an absolute path to a local Rex socket.")
+            return 2
+        }
+        if list {
+            return try { list_sessions(rex.path)?; 0u8 } catch {
+                RexError { message, .. } => { std.sys.Stdio.eprintln(message); 1u8 },
+            }
+        }
+        rex.inside = std.sys.Env.var("REX_BLOCK") ?? ""
+        let directory = if cwd.is_empty() { std.sys.home_dir() ?? "." } else { cwd.clone() }
+        rex.cwd = std.sys.Fs.resolve(directory) ?? {
+            std.sys.Stdio.eprintln("Cannot resolve the directory for new Rex windows.")
+            return 2
+        }
+    }
+    if browser.is_empty() && std.sys.Env.var("BLOOD_REX_WINDOW") is .Some(_) {
+        std.sys.Stdio.eprintln("Already inside Blood Rex. Use Super or Meta plus a number to open a window.")
+        return 2
+    }
+    if !standalone {
+        try { resolve_nested_session(mut rex)? } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); return 1 },
+        }
+    }
+    let keys = ConsoleKeys {}
+    let flags = if tty_keys { -1 } else { ConsoleSys.prepare(mut keys.layout) }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if !tty_keys && flags < 0 && term == "linux" &&
+        (std.sys.Fs.read_link("/proc/self/fd/0") ?? "") == "/dev/tty1" {
+        let deadline = std.perf.now_ns() + 1_000_000_000
+        while flags < 0 && retry_console(deadline) { flags = ConsoleSys.prepare(mut keys.layout) }
+        if flags < 0 { console_log(c"Blood Rex: native keyboard or foreground tty1 unavailable") }
+    }
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    let console = flags >= 0 || term == "linux"
+    let known = term == "xterm-kitty" || term == "xterm-ghostty" || term == "wezterm"
+        || program == "ghostty" || program == "WezTerm" || program == "kitty"
+    let auto_kitty = graphics == "auto" && known && !term.starts_with("tmux") && !term.starts_with("screen")
+    let native_images = !console && (graphics == "kitty" || auto_kitty)
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: mouse && !console, kitty: !console, probes: false })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("Blood Rex needs an interactive terminal.")
+        return 2
+    }
+    if flags >= 0 {
+        keys.leds = flags.to_u8()
+        keys.active = enter_console(mut keys, mouse)
+    }
+    let ws = host.size()
+    let w = Workspace { shell: preferred_shell(), console, mouse, bar, native_images, native_keys: keys.active }
+    if !browser.is_empty() {
+        // Only this dedicated browser PTY may transfer temporary RGB frames.
+        // Never enable ordinary file or shared-memory reads for the desktop.
+        let limits = ui.terminal.KittyTransferLimits.none()
+        limits.allow_temp_file = true
+        limits.temp_dirs = ["/tmp"]
+        w.local_images = .Some(limits)
+        w.browser = move browser
+    }
+    w.pointer.natural = natural
+    if local_images { w.local_images = .Some(ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))) }
+    display_size(mut w, ws.ws_col.to_u64(), ws.ws_row.to_u64(), ws.ws_xpixel.to_u64(), ws.ws_ypixel.to_u64())
+    let jobs = Vec.new_linear<pty.Pty>()
+    let code = if standalone {
+        add_view(mut w, 1)
+        run_workspace(mut host, mut w, mut jobs, mut keys, cwd)
+    } else {
+        try { run_rex(mut host, mut w, mut keys, rex)? } catch {
+            RexError { message, .. } => { w.notice = message.clone(); 1u8 },
+        }
+    }
+    if !w.graphics.uploads.is_empty() && host.is_tty() {
+        let cleanup = std.bytes.Bytes.new()
+        clear_host_images(mut cleanup, w.graphics)
+        let _ = host.write(cleanup.view_of())
+    }
+    let restored_keys = !keys.active || leave_console(mut keys)
+    if console && host.is_tty() { let _ = host.write(b"\x1b[0m\x1b[2J\x1b[H") }
+    let restore = terminal.Host.close(move host)
+    close_shells(move jobs)
+    if code != 0 && !w.notice.is_empty() { std.sys.Stdio.eprintln(w.notice) }
+    if !restored_keys { std.sys.Stdio.eprintln("Could not restore console keyboard mode.") }
+    if restore != 0 || !restored_keys { 1 } else { code }
+}
+
+priv fn close_shells(move jobs: Vec<pty.Pty>) needs { pty.PtySys, std.os.Libc } {
+    for job in mut jobs {
+        try { job.signal(.Hangup)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+    }
+    for job in move jobs { let _ = pty.Pty.close(move job) }
+}
+
+// Commands run independently of the terminal, even inside a Blood Rex window.
+priv fn command(words: [str]) -> Option<u8> needs { RemapSys, std.os.Libc, std.sys.Stdio } {
+    if words.is_empty() || words[0] != "remap" { return .None }
+    .Some(remap(words[1..words.len()]))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc,
+        LinuxKeyboard, Login, LibInput, std.Unsafe, vtinput.Tty } {
+        std.sys.Process.ignore_sigpipe()
+        let words = std.os.args()
+        let argv0 = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
+        let name = argv0.to_str() ?? ""
+        if name == "blood-bird" || name.ends_with("/blood-bird") {
+            if words.len() > 1 || (!words.is_empty() && words[0].starts_with("-")) {
+                std.sys.Stdio.eprintln("Usage: blood-bird [URL]\nLadybird in a temporary profile. Ctrl+L edits the address. Ctrl+Q closes it.")
+                return if words.len() == 1 && words[0] == "--help" { 0 } else { 2 }
+            }
+            words = if words.is_empty() { ["--ladybird"] } else { ["--ladybird", words[0].clone()] }
+        }
+        if command(words.view_of()) is .Some(code) { return code }
+        provide { std.os.ExitCleanup, terminal.HostSys, pty.PtySys, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.SystemFs } {
+            provide { LinuxPointer, KeyboardDriver } { run(words) }
+        }
+    }
+}

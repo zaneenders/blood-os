@@ -1,0 +1,389 @@
+namespace blood_rex
+
+test "clipboard chunks pin the id, count UTF-8 bytes and require matching lengths" {
+    let result = CopyResult {}
+    assert !append_copy(mut result, std.json.Value.parse(r#"{"content":"é","id":7,"total":5}"#)?, true)?
+    assert result.id == 7 && result.text.len() == 2
+    for invalid in [
+        r#"{"id":8,"data":"猫","total":5,"eof":true}"#,
+        r#"{"id":7,"data":"猫","total":6,"eof":false}"#,
+        r#"{"id":7,"data":"","total":5,"eof":false}"#,
+        r#"{"id":7,"data":"x","total":5,"eof":true}"#,
+        r#"{"id":7,"data":"猫","total":5,"eof":false}"#,
+        r#"{"id":7,"data":"xx","total":9000000,"eof":false}"#,
+    ] {
+        let bad = std.json.Value.parse(invalid)?
+        assert (try append_copy(mut result, bad, false)) is .Err(_)
+        assert result.text == "é"
+    }
+    assert append_copy(mut result, std.json.Value.parse(r#"{"id":7,"data":"猫","total":5,"eof":true}"#)?, false)?
+    assert result.text == "é猫"
+}
+
+test "Rex paste rejects controls and unbracketed newlines, and a server write requires explicit copy" {
+    let c = Client.new(80, 24, 8, 16)
+    c.feed(b"\x1b]52;c;QUJD\x07")
+    assert c.state.files.clipboard.is_empty() && c.take_input().is_empty()
+    assert (try paste_copy(mut c.state.views[0], "a\nb")) is .Err(_)
+    c.feed(b"\x1b[?2004h")
+    assert (try paste_copy(mut c.state.views[0], "\x1b[201~oops")) is .Err(_)
+    paste_copy(mut c.state.views[0], "a\nb")?
+    assert c.take_input().to_str()? == "\x1b[200~a\nb\x1b[201~"
+}
+
+test "embedded, deferred and nested Rex paste respect the destination's bracketed mode" {
+    let c = Client { state: action_workspace() }
+    c.state.embedded = true
+    c.state.files.clipboard = "private"
+    c.paste("line\nnext")
+    assert c.take_input().is_empty() && c.state.notice.contains("bracketed")
+    c.paste("single")
+    assert c.take_input().to_str()? == "single"
+    c.feed(b"\x1b[?2004h")
+    for text in ["control\x03", "\x1b[201~end", "C1\u{0085}"] {
+        c.paste(text)
+        assert c.take_input().is_empty() && c.state.notice.contains("controls")
+    }
+    c.paste("line\nnext")
+    assert c.take_input().to_str()? == "\x1b[200~line\nnext\x1b[201~"
+    // A pending action can complete after the application changes its mode.
+    c.state.actions.block = "block:one"
+    c.state.actions.waiting = true
+    c.paste("line\rnext")
+    assert has_deferred(c.state.actions.deferred) && c.take_input().is_empty()
+    c.feed(b"\x1b[?2004l")
+    c.state.actions.waiting = false
+    replay_action_input(mut c.state)
+    assert c.take_input().is_empty() && c.state.notice.contains("bracketed")
+    assert c.state.files.clipboard == "private"
+
+    let w = action_workspace()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1b[200~a\nb\x1b[201~", false, 1)
+    assert w.views[0].tx.is_empty() && w.notice.contains("bracketed")
+    w.views[0].term.feed_str("\x1b[?2004h")
+    // The decoder treats Ctrl+C as an aborted paste. Ctrl+D reaches Rex's
+    // validator and must produce a rejection without leaking any bytes.
+    input_bytes(mut k, mut w, b"\x1b[200~ctrl\x03after\x1b[201~", false, 2)
+    assert w.views[0].tx.is_empty()
+    input_bytes(mut k, mut w, b"\x1b[200~ctrl\x04\x1b[201~", false, 3)
+    assert w.views[0].tx.is_empty() && w.notice.contains("controls")
+    input_bytes(mut k, mut w, b"\x1b[200~a\nb\x1b[201~", false, 4)
+    assert w.views[0].tx.to_str()? == "\x1b[200~a\nb\x1b[201~"
+}
+
+test "palette paste queues the clipboard before an Enter in the same read" {
+    let w = action_workspace()
+    let k = Keyboard {}
+    w.files.clipboard = "pasted"
+    assert open_palette(mut w)
+    handle_paste(mut w, "Paste Copied Text")
+    input_bytes(mut k, mut w, b"\r\r", false, 1)
+    assert w.views[0].tx.to_str()? == "pasted\r"
+    assert !w.files.busy && w.files.request is .None
+    w.views[0].tx.clear()
+    w.files.clipboard = "line\nnext"
+    files_action(mut w, "paste", "", "")
+    assert w.views[0].tx.is_empty() && w.notice.contains("bracketed")
+    w.remote.paused = true
+    w.files.clipboard = "private"
+    files_action(mut w, "paste", "", "")
+    assert w.views[0].tx.is_empty() && !w.files.busy
+}
+
+test "program resume summaries skip arguments, secrets and unchosen records" {
+    let raw = std.json.Value.parse(r#"{"records":[{"program":"old","command":["secret"]},{"program":"codex","cwd":"/work","chosen":true,"trusted":true,"env":["SECRET=secret"],"command":["codex","secret"]}]}"#)?
+    let info = TerminalInfo { cwd: "/tmp/\n\x1b", records: resume_records(raw) }
+    assert info.records.len() == 2 && info.records[1].cwd == "/work"
+    assert info_summary(info) == "Resume codex (trusted)   /tmp/??"
+    let new = std.json.Value.parse(r#"{"records":[{"program":"worker","chosen":true,"untrusted_reason":"no_rule"}]}"#)?
+    info.records = resume_records(new)
+    assert info_summary(info).contains("needs approval") && info.records[0].reason == "no_rule"
+}
+
+test "snapshot link metadata is bounded and cannot inject terminal commands" {
+    let pos = 0u64
+    let value = snapshot_link(b"\x02\x01\x00\x00\x00i\x04\x00\x00\x00\x1b[2J", mut pos)?
+    assert value.id == "i" && value.uri.is_empty()
+    pos = 0
+    assert (try snapshot_link(b"\x01\x00\x00\x00\x00\xff\xff\xff\xff", mut pos)) is .Err(_)
+    pos = 0
+    assert (try snapshot_link(b"\x02\xff\xff\xff\xff", mut pos)) is .Err(_)
+}
+
+test "file drop sends a basename and optional cell only to a pane advertising file support" {
+    let req = FileRequest { command: "drop", session: "s", block: "b", source: "/private/name", dest: "" }
+    assert !drop_args(req, "name", 3).contains("private")
+    assert !drop_args(req, "name", 3).contains("\"at\"")
+    req.at = .Some((7, 2))
+    let payload = std.json.Value.parse(drop_args(req, "name", 3))?
+    assert number_field(field(payload, "at"), "x") == 7
+    let layout = std.json.Value.parse(r#"{"windows":[{"layers":[{"blocks":[{"block_id":"a","drop":["directory"]},{"block_id":"b","drop":["file"]}]}]}]}"#)?
+    assert !accepts_file(layout, "a") && accepts_file(layout, "b")
+    for path in ["relative", "/", "/tmp/\nname", "/tmp/a\x00b", "/tmp/"] {
+        assert (try local_file(path)) is .Err(_)
+    }
+}
+
+test "an anonymous download leaves no visible partial file and a named fallback can be cleaned" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.new_in("/tmp", "staging")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let directory = std.os.DirFd.open_dir(home)?
+        defer std.os.DirFd.close_quiet(move directory)
+        let name = ".rex-example.part"
+        let file = open_download(directory, mut name)?
+        defer std.os.close_quiet(move file)
+        std.os.write_all(file, b"unfinished")?
+        if name.is_empty() {
+            assert std.sys.Fs.list(home)?.is_empty()
+            assert same_file(directory.fstatat(download_fd_path(file), 0)?, file.fstat()?)
+        } else {
+            assert staged_download(directory, name, file)
+            assert std.sys.Fs.list(home)?.len() == 1
+        }
+        remove_staging(directory, name, file)
+        assert std.sys.Fs.list(home)?.is_empty()
+    }
+}
+
+priv fn finish_file_test(mut w: Workspace, mut c: RexControl)
+    needs { std.os.Libc, std.sys.Random, std.sys.SleepSys } fails { RexError }
+{
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    while w.files.busy {
+        if std.perf.now_ns() > deadline { fail rex_error("Timed out waiting for file operation") }
+        if !files_turn(mut w, mut c)? { let _ = std.sys.SleepSys.usleep(1000) }
+    }
+}
+
+priv fn file_test_fixture(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let screen = std.bytes.Bytes.new()
+    for i in 0..2250u64 {
+        screen.push_str("history $i first line of a large result copied in several separate requests\n")
+    }
+    screen.push_str("\x1b[2J\x1b[H\x1b]8;id=a;https://example.org/\x1b\\AB\x1b]8;;\x1b\\C\x1b]8;;file:///second\x1b\\D")
+    screen.push_str("\x1b]0;Program title\x07\x1b]52;c;QUJD\x07\x1b]7;file:///private-test\x07")
+    std.sys.Fs.write("$home/fixture", std.bytes.Bytes.into_vec(move screen))?
+    for path in ["$home/.bash_profile", "$home/.bashrc"] {
+        std.sys.write_text(path, "/bin/cat fixture; exec /bin/cat\n")?
+    }
+}
+
+priv fn file_test_copy(mut w: Workspace, mut c: RexControl)
+    needs { std.os.Libc, std.sys.Random, std.sys.SleepSys, std.test.Asserts } fails { RexError }
+{
+    let id = w.views[w.active].block_id.clone()
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    while text_field(terminal_rpc(mut c, id, "pwd", "{}")?, "pwd") != "file:///private-test" {
+        if std.perf.now_ns() >= deadline { fail rex_error("Terminal fixture not ready") }
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+    assert w.files.clipboard.is_empty()
+    show_details(mut c, mut w, "pane.info")?
+    assert w.actions.menu.kind == .Details && w.actions.menu.items[0].title == "file:///private-test"
+    close_menu(mut w)
+    assert w.files.info.block == id && w.files.info.cwd == "file:///private-test"
+    assert w.files.info.records.is_empty()
+    files_action(mut w, "copy", "", "")
+    finish_file_test(mut w, mut c)?
+    assert w.files.clipboard == "ABC" && w.views[w.active].tx.is_empty()
+    files_action(mut w, "paste", "", "")
+    assert !w.files.busy && std.bytes.eq(w.views[w.active].tx.view_of(), b"ABC")
+    w.views[w.active].tx.clear()
+    files_action(mut w, "scrollback", "", "")
+    assert files_turn(mut w, mut c)?
+    files_action(mut w, "cancel", "", "")
+    assert !files_turn(mut w, mut c)? && w.files.clipboard == "ABC"
+    files_action(mut w, "scrollback", "", "")
+    finish_file_test(mut w, mut c)?
+    assert w.files.clipboard.len() > 131072
+    assert w.files.clipboard.contains("history 2100")
+    assert w.files.clipboard.contains("history 0 ") && w.files.clipboard.contains("ABCD")
+}
+
+priv fn file_test_snapshot(mut w: Workspace, mut c: RexControl)
+    needs { std.os.Libc, std.sys.Random, std.test.Asserts } fails { RexError }
+{
+    let i = w.active
+    let stream = open_stream(mut c, w.views[i].block_id)?
+    defer close_stream(move stream)
+    read_snapshot(mut stream, mut w.views[i])?
+    assert w.views[i].term.title() == "Program title" && w.session_label == "file-test"
+    assert w.views[i].term.cwd() == "file:///private-test"
+    let .Some(first) = w.views[i].term.hyperlink_at(0, 1) else { fail rex_error("First link missing") }
+    assert first.id == "a" && first.uri == "https://example.org/"
+    assert w.views[i].term.hyperlink_at(0, 2) is .None
+    assert !copy_terminal_link(mut w, i, 2, 0)
+    w.views[i].term.feed(b"\x1b[?1000h\x1b[?1006h")
+    view_mouse(mut w, i, terminal.MOUSE_PRESS, 0, 0, 0, terminal.MOD_CTRL, 0, 0)
+    view_mouse(mut w, i, terminal.MOUSE_RELEASE, 0, 0, 0, terminal.MOD_CTRL, 0, 0)
+    assert w.files.clipboard == "https://example.org/"
+    w.views[i].term.feed(b"E")
+    for col in 3..5u64 {
+        let .Some(next) = w.views[i].term.hyperlink_at(0, col) else { fail rex_error("Second link missing") }
+        assert next.id.is_empty() && next.uri == "file:///second"
+    }
+    assert !input_pending(w.views[i])
+}
+
+priv fn file_test_transfer(home: str, mut w: Workspace, mut c: RexControl)
+    needs { std.os.Libc, std.sys.Random, std.sys.SleepSys, std.sys.Fs, std.test.Asserts }
+    fails { RexError, std.sys.IoError, std.os.Errno }
+{
+    let bytes = Vec.new<u8>()
+    for i in 0..524321u64 { bytes.push((i & 255).to_u8()) }
+    let src = "$home/source.bin"
+    let dest = "$home/result.bin"
+    std.sys.Fs.write(src, bytes)?
+    let parent = std.os.DirFd.open_dir(home)?
+    defer std.os.DirFd.close_quiet(move parent)
+    std.os.symlinkat(src, parent, "alias")?
+    files_action(mut w, "upload", "$home/alias", "")
+    finish_file_test(mut w, mut c)?
+    assert w.notice == "Choose a regular file"
+    files_action(mut w, "download", src, "$home/alias")
+    finish_file_test(mut w, mut c)?
+    assert w.notice == "Destination already exists"
+    files_action(mut w, "download", src, dest)
+    assert files_turn(mut w, mut c)? && !std.sys.Fs.exists(dest)?
+    files_action(mut w, "cancel", "", "")
+    assert !files_turn(mut w, mut c)? && !std.sys.Fs.exists(dest)?
+    files_action(mut w, "download", "$home/absent", dest)
+    finish_file_test(mut w, mut c)?
+    assert !std.sys.Fs.exists(dest)?
+    files_action(mut w, "download", src, dest)
+    assert files_turn(mut w, mut c)?
+    std.sys.write_text(dest, "keep")?
+    finish_file_test(mut w, mut c)?
+    assert std.sys.Fs.read(dest)? == std.bytes.of_str("keep")
+    std.sys.Fs.remove(dest)?
+    files_action(mut w, "download", src, dest)
+    finish_file_test(mut w, mut c)?
+    assert std.sys.Fs.read(dest)? == bytes
+    assert (std.sys.stat_mode(std.os.lstat(dest)?) & 0o077) == 0
+    for item in std.sys.Fs.list(home)? { assert !item.name.ends_with(".part") }
+
+    files_action(mut w, "upload", src, "")
+    assert files_turn(mut w, mut c)?
+    let _ = files_turn(mut w, mut c)?
+    assert w.files.busy
+    files_action(mut w, "cancel", "", "")
+    assert !files_turn(mut w, mut c)? && c.transfer is .None
+    for kind in ["upload", "drop"] {
+        files_action(mut w, kind, src, "")
+        finish_file_test(mut w, mut c)?
+        assert w.notice == "Uploaded 524321 bytes"
+    }
+    assert file_test_copies(home, "source.bin", bytes.view_of())? == 2
+}
+
+priv fn file_test_copies(home: str, name: str, bytes: [u8]) -> u64
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
+{
+    let copies = 0u64
+    let uploads = "$home/state/uploads"
+    if !std.sys.Fs.exists(uploads)? { return 0 }
+    for server in std.sys.Fs.list(uploads)? {
+        if server.name.starts_with(".") { continue }
+        let root = "$uploads/${server.name}"
+        for block in std.sys.Fs.list(root)? {
+            let dir = "$root/${block.name}"
+            for batch in std.sys.Fs.list(dir)? {
+                let path = "$dir/${batch.name}/$name"
+                if !std.sys.Fs.exists(path)? { continue }
+                assert std.bytes.eq(std.sys.Fs.read(path)?.view_of(), bytes)
+                copies += 1
+            }
+        }
+    }
+    copies
+}
+
+test "private Rex server restores links and streams clipboard, scrollback, upload, drop and download" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.SystemProcess,
+        std.sys.SleepSys, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("rf")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/rex.sock"
+        file_test_fixture(home)?
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let session = ""
+        {
+            let c = connect_control(socket)?
+            defer close_control(move c)
+            let w = Workspace { cols: 113 }
+            begin_session(mut c, mut w, RexOptions { create: true, cwd: home.clone(), selection: "file-test" })?
+            session = c.session.clone()
+            file_test_copy(mut w, mut c)?
+        }
+        {
+            let c = connect_control(socket)?
+            defer close_control(move c)
+            let w = Workspace { cols: 113 }
+            begin_session(mut c, mut w, RexOptions { exact: true, selection: session })?
+            file_test_snapshot(mut w, mut c)?
+            file_test_transfer(home, mut w, mut c)?
+            files_action(mut w, "download", "$home/source.bin", "$home/interrupted.bin")
+            assert files_turn(mut w, mut c)? && c.transfer is .Some(_)
+        }
+        assert !std.sys.Fs.exists("$home/interrupted.bin")?
+        for item in std.sys.Fs.list(home)? { assert !item.name.ends_with(".part") }
+    }
+}
+
+priv fn test_download(home: str, move local: std.os.Fd) -> RexTransfer
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    errdefer std.os.close_quiet(move local)
+    let directory = std.os.DirFd.open_dir(home)?
+    errdefer std.os.DirFd.close_quiet(move directory)
+    let file = directory.open_at_bytes("part", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+    RexTransfer { socket: RexSocket { fd: move local, binary: true }, directory: move directory,
+        file: move file, receiving: true, staging: "part", name: "dest", size: 5, deadline: std.perf.now_ns() + REX_WAIT_NS }
+}
+
+test "download cleanup leaves a replaced staging file alone" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("rf")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let directory = std.os.DirFd.open_dir(home)?
+        defer std.os.DirFd.close_quiet(move directory)
+        let file = directory.open_at_bytes("part", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        defer std.os.close_quiet(move file)
+        assert staged_download(directory, "part", file)
+        std.sys.Fs.remove("$home/part")?
+        std.sys.write_text("$home/part", "replacement")?
+        remove_staging(directory, "part", file)
+        assert std.sys.Fs.read("$home/part")? == std.bytes.of_str("replacement")
+    }
+}
+
+test "byte streams yield on backpressure and never publish an interrupted download" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("rf")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        for blocked in [true, false] {
+            let (local, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            let job = test_download(home, move local)?
+            defer close_transfer(.Some(move job))
+            if blocked {
+                let chunk = [0u8; 65536]
+                for i in 0..64u64 { job.pending.push_bytes(chunk) }
+                assert !pump_transfer(mut job)? && job.waiting && !job.pending.is_empty()
+            } else {
+                // Three bytes followed by a normal close without binary EOF.
+                assert std.os.send(peer, b"\x82\x03abc\x88\x02\x03\xe8")? == 9
+                assert (try pump_transfer(mut job)) is .Err(_)
+                assert job.bytes == 3 && !job.eof
+            }
+        }
+        assert std.sys.Fs.list(home)?.is_empty()
+    }
+}

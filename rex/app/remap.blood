@@ -1,0 +1,132 @@
+/// Remap the M1 MacBook Air's built-in keyboard through Linux evdev.
+/// The console receives the resulting keycode directly, even in mediumraw mode.
+namespace blood_rex
+
+priv const APPLE_KEYBOARD: str = "/dev/input/by-path/platform-23510c000.spi-cs-0-event-kbd"
+priv const REMAP_USAGE: str = "blood-rex remap [--status | --undo | --help]"
+priv const KEY_CAPSLOCK: u32 = 58
+priv const KEY_LEFTCTRL: u32 = 29
+priv const REMAP_STATUS: u32 = 0
+
+// Linux arm64 <linux/input.h>. EVIOCGNAME requests exactly the buffer capacity.
+priv const EVIOCGID: u64 = 0x80084502
+priv const EVIOCGNAME: u64 = 0x80804506
+priv const EVIOCGKEYCODE: u64 = 0x80084504
+priv const EVIOCSKEYCODE: u64 = 0x40084504
+
+priv service RemapSys {
+    fn open(flags: i32) -> std.os.Fd fails { std.os.Errno };
+    fn ioctl(fd: i32, request: u64, mut data: std.os.SockValue) fails { std.os.Errno };
+}
+
+priv layer LinuxKeyboard: RemapSys needs { std.os.Libc } {
+    fn open(flags: i32) -> std.os.Fd fails { std.os.Errno } {
+        std.os.open(APPLE_KEYBOARD, flags, 0u32)?
+    }
+    fn ioctl(fd: i32, request: u64, mut data: std.os.SockValue) fails { std.os.Errno } {
+        let _ = std.os.Libc.ioctl(fd, request, mut data)?
+    }
+}
+
+priv fn apple_spi_keyboard(id: std.os.SockValue, name: std.os.SockValue) -> bool {
+    // input_id consists of four little-endian u16 fields. Ignore version.
+    id.load_u32_le(0) == 0x05ac001c && (id.load_u32_le(4) & 0xffff) == 0x0281 &&
+        std.bytes.eq(name.bytes[0..19], b"Apple SPI Keyboard\x00")
+}
+
+priv fn caps_mapping(code: u32) -> std.os.SockValue {
+    let pair = std.os.SockValue { bytes: [0; 128] }
+    pair.put_u32_le(0, 0x70039) // HID keyboard page, Caps Lock usage
+    pair.put_u32_le(4, code)
+    pair
+}
+
+priv fn read_caps_code(fd: i32) -> u32 needs { RemapSys } fails { std.os.Errno } {
+    let pair = caps_mapping(0)
+    RemapSys.ioctl(fd, EVIOCGKEYCODE, mut pair)?
+    pair.load_u32_le(4)
+}
+
+priv fn supported_caps_code(code: u32) -> bool {
+    code == KEY_CAPSLOCK || code == KEY_LEFTCTRL
+}
+
+priv fn remap_caps(fd: i32, target: u32) -> u8
+    needs { RemapSys, std.sys.Stdio } fails { std.os.Errno }
+{
+    let id = std.os.SockValue { bytes: [0; 128] }
+    let name = std.os.SockValue { bytes: [0; 128] }
+    RemapSys.ioctl(fd, EVIOCGID, mut id)?
+    RemapSys.ioctl(fd, EVIOCGNAME, mut name)?
+    if !apple_spi_keyboard(id, name) {
+        std.sys.Stdio.eprintln("Unexpected keyboard. No change made.")
+        return 1
+    }
+    let code = read_caps_code(fd)?
+    if !supported_caps_code(code) {
+        std.sys.Stdio.eprintln("Unexpected keycode ${code}. No change made.")
+        return 1
+    }
+    if target != REMAP_STATUS && code != target {
+        let pair = caps_mapping(target)
+        RemapSys.ioctl(fd, EVIOCSKEYCODE, mut pair)?
+        code = read_caps_code(fd)?
+        if code != target {
+            std.sys.Stdio.eprintln("Mapping did not take effect.")
+            return 1
+        }
+    }
+    let key = if code == KEY_LEFTCTRL { "Left Control" } else { "Caps Lock" }
+    remap_print("Apple SPI Keyboard: Caps Lock sends ${key} (keycode ${code}).")
+    0
+}
+
+priv fn remap(args: [str]) -> u8 needs { RemapSys, std.os.Libc, std.sys.Stdio } {
+    let target = KEY_LEFTCTRL
+    if args.len() == 1 && args[0] == "--status" { target = REMAP_STATUS }
+    else if args.len() == 1 && args[0] == "--undo" { target = KEY_CAPSLOCK }
+    else if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        remap_print(REMAP_USAGE)
+        remap_print("""
+
+Map Caps Lock to Left Control on the M1 MacBook Air's built-in Apple SPI keyboard.
+The change applies across Linux until reboot or keyboard reinitialization.
+
+  --status    Show the current mapping without changing it.
+  --undo      Restore Caps Lock.
+  -h, --help  Show this help.
+
+Device access may require sudo. Run only the remap command with elevated privileges.
+""")
+        return 0
+    } else if !args.is_empty() {
+        std.sys.Stdio.eprintln(REMAP_USAGE)
+        return 2
+    }
+    let flags = if target == REMAP_STATUS { std.os.O_RDONLY } else { std.os.O_RDWR }
+    let fd = try { RemapSys.open(flags)? } catch {
+        std.os.Errno { code } => {
+            let msg = std.os.Errno { code }.message()
+            std.sys.Stdio.eprintln("Could not open ${APPLE_KEYBOARD} (${msg}).")
+            if code == std.os.EACCES {
+                std.sys.Stdio.eprintln("Try sudo with the full path to blood-rex and the same remap arguments.")
+            }
+            return 1
+        },
+    }
+    let result = try { remap_caps(fd.borrow().raw_fd(), target)? } catch {
+        std.os.Errno { code } => {
+            let msg = std.os.Errno { code }.message()
+            std.sys.Stdio.eprintln("Keyboard ioctl failed: ${msg}")
+            1u8
+        },
+    }
+    std.os.close_quiet(move fd)
+    result
+}
+
+priv fn remap_print(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${text}\n")? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(text),
+    }
+}

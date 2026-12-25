@@ -1,0 +1,8 @@
+Package {
+    name: "graphics"
+    src: "."
+    ffi: Ffi {
+        symbols: ["gbm_*", "egl*", "gl*"]
+        linux: Link { libs: ["gbm", "EGL", "GLESv2"] }
+    }
+}

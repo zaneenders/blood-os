@@ -1,0 +1,177 @@
+namespace blood_rex_pty
+
+/// Feed VT keycodes and native finger events through the same client that
+/// reads the Rex stream. Detach and attach again on a fresh private PTY.
+priv fn console_rex(home: str, socket: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.SleepSys,
+        std.os.Libc, std.sys.ProcSys, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut pipe, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+    let reader = std.os.from_raw(pipe.read)
+    let writer = std.os.from_raw(pipe.write)
+    defer std.os.close_quiet(move reader)
+    defer std.os.close_quiet(move writer)
+    let _ = std.os.Libc.fcntl(pipe.read, std.os.F_SETFD, 0)?
+    let opts = Options { socket: socket.clone(), native: true, pointer: pipe.read }
+    {
+        let d = start(home, ["--graphics=blocks", "--new", "-s", "native"], opts)?
+        defer stop(move d)
+        d.expect("REX_READY>")?
+        assert d.mode()? == 2
+        // seq 1 60, Enter.
+        d.send(b"\x1f\x9f\x12\x92\x10\x90\x39\xb9\x02\x82\x39\xb9\x07\x87\x0b\x8b\x1c\x9c")?
+        d.expect("\x1b[0m59")?
+        d.out.clear()
+        let _ = std.os.Libc.write(pipe.write, b"f\xf4")?
+        d.expect("History +3")?
+        d.send(b"\x1d\x1b\x9b\x9d")? // Ctrl+]
+        d.finish(.Exited(0))?
+    }
+    {
+        let d = start(home, ["--graphics=blocks", "-s", "native"], opts)?
+        defer stop(move d)
+        d.expect("\x1b[0m59")?
+        // Hold slash, release Command first, then release slash after another repeat.
+        d.send(b"\x7d\x35\x35\xfd\x35\xb5")?
+        d.expect("SESSIONS")?
+        d.expect("> native")?
+        d.send(b"\x01\x81")?
+        d.expect("\x1b[0m59")?
+        d.send(b"\x7d\x67\xe7\xfd")?
+        d.expect("History +23")?
+        d.send(b"\x7d\x20\xa0\xfd")? // Command+D
+        d.finish(.Exited(0))?
+    }
+    let peer_home = "$home/peer"
+    std.sys.Fs.make_dir_all(peer_home)?
+    with_server(peer_home, |peer: str| {
+        register_test_host(socket, "studio", "[\"unix://$peer\"]")?
+        std.sys.write_text("$peer_home/marker", "███\n")?
+        let other = start(peer_home, ["--new", "-s", "build"], Options { socket: peer.clone() })?
+        defer stop(move other)
+        other.expect("REX_READY>")?
+        other.send(b"cat marker\r")?
+        other.expect("███")?
+        let d = start(home, ["-s", "native"], opts)?
+        defer stop(move d)
+        d.expect("REX_READY>")?
+        d.send(b"\x7e\x35\xb5\xfe")? // Right Command+/
+        d.expect("studio")?
+        // Click the host, then the remote session on the text grid.
+        let _ = std.os.Libc.write(pipe.write, b"X\x46Y\x04d\x00u\x00")?
+        d.expect("Read only")?
+        d.expect("build")?
+        let _ = std.os.Libc.write(pipe.write, b"Y\x02d\x00u\x00")?
+        d.expect("studio / build")?
+        d.expect("███")?
+        d.send(b"\x7e\x35\xb5\xfe")?
+        d.expect("REX_READY>")?
+        d.send(b"\x7d\x20\xa0\xfd")?
+        d.finish(.Exited(0))?
+        other.send(b"\x1d")?
+        other.finish(.Exited(0))?
+    })?
+    {
+        let root = std.sys.Fs.resolve(".")?
+        let _ = std.sys.Fs.copy_file("$root/bin/blood-rex-probe", "$home/probe")?
+        let d = start(home, ["-s", "native"], Options { term: "xterm-256color", socket: socket.clone() })?
+        defer stop(move d)
+        d.expect("REX_READY>")?
+        d.send(b"BLOOD_REX_TEST_PROBE=1 ./probe rex-pointer\r")?
+        d.expect("WAIT_POINTER")?
+        d.send(b"\x1d")?
+        d.finish(.Exited(0))?
+    }
+    {
+        let d = start(home, ["--graphics=blocks", "-s", "native"], opts)?
+        defer stop(move d)
+        d.expect("WAIT_POINTER")?
+        let _ = std.os.Libc.write(pipe.write, b"X\x06Y\x04d\x00X\x0au\x00f\xf4")?
+        d.expect("POINTER_OK")?
+        d.expect("\x1b[5;11H\x1b[0;30;47m+")?
+        d.send(b"\x7d\x20\xa0\xfd")?
+        d.finish(.Exited(0))?
+    }
+}
+
+priv fn physical_scroll(home: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.SleepSys, std.os.Libc, std.sys.ProcSys, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    std.sys.write_text("$home/.bashrc", "PS1='ready> '\nprintf 'record-%03d\\n' {1..60}\n")?
+    for mode in 0..4u64 {
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe2(mut pipe, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+        let reader = std.os.from_raw(pipe.read)
+        let writer = std.os.from_raw(pipe.write)
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        let _ = std.os.Libc.fcntl(pipe.read, std.os.F_SETFD, 0)?
+        let opts = Options { native: true, pointer: pipe.read }
+        if mode == 3 {
+            std.sys.write_text("$home/.bashrc", "exec \"\x24BLOOD_REX_TEST_PROBE\" transcript\n")?
+            let d = start(home, [], opts)?
+            defer stop(move d)
+            wait_file("$home/prompt")?
+            let _ = std.os.Libc.write(pipe.write, b"f\xf4")?
+            wait_file("$home/scrolled")?
+            d.send(b"\x7d\x67\xe7\xfd\x7d\x6c\xec\xfd")?
+            wait_file("$home/paged")?
+            d.finish(.Exited(0))?
+            continue
+        }
+        let args: Vec<str> = ["--graphics=blocks"]
+        if mode == 1 { args.push("--natural-scroll") }
+        if mode == 2 { args.push("--no-natural-scroll") }
+        let d = start(home, args.view_of(), opts)?
+        defer stop(move d)
+        d.expect("ready>")?
+        assert d.mode()? == 2
+        d.out.clear()
+        // Legacy axis, horizontal motion, a finger lift, then one full step.
+        if mode == 1 {
+            let _ = std.os.Libc.write(pipe.write, b"a\x88h\x88f\x0af\x00f\x06f\x07")?
+        } else {
+            let _ = std.os.Libc.write(pipe.write, b"a\x88h\x88f\xf6f\x00f\xfaf\xf9")?
+        }
+        d.expect("History +3")?
+        d.expect("record-036")?
+        d.out.clear()
+        let _ = std.os.Libc.write(pipe.write, b"w\xc4w\xc4")?
+        d.expect("History +6")?
+        d.out.clear()
+        if mode == 1 { let _ = std.os.Libc.write(pipe.write, b"f\xf4")? }
+        else { let _ = std.os.Libc.write(pipe.write, b"f\x0c")? }
+        d.expect("History +3")?
+        d.send(b"\x01\x81")?
+        d.expect("ready>")?
+        d.send(b"\x7d\x67\xe7\xfd")?
+        d.expect("History +23")?
+        d.send(b"\x7d\x6c\xec\xfd")?
+        d.expect("ready>")?
+        d.send(CTRL_D)?
+        d.finish(.Exited(0))?
+    }
+}
+
+priv fn console_images(home: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let scene = "\x1b_Ga=T,f=24,s=1,v=2,c=1,r=1,C=1,q=2;/wAAAAD/\x1b\\\r\n"
+    std.sys.Fs.write_atomic("$home/scene", scene)?
+    std.sys.write_text("$home/.bashrc", "PS1='READY> '\ncat scene\n")?
+    for flag in ["", "--graphics=auto", "--graphics=blocks", "--graphics=kitty"] {
+        let args: Vec<str> = []
+        if !flag.is_empty() { args.push(flag.clone()) }
+        let d = start(home, args.view_of(), Options { native: true })?
+        defer stop(move d)
+        d.expect("READY>")?
+        d.expect("▀")?
+        assert d.mode()? == 2 && !d.has(b"\x1b_G") && !d.has(b"38;2;")
+        d.send(CTRL_D)?
+        d.finish(.Exited(0))?
+    }
+}

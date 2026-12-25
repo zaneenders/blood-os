@@ -1,0 +1,484 @@
+namespace desktop
+
+@derive(Copy)
+priv struct Bounds {
+    priv x: u64,
+    priv y: u64,
+    priv w: u64,
+    priv h: u64,
+}
+
+priv struct Workspace {
+    priv space: u64 = 1, priv next_space: u64 = 0,
+    priv occupied: [bool; 9] = [false; 9],
+    priv after_space: WaitingInput = WaitingInput {},
+    priv launcher: Launcher = Launcher {},
+    priv desktop_press: bool = false,
+    priv way: WayView = WayView {},
+    priv client: blood_rex.Client,
+    priv picker: Picker = Picker {},
+    priv target: Option<SessionRequest> = .None,
+    priv waiting: WaitingInput = WaitingInput {},
+    priv width: u64, priv height: u64,
+    priv cols: u64, priv rows: u64,
+    priv cell_width: u64, priv cell_height: u64,
+    priv frame: Bounds,
+    priv floating: Bounds,
+    priv show_tabs: bool = true,
+    priv maximized: bool = false,
+    priv redraw: bool = true,
+    priv status: DesktopStatus = DesktopStatus {},
+    priv diagnostics: Diagnostics = Diagnostics {},
+    priv capture: Capture = .Idle,
+    priv elapsed: u64 = 0,
+    priv capture_notice: str = "",
+    priv notice_until: u64 = 0,
+    priv done: bool = false,
+    priv rex: bool,
+    priv native_desktop: bool = false,
+    priv home: bool = false,
+    priv rex_failed: bool = false,
+    priv px: f64, priv py: f64,
+    priv drag: Option<(u64, u64)> = .None,
+    priv held: Option<vt.MouseButton> = .None,
+    priv scroll: f64 = 0.0,
+    priv pointer_dirty: bool = true,
+}
+
+priv fn layout(width: u64, height: u64, cw: u64, ch: u64, rex: bool) -> Workspace {
+    let cols = width / cw
+    let rows = height / ch
+    let n = std.num.min(112u64, cols * 4 / 5)
+    let m = std.num.min(36u64, (rows - 6) * 4 / 5)
+    let pad = 2 * cw
+    let frame = Bounds { x: (width - n * cw - pad) / 2, y: (height - m * ch - pad) / 2,
+        w: n * cw + pad, h: (m + 2) * ch + pad }
+    Workspace { client: blood_rex.Client.new(n, m, cw, ch), width, height, cols, rows, cell_width: cw, cell_height: ch,
+        frame, floating: frame, px: (width * 3 / 4).to_f64(), py: (height * 2 / 3).to_f64(), rex }
+}
+
+// Use the same content rectangle for PTY sizing, painting and mouse reports.
+// Leave a small leading margin on wide displays and dock the rail flush right.
+priv fn client_bounds(w: Workspace) -> Bounds {
+    let f = w.frame
+    let pad = if w.maximized { 0u64 } else { w.cell_width }
+    let left = if w.maximized && w.cols >= 80 { 2*w.cell_width } else { pad }
+    box(f.x+left, f.y+2*w.cell_height+pad, f.w-left-pad, f.h-2*w.cell_height-2*pad)
+}
+
+priv fn toggle_size(mut w: Workspace) {
+    let cw = w.cell_width
+    let ch = w.cell_height
+    w.drag = .None
+    if w.maximized { w.frame = w.floating }
+    else {
+        w.floating = w.frame
+        w.frame = Bounds { x: (w.width % cw) / 2, y: ch * 2, w: w.cols * cw, h: (w.rows - 2) * ch }
+    }
+    w.maximized = !w.maximized
+    let b = client_bounds(w)
+    w.client.resize(b.w / cw, b.h / ch)
+    w.redraw = true
+}
+
+// In nested mode Kitty may encode a desktop shortcut as Meta.
+priv fn window_modifier(mods: u8) -> bool { mods == terminal.MOD_SUPER || mods == terminal.MOD_ALT || mods == 32 }
+
+priv fn console_origin(evdev: u8) -> blood_rex.KeyOrigin { blood_rex.KeyOrigin { evdev } }
+
+priv fn owns_shortcut(w: Workspace, code: u32, mods: u8, origin: blood_rex.KeyOrigin = blood_rex.KeyOrigin {}) -> bool {
+    if desktop_shortcut(w, code, mods) || w.launcher.open { return true }
+    if way_toggle(w, code, mods) { return true }
+    if w.way.front != 0 && window_modifier(mods) && code == terminal.KEY_TAB { return true }
+    if w.rex && sidebar_shortcut(code, mods) { return true }
+    if w.rex && !w.home && (blood_rex.rename_shortcut(code, mods) || w.client.action_shortcut(code, mods, origin) ||
+        blood_rex.pane_binding(code, mods)) { return true }
+    if w.capture == .Toolbar || capture_shortcut(code, mods) { return true }
+    mods == terminal.MOD_SUPER && ((w.rex && (code == 'n' || code == 'N')) ||
+        code == terminal.KEY_ENTER || (w.native_desktop && code == ' '))
+}
+
+// The desktop owns typeahead until the first attachment exists.
+// Keep the same whole-batch limits as DeferredInput.
+priv struct WaitingInput {
+    priv events: Vec<PendingInput> = [],
+    priv bytes: u64 = 0,
+    priv overflow: bool = false,
+}
+
+priv fn accept_waiting(mut q: WaitingInput, bytes: u64) -> bool {
+    if q.overflow { return false }
+    if q.events.len() >= 4096 || bytes > 4_194_304 - q.bytes {
+        q.overflow = true
+        q.events.clear()
+        return false
+    }
+    q.bytes += bytes
+    true
+}
+
+priv fn desktop_paste(mut w: Workspace, text: str) {
+    if w.next_space != 0 {
+        if accept_waiting(mut w.after_space, text.len()) { w.after_space.events.push(.Paste(text.clone())) }
+        return
+    }
+    if w.launcher.open {
+        if w.launcher.control != .None {
+            if w.launcher.secured && text.len() <= 128 && !text.contains("\n") && !text.contains("\r") {
+                let value = blood_rex.append_query(w.launcher.password, text)
+                if value.len() <= 128 && value.len() == w.launcher.password.len()+text.len() {
+                    std.text.zeroize(mut w.launcher.password)
+                    w.launcher.password = move value
+                    w.redraw = true
+                } else { std.text.zeroize(mut value) }
+            }
+            return
+        }
+        let query = blood_rex.append_query(w.launcher.query, text)
+        if w.launcher.zones { zone_search(mut w, query); return }
+        let settings = w.launcher.settings
+        launch_search(mut w, query, settings)
+        return
+    }
+    if w.capture == .Toolbar { return }
+    if w.way.shown {
+        if text.len() > 1048576 { capture_notice(mut w, "Paste exceeds 1 MiB") }
+        else if !text.is_empty() { w.way.events.push(.Paste(text.clone())) }
+        return
+    }
+    if w.target is .Some(_) || (w.picker.open && w.picker.refresh_at == 0) {
+        if accept_waiting(mut w.waiting, text.len()) { w.waiting.events.push(.Paste(text.clone())) }
+    } else if w.picker.open { filter_sessions(mut w, text) }
+    else if !w.home { w.client.paste(text) }
+}
+
+priv fn replay_waiting(mut w: Workspace) {
+    let batch = std.mem.replace(mut w.waiting, WaitingInput {})
+    if batch.overflow {
+        let message = "Input too long. Batch cancelled."
+        if w.picker.open { w.picker.message = message.clone() }
+        else { w.client.sidebar_error(message) }
+        w.redraw = true
+        return
+    }
+    for event in batch.events {
+        if w.done || w.client.done() { return }
+        let prompt = w.client.input_prompt()
+        match event {
+            .Key { code, mods, kind, shifted, origin } => handle_key(mut w, code, mods, kind, shifted, origin),
+            .Paste(text) => desktop_paste(mut w, text),
+        }
+        if prompt != .None && w.client.input_prompt() != prompt { return }
+    }
+}
+
+priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>,
+    origin: blood_rex.KeyOrigin = blood_rex.KeyOrigin {}) {
+    if code == terminal.KEY_ESCAPE && mods == (terminal.MOD_CTRL | terminal.MOD_ALT) && kind == terminal.KEY_PRESS {
+        w.done = true
+        return
+    }
+    if w.next_space != 0 {
+        if accept_waiting(mut w.after_space, 0) { w.after_space.events.push(.Key { code, mods, kind, shifted, origin }) }
+        return
+    }
+    if capture_shortcut(code, mods) {
+        if w.launcher.open { close_launcher(mut w) }
+        if kind == terminal.KEY_PRESS { toggle_capture(mut w) }
+        return
+    }
+    if w.capture == .Toolbar {
+        if kind == terminal.KEY_PRESS && mods == 0 {
+            if code == terminal.KEY_ESCAPE { choose_capture(mut w, .Idle) }
+            else if code == terminal.KEY_ENTER { choose_capture(mut w, .Screenshot) }
+            else if code == 'r' || code == 'R' { choose_capture(mut w, .Recording) }
+        }
+        return
+    }
+    if desktop_shortcut(w, code, mods) {
+        if kind != terminal.KEY_PRESS { return }
+        if space_key(code, mods) {
+            close_launcher(mut w)
+            request_space(mut w, code.to_u64()-48)
+        } else if (mods & terminal.MOD_SHIFT) != 0 {
+            close_launcher(mut w)
+            if w.way.shown { show_way(mut w, false) } else { switch_view(mut w) }
+        } else { toggle_launcher(mut w) }
+        return
+    }
+    if (w.launcher.open || (w.picker.open && !w.way.shown)) && way_edit(code, mods) && (code == 'v' || code == 'V') {
+        if kind == terminal.KEY_PRESS && !w.status.clip.text.is_empty() {
+            let text = w.status.clip.text.clone()
+            desktop_paste(mut w, text)
+        }
+        return
+    }
+    if w.launcher.open { launch_key(mut w, code, mods, kind, shifted); return }
+    if route_way_key(mut w, code, mods, kind) { return }
+    if w.rex && !w.home && !w.picker.open && (w.client.actions_open() || w.client.pane_modal()) {
+        w.client.key(code, mods, kind, shifted, origin)
+        return
+    }
+    let sidebar = w.rex && sidebar_shortcut(code, mods)
+    if w.target is .Some(_) || (w.picker.open && w.picker.refresh_at == 0 && code != terminal.KEY_ESCAPE && !sidebar &&
+        (kind != terminal.KEY_RELEASE || w.picker.start_new)) {
+        if accept_waiting(mut w.waiting, 0) { w.waiting.events.push(.Key { code, mods, kind, shifted, origin }) }
+        return
+    }
+    if kind == terminal.KEY_RELEASE {
+        if !w.home && !w.picker.open { w.client.key(code, mods, kind, shifted, origin) }
+        return
+    }
+    if sidebar {
+        if kind != terminal.KEY_PRESS { return }
+        reset_pointer(mut w)
+        if w.client.session().is_empty() {
+            if w.picker.open { w.waiting = WaitingInput {}; close_picker(mut w) } else { open_picker(mut w) }
+        } else if w.home {
+            w.home = false
+            w.client.resume_sidebar(false)
+            w.redraw = true
+        } else { w.client.key(code, mods, kind, shifted, origin) }
+        return
+    }
+    if w.rex && mods == terminal.MOD_SUPER && (code == 'n' || code == 'N') {
+        if kind != terminal.KEY_PRESS { return }
+        // The attached client owns the active host even with its sidebar hidden.
+        if !w.home && !w.client.session().is_empty() { w.client.key(code, mods, kind, shifted, origin) }
+        else { request_session(mut w, true) }
+        return
+    }
+    if w.picker.open {
+        if code == terminal.KEY_ESCAPE { w.waiting = WaitingInput {} }
+        picker_key(mut w, code, mods, kind, shifted)
+        return
+    }
+    if w.home {
+        if code == terminal.KEY_ENTER && mods == 0 && kind == terminal.KEY_PRESS {
+            if w.rex { open_picker(mut w) } else { switch_view(mut w) }
+        }
+        return
+    }
+    if code == '0' && window_modifier(mods) {
+        if kind == terminal.KEY_PRESS { w.show_tabs = !w.show_tabs; w.redraw = true }
+        return
+    }
+    if code == terminal.KEY_ENTER && mods == terminal.MOD_SUPER {
+        if kind == terminal.KEY_PRESS { toggle_size(mut w) }
+        return
+    }
+    w.client.key(code, mods, kind, shifted, origin)
+}
+
+@derive(Copy)
+priv enum PointerReport {
+    Motion { x: f64, y: f64, absolute: bool },
+    Button { code: u32, down: bool },
+    Wheel(f64),
+    Scroll { value: f64, finger: bool },
+    Reset,
+}
+
+priv fn mouse(mut w: Workspace, button: vt.MouseButton, action: vt.MouseAction, mods: u8) {
+    let area = client_bounds(w)
+    let x = std.num.clamp(w.px.to_u64(), area.x, area.x + area.w - 1) - area.x
+    let y = std.num.clamp(w.py.to_u64(), area.y, area.y + area.h - 1) - area.y
+    let b: u8 = match button { .Middle => 1, .Right => 2, _ => 0 }
+    let kind = if button is .WheelUp { terminal.MOUSE_SCROLL_UP }
+        else if button is .WheelDown { terminal.MOUSE_SCROLL_DOWN }
+        else if action is .Release { terminal.MOUSE_RELEASE }
+        else if action is .Press { terminal.MOUSE_PRESS }
+        else if button is .None { terminal.MOUSE_MOVE } else { terminal.MOUSE_DRAG }
+    w.client.mouse(kind, b, x, y, mods)
+}
+
+priv fn reset_pointer(mut w: Workspace) {
+    if w.way.shown { w.way.events.push(.Leave); w.way.held = false }
+    if w.held is .Some(button) { mouse(mut w, button, .Release, 0) }
+    w.held = .None
+    w.drag = .None
+    w.scroll = 0.0
+}
+
+priv fn switch_view(mut w: Workspace) {
+    reset_pointer(mut w)
+    if w.rex && w.client.session().is_empty() {
+        if w.picker.open { close_picker(mut w) } else { open_picker(mut w) }
+        return
+    }
+    w.picker = Picker {}
+    w.home = !w.home
+    w.client.focus(!w.home)
+    w.rex_failed = false
+    w.redraw = true
+}
+
+priv fn rex_button(w: Workspace) -> Bounds {
+    let width = if w.way.enabled { std.num.min(20u64, (w.cols-3)/2) } else { 20u64 }
+    let total = if w.way.enabled { 2*width+1 } else { width }
+    box((w.width-total*w.cell_width)/2, w.height-3*w.cell_height, width*w.cell_width, 2*w.cell_height)
+}
+
+priv fn browser_button(w: Workspace) -> Bounds {
+    let b = rex_button(w)
+    box(b.x+b.w+w.cell_width, b.y, if w.way.enabled { b.w } else { 0u64 }, b.h)
+}
+
+priv fn inside(w: Workspace) -> bool {
+    let x = w.px.to_u64()
+    let y = w.py.to_u64()
+    let f = w.frame
+    !w.home && x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h
+}
+
+priv fn wheel(mut w: Workspace, delta: f64, mods: u8) {
+    if w.capture == .Toolbar { return }
+    if !std.f64.is_finite(delta) || delta == 0.0 { return }
+    if w.launcher.open { launch_move(mut w, delta > 0.0); return }
+    if w.way.shown { way_scroll(mut w, 0, delta*120.0); return }
+    let panel = w.picker.open
+    if panel {
+        if !over_bounds(w, picker_bounds(w)) { return }
+    } else if !inside(w) || w.py.to_u64() < w.frame.y + 2 * w.cell_height {
+        w.scroll = 0.0
+        return
+    }
+    if (delta < 0.0) != (w.scroll < 0.0) { w.scroll = 0.0 }
+    w.scroll = std.num.clamp(w.scroll + delta, -32.0, 32.0)
+    while std.f64.abs(w.scroll) >= 1.0 {
+        let down = w.scroll > 0.0
+        if panel { picker_scroll(mut w, down) }
+        else { mouse(mut w, if down { .WheelDown } else { .WheelUp }, .Press, mods) }
+        w.scroll += if down { -1.0 } else { 1.0 }
+    }
+}
+
+priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
+    if w.next_space != 0 { return }
+    let f = w.frame
+    let bar = 2 * w.cell_height
+    match event {
+        .Reset => reset_pointer(mut w),
+        .Wheel(value) => wheel(mut w, value / 120.0, mods),
+        .Scroll { value, finger } => {
+            if w.way.shown && !w.launcher.open { way_scroll(mut w, if finger { 1 } else { 2 }, value) }
+            else { wheel(mut w, value / 12.0, mods) }
+        },
+        .Motion { x, y, absolute } => {
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+            let on_add = w.picker.open && over_bounds(w, new_button(w))
+            let hover_capture = capture_hit(w)
+            let hover_tray = tray_hit(w)
+            let was_title = !w.home && inside(w) && w.py.to_u64() < f.y + bar
+            let speed = std.num.clamp(w.cell_height.to_f64() / 18.0, 1.0, 2.0)
+            w.px = std.num.clamp(if absolute { x } else { w.px + x * speed }, 0.0, (w.width - 1).to_f64())
+            w.py = std.num.clamp(if absolute { y } else { w.py + y * speed }, 0.0, (w.height - 1).to_f64())
+            w.pointer_dirty = true
+            if hover_tray != tray_hit(w) { w.redraw = true }
+            if w.launcher.open {
+                if launch_hit(w) is .Some(index) && index != w.launcher.selected {
+                    w.launcher.selected = index
+                    w.redraw = true
+                }
+                return
+            }
+            if hover_capture != capture_hit(w) { w.redraw = true }
+            if w.capture == .Toolbar { return }
+            if w.way.shown { way_mouse(mut w, 0, false); return }
+            if w.picker.open {
+                let hover = session_hit(w)
+                if on_add != over_bounds(w, new_button(w)) || hover != w.picker.hover { w.picker.hover = hover; w.redraw = true }
+                return
+            }
+            if w.home { return }
+            let title = inside(w) && w.py.to_u64() < f.y + bar
+            if title || was_title { w.redraw = true }
+            if w.drag is .Some(offset) {
+                let (dx, dy) = offset
+                w.frame.x = std.num.clamp(w.px.to_u64(), dx, w.width - f.w + dx) - dx
+                w.frame.y = std.num.clamp(w.py.to_u64(), dy + bar, w.height - f.h + dy) - dy
+                w.redraw = true
+            } else if w.held is .Some(button) { mouse(mut w, button, .Move, mods) }
+            else if inside(w) && w.py.to_u64() >= f.y + bar { mouse(mut w, .None, .Move, mods) }
+            else if w.client.sidebar_open() { w.client.mouse(terminal.MOUSE_LEAVE, 0, 0, 0, mods) }
+        },
+        .Button { code, down } => {
+            if code == 0x110 {
+                let owned = std.mem.replace(mut w.desktop_press, false)
+                if !down && owned { return }
+            }
+            if down && code == 0x110 && tray_hit(w) != .None {
+                let kind = tray_hit(w)
+                w.desktop_press = true
+                if kind == w.launcher.control { close_launcher(mut w) }
+                else { show_controls(mut w, kind) }
+                return
+            }
+            if w.launcher.open {
+                if down && code == 0x110 {
+                    w.desktop_press = true
+                    if launch_hit(w) is .Some(i) { w.launcher.selected = i; launch_selected(mut w) }
+                    else if !over_bounds(w, launch_bounds(w)) { close_launcher(mut w) }
+                }
+                return
+            }
+            if down && code == 0x110 && !w.way.dedicated && w.capture != .Toolbar &&
+                ((w.py.to_u64() < bar && w.px.to_u64() < 14*w.cell_width) ||
+                (w.notice_until == 0 && !w.way.opening && w.capture != .Recording && over_bounds(w, launcher_button(w)))) {
+                w.desktop_press = true
+                toggle_launcher(mut w)
+                return
+            }
+            if down && code == 0x110 && !w.way.dedicated && w.capture != .Toolbar &&
+                !w.status.clock.is_empty() && w.py.to_u64() < bar &&
+                w.px.to_u64() + w.status.clock.len()*w.cell_width + std.num.min(w.cell_height, 2*w.cell_width) >= w.width {
+                w.desktop_press = true
+                toggle_launcher(mut w)
+                zone_search(mut w, "")
+                return
+            }
+            let strip = space_strip(w)
+            if down && code == 0x110 && w.capture != .Toolbar && over_bounds(w, strip) {
+                w.desktop_press = true
+                request_space(mut w, 1+(w.px.to_u64()-strip.x)/(3*w.cell_width))
+                return
+            }
+            if w.way.shown && w.capture != .Toolbar && (!down || capture_hit(w) != .Bar) {
+                way_mouse(mut w, code, down)
+                return
+            }
+            if !down { reset_pointer(mut w); return }
+            if w.capture == .Toolbar || capture_hit(w) == .Bar {
+                if code == 0x110 { capture_click(mut w) }
+                return
+            }
+            if w.picker.open {
+                if code == 0x110 { picker_click(mut w) }
+                return
+            }
+            if w.home && code == 0x110 {
+                if over_bounds(w, rex_button(w)) {
+                    if w.rex { open_picker(mut w) } else { switch_view(mut w) }
+                } else if over_bounds(w, browser_button(w)) {
+                    w.desktop_press = true
+                    w.way.launch = true
+                }
+                return
+            }
+            if !inside(w) { return }
+            let x = w.px.to_u64() - f.x
+            let y = w.py.to_u64() - f.y
+            if y < bar {
+                if code != 0x110 { return }
+                if x + bar >= f.w { toggle_size(mut w) }
+                else if !title_action(mut w) && !w.maximized { w.drag = .Some((x, y)) }
+                return
+            }
+            let button: vt.MouseButton = match code {
+                0x110 => .Left, 0x111 => .Right, 0x112 => .Middle, _ => return,
+            }
+            w.held = .Some(button)
+            mouse(mut w, button, .Press, mods)
+        },
+    }
+}

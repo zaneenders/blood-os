@@ -1,0 +1,327 @@
+/// Keep the linear Wayland socket and launched client outside the desktop
+/// view. A terminal may outlive this display, but never owns the listener.
+namespace desktop
+
+priv fn display_info() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, wayland.Linux }
+    fails { std.sys.IoError }
+{
+    if std.sys.Env.var("WAYLAND_SOCKET").is_some() {
+        std.sys.Stdio.eprintln("WAYLAND_SOCKET is a connection reserved for one client. Run blood-os --wayland-info in a new local shell.")
+        return 2
+    }
+    let path = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    if !path.starts_with("/") {
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        if runtime.is_empty() {
+            let uid = std.os.current_euid() ?? fail std.sys.io(.Invalid, "user id")
+            runtime = "/run/user/$uid"
+        }
+        path = "$runtime/$path"
+    }
+    let entries = try { wayland.discover(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Could not query $path ($kind). Try a new local shell in the running Blood OS desktop.")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("Wayland display $path\n")?
+    for item in entries { std.sys.Stdio.write_out("  ${item.interface} v${item.version}\n")? }
+    0
+}
+
+@derive(Copy, Eq)
+priv enum WayMode { Automatic, Required, Disabled }
+
+priv struct WayOptions {
+    priv mode: WayMode = .Automatic,
+    priv browser: Option<str> = .None,
+    priv command: Vec<str> = [],
+}
+
+priv struct WayHost {
+    priv servers: Vec<wayland.Server>, priv clients: Vec<std.sys.IoChild>,
+    priv replaced_xkb: bool = false, priv browser_started: u64 = 0, priv browser_pid: u32 = 0,
+    priv path: str = "", priv xkb: str = "", priv dedicated: bool = false,
+    priv profile: str = "", priv scale: str = "",
+}
+
+// Ladybird routes launches for an open profile to the original process.
+// Each space has a different Wayland socket and needs its own process.
+priv fn browser_profile(space: u64) -> str { "blood-os-$space" }
+
+priv fn browser_scale(width: u64, height: u64) -> str {
+    if width >= 2240 && height >= 1400 { "1.75" }
+    else { "" }
+}
+
+priv fn browser_args(profile: str, cpu: bool, url: str) -> Vec<str> {
+    let args: Vec<str> = if profile.is_empty() { ["--temporary-profile"] } else { ["--profile", profile.clone()] }
+    if cpu { args.push("--force-cpu-painting") }
+    if !url.is_empty() { args.push(url.clone()) }
+    move args
+}
+
+priv fn close_way(move h: WayHost) needs { wayland.Linux, std.os.Libc, std.sys.Process } {
+    // Keep the socket alive while the launched app saves its session. Rex
+    // or another client may be in front when the desktop shuts down.
+    if !h.servers.is_empty() && !h.clients.is_empty() &&
+        (if h.dedicated { h.servers[0].ready() } else { h.servers[0].show_external("ladybird") }) {
+        h.servers[0].request_close()
+        let until = std.perf.now_ns()+750_000_000
+        while std.perf.now_ns() < until && (h.clients[0].try_wait() ?? .Some(.Unknown)) is .None {
+            let _ = h.servers[0].turn(std.perf.now_ns())
+            let fds = std.os.poll_batch(-1, 0)
+            let (n, _) = h.servers[0].watch(mut fds.items)
+            let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(n), 10) ?? 0
+        }
+    }
+    let WayHost { servers, clients, xkb, .. } = move h
+    for server in move servers { wayland.Server.close(move server) }
+    for child in move clients {
+        let done = child.wait_within(750_000_000) ?? .None
+        if done.is_some() { let _ = std.sys.IoChild.wait(move child) ?? .Unknown }
+        else { std.sys.IoChild.abort(move child) }
+    }
+    if !xkb.is_empty() { std.os.rmdir(xkb) ?? () }
+}
+
+priv fn empty_way() -> WayHost {
+    WayHost { servers: Vec.new_linear<wayland.Server>(), clients: Vec.new_linear<std.sys.IoChild>() }
+}
+
+/// A login must still reach its shell when a private display cannot be
+/// opened. Explicit display requests and client launches report the error.
+priv fn start_way(mut w: Workspace, mode: WayMode) -> WayHost
+    needs { wayland.Linux, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+{
+    if mode == .Disabled { return empty_way() }
+    if mode == .Required {
+        errdefer diagnose(mut w, .WaylandUnavailable)
+        return open_way(w)?
+    }
+    open_way(w) ?? {
+        diagnose(mut w, .WaylandUnavailable)
+        capture_notice(mut w, "Wayland unavailable")
+        empty_way()
+    }
+}
+
+// A persistent shell can outlive the desktop that owned its temporary
+// include directory. Qt needs an existing root even with a complete keymap.
+priv fn needs_xkb_root(inherited: str) -> bool needs { std.sys.Fs } {
+    let root = if inherited.is_empty() { "/usr/share/X11/xkb" } else { inherited.clone() }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root)) ?? return true
+    info.kind != .Dir
+}
+
+priv fn open_way(w: Workspace) -> WayHost
+    needs { wayland.Linux, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+{
+    let h = empty_way()
+    errdefer close_way(move h)
+    let uid = std.os.current_euid() ?? fail std.sys.io(.Invalid, "user id")
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if runtime.is_empty() { runtime = "/run/user/$uid" }
+    if !runtime.starts_with("/") { fail std.sys.io(.Invalid, "XDG_RUNTIME_DIR") }
+    let st = std.os.lstat(runtime) ?? fail std.sys.io(.Invalid, runtime)
+    if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0xf03f) != 0x4000 {
+        fail std.sys.io(.Invalid, "XDG_RUNTIME_DIR must be an owned private directory")
+    }
+    let pid = std.os.current_pid()
+    h.path = "$runtime/blood-$pid"
+    if w.space != 1 { h.path.push("-${w.space}") }
+    if std.sys.Env.var("BLOOD_LADYBIRD_TEMPORARY") != .Some("1") {
+        h.profile = browser_profile(w.space)
+    }
+    h.scale = browser_scale(w.width, w.height)
+    let trace = std.sys.Env.var("BLOOD_WAYLAND_TRACE") == .Some("1")
+    try {
+        let server = wayland.Server.open(h.path, w.width.to_u32(), (w.height-2*w.cell_height).to_u32(), trace)?
+        h.servers.push_linear(move server)
+        let inherited = std.sys.Env.var("XKB_CONFIG_ROOT") ?? ""
+        if needs_xkb_root(inherited) {
+            h.xkb = std.os.temp_dir(runtime, "xkb")?
+            h.replaced_xkb = !inherited.is_empty()
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, h.path),
+    }
+    move h
+}
+
+priv fn launch_way_client(mut h: WayHost, url: str, command: Vec<str>, diagnostic: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    if h.servers.is_empty() || !h.clients.is_empty() { return }
+    if url.starts_with("-") { fail std.sys.io(.Invalid, "Ladybird URL") }
+    let browser = command.is_empty()
+    let name = if browser { "ladybird" } else { command[0].clone() }
+    let program = std.sys.which(name, .BinaryOnly) ?? fail std.sys.io(.NotFound, name)
+    let cmd = std.sys.command(program)
+    let env = Vec.new<str>()
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() ?? continue
+        if key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "XDG_SESSION_TYPE" { continue }
+        if !h.xkb.is_empty() && key == "XKB_CONFIG_ROOT" { continue }
+        if browser && (key == "QT_QPA_PLATFORM" || key == "QT_WAYLAND_CLIENT_BUFFER_INTEGRATION") { continue }
+        let value = e.value.to_str() ?? continue
+        env.push("$key=$value")
+    }
+    env.push("WAYLAND_DISPLAY=${h.path}")
+    env.push("XDG_SESSION_TYPE=wayland")
+    if !h.xkb.is_empty() { env.push("XKB_CONFIG_ROOT=${h.xkb}") }
+    if browser {
+        // Qt presents shared-memory frames. Ladybird can still paint pages on the GPU.
+        env.push("QT_QPA_PLATFORM=wayland")
+        env.push("QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=shm")
+        if !h.scale.is_empty() && std.sys.Env.var("QT_SCALE_FACTOR").is_none() {
+            env.push("QT_SCALE_FACTOR=${h.scale}")
+        }
+        cmd.args = browser_args(h.profile, std.sys.Env.var("BLOOD_LADYBIRD_CPU") == .Some("1"), url)
+    } else { cmd.args = command.slice(1, command.len()) }
+    cmd.env = .Some(move env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = if diagnostic || (browser && std.sys.Env.var("BLOOD_WAYLAND_TRACE") == .Some("1")) { .Inherit } else { .Null }
+    let child = std.sys.spawn_io(cmd, options)?
+    if browser { h.browser_started = std.perf.now_ns() }
+    h.clients.push_linear(move child)
+}
+
+priv fn prepare_way(mut h: WayHost, mut w: Workspace, mut t: blood_rex.Transport, opts: WayOptions)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    if h.servers.is_empty() { return }
+    t.wayland_display(h.path, h.xkb)
+    w.way.enabled = true
+    if !opts.command.is_empty() {
+        w.way.dedicated = true
+        h.dedicated = true
+        launch_way_client(mut h, "", opts.command, false)?
+    } else if opts.browser is .Some(url) {
+        errdefer diagnose(mut w, .BrowserFailed)
+        launch_way_client(mut h, url, [], false)?
+    }
+}
+
+priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
+    needs { wayland.Linux, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    w.way.local_damage = .None
+    if h.servers.is_empty() { return }
+    if std.mem.replace(mut h.replaced_xkb, false) { diagnose(mut w, .KeyboardRootReplaced) }
+    if w.home || w.way.dedicated {
+        let hiding = h.servers[0].local_active()
+        h.servers[0].hide_local()
+        if hiding && !w.way.shown { w.way.generation = h.servers[0].generation() }
+        w.way.local_pixels.clear()
+    } else if !w.way.shown && (w.way.local_dirty || w.way.local_pixels.is_empty()) {
+        let width = (w.client.cols()*w.cell_width).to_u32()
+        let height = (w.client.rows()*w.cell_height).to_u32()
+        if h.servers[0].present_local("Rex", "org.blood.Rex", width, height, w.client.frame_pixels().view_of()) {
+            h.servers[0].copy_local(mut w.way.local_pixels, true)
+            w.way.local_damage = .Some(h.servers[0].local_damage())
+        } else {
+            if !w.client.frame_pixels().is_empty() { diagnose(mut w, .RexFrameFailed) }
+            w.way.local_pixels.clear()
+        }
+        w.way.local_dirty = false
+    } else if !w.way.shown {
+        // Clock and title-bar changes can reuse the entire terminal.
+        w.way.local_damage = .Some((0, 0))
+    }
+    if w.way.raise {
+        if w.way.shown { let _ = h.servers[0].show_external() }
+        else { h.servers[0].show_local() }
+        w.way.raise = false
+    }
+    if w.way.launch {
+        w.way.launch = false
+        if h.servers[0].show_external("ladybird") { show_way(mut w, true) }
+        else if h.clients.is_empty() {
+            try {
+                launch_way_client(mut h, "", [], false)?
+                w.way.opening = true
+                w.redraw = true
+            } catch {
+                std.sys.IoError { .. } => { diagnose(mut w, .BrowserFailed); capture_notice(mut w, "Could not open Ladybird") },
+            }
+        } else if h.servers[0].show_external() { show_way(mut w, true) }
+    }
+    if !h.clients.is_empty() && h.browser_started != 0 && h.browser_pid == 0 {
+        // try_wait retires the child PID on exit. Keep it to pair the events.
+        h.browser_pid = h.clients[0].pid()
+        diagnose(mut w, .BrowserStarted { pid: h.browser_pid })
+    }
+    if !h.clients.is_empty() && (h.clients[0].try_wait() ?? .Some(.Unknown)) is .Some(status) {
+        w.way.opening = false
+        w.redraw = true
+        let child = h.clients.pop_linear() ?? return
+        let start = std.mem.replace(mut h.browser_started, 0)
+        if start != 0 {
+            let pid = std.mem.replace(mut h.browser_pid, 0)
+            diagnose(mut w, .BrowserExit { pid, status, ms: (std.perf.now_ns()-start)/1_000_000 })
+        }
+        let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+        if w.way.dedicated {
+            if !(status is .Code { code: 0 }) { w.way.failure = "Wayland application exited ($status)" }
+            w.done = true
+        } else if !(status is .Code { code: 0 }) { capture_notice(mut w, "Ladybird exited ($status)") }
+    }
+    let changed = h.servers[0].turn(now)
+    if h.servers[0].take_rejection() is .Some(error) { diagnose(mut w, .Rejected(error)) }
+    let inputs = std.mem.take(mut w.way.events)
+    for ev in move inputs {
+        match ev {
+            .Paste(text) => {
+                if !h.servers[0].paste(text) {
+                    let simple = for cp in text.chars() { if cp < 32 || cp > 126 { break false } } else { true }
+                    if !simple || text.len() > 4096 { capture_notice(mut w, "Client needs Wayland clipboard support") }
+                    else {
+                        for cp in text.chars() {
+                            if way_key(cp, 0) is .Some(.Key { evdev, mods }) { h.servers[0].press(evdev, mods) }
+                        }
+                    }
+                }
+            },
+            .Key { evdev, mods } => h.servers[0].press(evdev, mods),
+            .Physical { evdev, down, mods, locked } => h.servers[0].key_state(evdev, down, mods, locked),
+            .ReleaseKeys => h.servers[0].release_keys(),
+            .Scroll { x, y, source, value, steps } => h.servers[0].scroll(x, y, source, value, steps),
+            .Mouse { x, y, button, down } => h.servers[0].mouse(x, y, button, down),
+            .Close => h.servers[0].request_close(),
+            .Next => h.servers[0].cycle(),
+            .Leave => h.servers[0].leave(),
+        }
+    }
+    let front = h.servers[0].generation()
+    w.way.front = h.servers[0].external_window()
+    if front != w.way.generation {
+        w.way.generation = front
+        let external = front != 0 && !h.servers[0].local_active()
+        if external { w.way.refresh = true; w.way.opening = false }
+        show_way(mut w, external)
+        w.way.raise = false
+        w.redraw = true
+    }
+    h.servers[0].set_visible((w.way.shown || !w.home) && w.way.focused && w.capture != .Toolbar && !w.launcher.open)
+    if !w.way.shown { return }
+    if !w.way.focused { w.way.refresh = true; return }
+    if changed || w.way.refresh {
+        w.way.browser = h.servers[0].external_window("ladybird") == front || (!h.clients.is_empty() && !w.way.dedicated)
+        h.servers[0].paint(mut w.way.pixels)
+        if w.native_desktop { w.way.cursor = h.servers[0].cursor() }
+        w.way.title = h.servers[0].title()
+        w.way.refresh = false
+        w.redraw = true
+    }
+}
+
+priv fn wait_way(h: WayHost, t: blood_rex.Transport, w: Workspace, pointer: i32, input_due: u64, clips: Vec<ClipHub>) needs { std.os.Libc } {
+    let batch = std.os.poll_batch(-1, 0)
+    let (n, frame_due) = if h.servers.is_empty() { (0u64, 0u64) } else { h.servers[0].watch(mut batch.items) }
+    for hub in clips { n = watch_clipboard(hub, mut batch.items, n) }
+    let due = if input_due == 0 || (frame_due != 0 && frame_due < input_due) { frame_due } else { input_due }
+    t.wait_with(w.client, pointer, true, batch.items[0..n], due)
+}

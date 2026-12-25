@@ -1,0 +1,94 @@
+/// The view that encoded a key-down owns its repeats and release. A picker,
+/// a shortcut or a different pane must never acquire half a keystroke.
+namespace blood_rex
+
+@derive(Copy)
+priv struct HeldKey {
+    priv id: u32,
+    priv key: vt.Key,
+    priv mods: u8,
+    priv shifted: Option<u32>,
+    priv base: Option<u32>,
+    priv reports: bool,
+}
+
+priv fn key_id(code: u32, origin: KeyOrigin) -> u32 {
+    if origin.evdev != 0 { return 0x110000 + origin.evdev.to_u32() }
+    unshifted_code(if origin.key != 0 { origin.key } else { code })
+}
+
+priv fn held_index(p: View, id: u32) -> Option<u64> {
+    for i in 0..p.keys.len() { if p.keys[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn reports_events(p: View) -> bool { p.term.kitty_flags().event_types() || p.term.modes().win32_input }
+
+priv fn emit_release(mut p: View, held: HeldKey, mods: u8) {
+    if !held.reports || !reports_events(p) { return }
+    let ev = vt.KeyEvent { key: held.key, action: .Release, mods: vt.KeyMods.from_ui_bits(mods),
+        shifted_key: held.shifted, base_layout_key: held.base }
+    let bytes = p.term.encode_key(ev, .Both)
+    let _ = enqueue(mut p, bytes.view_of())
+}
+
+priv fn release_keys(mut p: View) {
+    if p.keys.is_empty() { return }
+    let keys = std.mem.take(mut p.keys)
+    for key in keys { emit_release(mut p, key, key.mods) }
+}
+
+priv fn key_up(mut w: Workspace, code: u32, mods: u8, shifted: Option<u32>, origin: KeyOrigin) {
+    if w.done || w.views.is_empty() || remote_blocked(w) { return }
+    let id = key_id(code, origin)
+    let i = w.active
+    if held_index(w.views[i], id) is .Some(n) {
+        let held = w.views[i].keys.swap_remove(n) ?? { return }
+        emit_release(mut w.views[i], held, mods)
+        return
+    }
+    // A press may still be waiting for the same operation to finish.
+    if actions_open(w) { return }
+    let release = PendingInput.Key { code, mods, kind: terminal.KEY_RELEASE, shifted, origin }
+    if w.actions.waiting { defer_input(mut w.actions.deferred, move release) }
+    else if pane_pending(w) { defer_input(mut w.panes.deferred, move release) }
+    else if selecting_session(w.sidebar) { defer_input(mut w.sidebar.after_selection, move release) }
+}
+
+priv fn send_key(mut w: Workspace, code: u32, mods: u8, shifted: Option<u32>,
+    kind: u8 = terminal.KEY_PRESS, origin: KeyOrigin = KeyOrigin {}) {
+    let i = w.active
+    if w.views[i].exit_code is .Some(status) {
+        w.notice = finished_notice(status)
+        w.status_dirty = true
+        w.redraw = true
+        return
+    }
+    let id = key_id(code, origin)
+    let repeat = kind == terminal.KEY_REPEAT
+    let held = held_index(w.views[i], id)
+    if repeat && held is .None { return }
+    clear_selection(mut w.views[i])
+    if w.views[i].term.viewport_offset() != 0 { scroll_active(mut w, .Bottom) }
+    let basic = if (mods & terminal.MOD_SHIFT) != 0 && action_printable(origin.key) && action_printable(code) {
+        origin.key
+    } else { code }
+    let upper: Option<u32> = if basic != code { .Some(code) } else { shifted }
+    let base: Option<u32> = if origin.us_key == .Some(basic) { .None } else { origin.us_key }
+    let text = if w.views[i].term.kitty_flags().report_text() && action_printable(code) &&
+        (mods == 0 || mods == terminal.MOD_SHIFT) { action_typed(code, mods, shifted) } else { "" }
+    let ev = vt.KeyEvent { key: key_name(basic), mods: vt.KeyMods.from_ui_bits(mods),
+        action: if repeat { .Repeat } else { .Press }, shifted_key: upper, base_layout_key: base, text }
+    let data = w.views[i].term.encode_key(ev, .Both)
+    if !enqueue(mut w.views[i], data.view_of()) {
+        w.notice = "Input queue full"
+        w.status_dirty = true
+        return
+    }
+    if repeat || data.is_empty() || !origin.events { return }
+    let reports = reports_events(w.views[i])
+    // Bound the list even when the outer host omits key-up events.
+    if held is .Some(n) { let _ = w.views[i].keys.swap_remove(n) ?? { return } }
+    if w.views[i].keys.len() >= 128 { release_keys(mut w.views[i]) }
+    w.views[i].keys.push(HeldKey { id, key: ev.key, mods, shifted: upper, base, reports })
+}

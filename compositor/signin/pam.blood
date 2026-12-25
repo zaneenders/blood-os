@@ -1,0 +1,155 @@
+/// Linux-PAM is the only authentication authority. Use the machine's login
+/// service unchanged. Special conversations (MFA, expiry, etc.) go to the
+/// system login prompt instead of guessing how to answer them.
+namespace desktop
+
+priv const PAM_CONV_ERR: i32 = 19
+priv const PAM_DISALLOW_NULL_AUTHTOK: i32 = 1
+priv const PAM_TTY: i32 = 3
+priv const PAM_USER: i32 = 2
+
+@derive(Copy)
+@repr(C)
+priv struct Conversation {
+    priv callback: std.ffi.CFn<fn(i32, u64, u64, u64) -> i32>,
+    priv context: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Challenge {
+    priv answer: u64 = 0,
+    priv unsupported: i32 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Message { priv style: i32, priv text: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Response { priv text: u64, priv code: i32 }
+
+priv extern service Pam {
+    @c_symbol("desktop_login_message") fn callback() -> std.ffi.CFn<fn(i32, u64, u64, u64) -> i32>;
+    fn start(service: std.ffi.CStr, user: std.ffi.CStr, conv: Conversation, mut handle: u64) -> i32 = "pam_start";
+    fn set(handle: u64, item: i32, value: std.ffi.CStr) -> i32 = "pam_set_item";
+    fn get(handle: u64, item: i32, mut value: u64) -> i32 = "pam_get_item";
+    fn auth(handle: u64, flags: i32) -> i32 = "pam_authenticate";
+    fn account(handle: u64, flags: i32) -> i32 = "pam_acct_mgmt";
+    fn credentials(handle: u64, flags: i32) -> i32 = "pam_setcred";
+    fn open(handle: u64, flags: i32) -> i32 = "pam_open_session";
+    fn close(handle: u64, flags: i32) -> i32 = "pam_close_session";
+    fn env(handle: u64, key: std.ffi.CStr) -> Option<std.ffi.CStr> = "pam_getenv";
+    fn end(handle: u64, status: i32) -> i32 = "pam_end";
+    fn wipe(address: u64, size: u64) = "explicit_bzero";
+    fn copy(address: u64, bytes: [u8]) -> u64 = "memcpy";
+}
+
+/// Linux passes an array of pointers to messages. Validate the full batch
+/// before transferring the single response. PAM frees the returned block.
+priv fn respond(count: i32, messages: u64, out: u64, data: u64) -> i32
+    needs { std.Unsafe, Login }
+{
+    if count <= 0 || count > 32 || messages == 0 || out == 0 || data == 0 { return PAM_CONV_ERR }
+    let target = std.ffi.MutPtr.from_raw<u64>(out)
+    target.write(0)
+    let state = std.ffi.MutPtr.from_raw<Challenge>(data)
+    let request = state.read()
+    let list = std.ffi.Ptr.from_raw<u64>(messages)
+    let index = count.to_u64()
+    for i in 0..count.to_u64() {
+        let addr = list.read_at(i)
+        if addr == 0 { return PAM_CONV_ERR }
+        let msg = std.ffi.Ptr.from_raw<Message>(addr).read()
+        if msg.style == 3 || msg.style == 4 { continue }
+        if msg.style != 1 || request.answer == 0 || index != count.to_u64() || msg.text == 0 ||
+            (Login.same(msg.text, c"Password: ") != 0 && Login.same(msg.text, c"Password:") != 0) {
+            state.write(Challenge { answer: request.answer, unsupported: 1 })
+            return PAM_CONV_ERR
+        }
+        index = i
+    }
+    let reply = Login.alloc(count.to_u64(), std.mem.size_of<Response>())
+    if reply == 0 { return PAM_CONV_ERR }
+    if index < count.to_u64() {
+        std.ffi.MutPtr.from_raw<Response>(reply).write_at(index, Response { text: request.answer, code: 0 })
+        state.write(Challenge {})
+    }
+    target.write(reply)
+    0
+}
+
+@export("desktop_login_message")
+pub fn login_message(count: i32, messages: u64, out: u64, data: u64) -> i32 {
+    provide { std.Unsafe, Login } { respond(count, messages, out, data) }
+}
+
+priv struct Transaction {
+    priv handle: u64 = 0, priv data: u64 = 0, priv result: i32 = PAM_CONV_ERR,
+    priv session_started: bool = false,
+    priv authenticated: bool = false, priv credentials: bool = false, priv opened: bool = false,
+}
+
+priv fn release_answer(t: Transaction) needs { Login, Pam, std.Unsafe } {
+    if t.data == 0 { return }
+    let ctx = std.ffi.MutPtr.from_raw<Challenge>(t.data)
+    let state = ctx.read()
+    if state.answer != 0 {
+        Pam.wipe(state.answer, 512)
+        Login.free(state.answer)
+        ctx.write(Challenge { unsupported: state.unsupported })
+    }
+}
+
+priv fn end_transaction(mut t: Transaction) needs { Login, Pam, std.Unsafe } {
+    if t.handle != 0 {
+        if t.opened { let _ = Pam.close(t.handle, 0) }
+        if t.credentials { let _ = Pam.credentials(t.handle, 4) } // PAM_DELETE_CRED
+        let _ = Pam.end(t.handle, t.result)
+    }
+    release_answer(t)
+    if t.data != 0 { Login.free(t.data) }
+    t = Transaction {}
+}
+
+priv fn same_account(t: Transaction, name: std.ffi.CStr) -> bool needs { Pam, Login } {
+    let actual = 0u64
+    Pam.get(t.handle, PAM_USER, mut actual) == 0 && actual != 0 && Login.same(actual, name) == 0
+}
+
+@derive(Copy)
+priv enum Decision { Retry, Console, Accepted }
+
+priv fn authenticate(mut t: Transaction, user: str, mut field: [u8]) -> Decision
+    needs { Pam, Login, PrivateInput, std.Unsafe, std.mem.Arena }
+{
+    defer PrivateInput.erase(mut field)
+    if t.handle != 0 || t.data != 0 || !valid_account(user) || field.len != 512 ||
+        field[0] == 0 || field[511] != 0 { return .Console }
+    let name = std.ffi.CStr.from_str(user) ?? return .Console
+    t.data = Login.alloc(1, std.mem.size_of<Challenge>())
+    if t.data == 0 { return .Console }
+    let conv = Conversation { callback: Pam.callback(), context: t.data }
+    let handle = 0u64
+    t.result = Pam.start(c"login", name, conv, mut handle)
+    if t.result != 0 { return .Console }
+    t.handle = handle
+    t.result = Pam.set(t.handle, PAM_TTY, c"tty1")
+    if t.result != 0 { return .Console }
+    let answer = Login.alloc(1, 512)
+    if answer == 0 { return .Console }
+    let _ = Pam.copy(answer, field)
+    PrivateInput.erase(mut field)
+    let ctx = std.ffi.MutPtr.from_raw<Challenge>(t.data)
+    ctx.write(Challenge { answer })
+    t.result = Pam.auth(t.handle, PAM_DISALLOW_NULL_AUTHTOK)
+    release_answer(t)
+    if ctx.read().unsupported != 0 { return .Console }
+    if t.result == 7 || t.result == 10 || t.result == 6 { return .Retry }
+    if t.result != 0 { return .Console }
+    t.result = Pam.account(t.handle, 0)
+    if t.result != 0 || !same_account(t, name) { return .Console }
+    t.authenticated = true
+    .Accepted
+}

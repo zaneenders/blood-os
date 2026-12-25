@@ -1,0 +1,221 @@
+namespace blood_rex_pty
+
+test "finished command tabs do not hide another session's running shell" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.os.Libc, pty.PtySys,
+    } {
+        with_home(|home: str| {
+            with_server(home, |socket: str| {
+                let local = Options { socket: socket.clone(), term: "xterm-256color" }
+                {
+                    let shell = start(home, ["--new", "-s", "work"], local)?
+                    defer stop(move shell)
+                    shell.expect("REX_READY>")?
+                    shell.send(b"printf 'still-running-%d\\n' 31\r")?
+                    shell.expect("still-running-31")?
+                    shell.send(b"\x1d")?
+                    shell.finish(.Exited(0))?
+                }
+                let cmd = std.sys.command("rex")
+                cmd.args = ["--autostart=false", "--server=unix://$socket", "run", "-s", "work",
+                    "--shell=none", "--focus=false", "--keep-open", "--wait", "--label=done", "--", "/usr/bin/true"]
+                checked(cmd)?
+                let d = start(home, ["--new", "-s", "desk"], local)?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                d.send(b"\x1b[47;9u")?
+                d.expect("> desk")?
+                d.send(b"\x1b[<0;70;3M\x1b[<0;70;3m")?
+                d.expect("still-running-31")?
+                d.expect("> work")?
+                d.send(b"\x1b[47;9u")?
+                d.expect("still-running-31")?
+                d.send(b"printf 'resumed-%d\\n' 42\r")?
+                d.expect("resumed-42")?
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+test "host previews show the latest lines of long scrollback and cancel stale clicks" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.os.Libc, pty.PtySys,
+    } {
+        with_home(|home: str| {
+            let peer_home = "$home/peer"
+            std.sys.Fs.make_dir_all(peer_home)?
+            let log = std.bytes.Bytes.new()
+            log.push_str("start-of-old-log\n")
+            for i in 0..20000u64 { log.push_str("Test record $i   0123456789 abcdefghijklmnopqrstuvwxyz 0123456789\n") }
+            log.push_str("latest-output-in-long-log\n")
+            std.sys.Fs.write_atomic("$peer_home/log", log.view_of())?
+            with_server(home, |socket: str| {
+                with_server(peer_home, |peer: str| {
+                    let remote = Options { socket: peer.clone(), term: "xterm-256color" }
+                    let a = start(peer_home, ["--new", "-s", "history"], remote)?
+                    defer stop(move a)
+                    a.expect("REX_READY>")?
+                    a.send(b"cat log\r")?
+                    a.expect("latest-output-in-long-log")?
+                    let b = start(peer_home, ["--new", "-s", "other"], remote)?
+                    defer stop(move b)
+                    b.expect("REX_READY>")?
+                    b.send(b"printf 'other-result-%d\\n' 45\r")?
+                    b.expect("other-result-45")?
+                    register_test_host(socket, "studio", "[\"unix://$peer\"]")?
+                    let d = start(home, [], Options { socket: socket.clone(), term: "xterm-256color" })?
+                    defer stop(move d)
+                    d.expect("REX_READY>")?
+                    d.send(b"\x1b[47;9u\x1b[F\r")?
+                    d.expect("history")?
+                    d.expect("other")?
+                    d.send(b"\r")?
+                    d.expect("latest-output-in-long-log")?
+                    assert !d.has(b"start-of-old-log")
+                    d.send(b"\x1b[<0;5;4M\x1b[<0;5;4m\x1b[<64;5;4M")?
+                    d.expect("studio / history")?
+                    d.expect("SESSIONS")?
+                    d.expect("Paused")?
+                    d.expect("R Go live")?
+                    d.send(b"\x1b[<65;5;4M")?
+                    d.expect("Live")?
+                    d.expect("I Connect")?
+                    d.expect("Read only")?
+                    d.expect("latest-output-in-long-log")?
+                    d.send(b"r")?
+                    d.expect("Loading preview")?
+                    d.send(b"\x1b[<0;70;4M\x1b[<0;70;4m")?
+                    d.expect("studio / other")?
+                    d.expect("other-result-45")?
+                    d.expect("Viewing")?
+                    // Only the remote owner types. The browser must update
+                    // without a refresh key and leave the owner's PTY alone.
+                    d.send(b"xyz\x1b[200~not input\x1b[201~")?
+                    b.send(b"printf '\\033[1;32mlive-%d\\033[0m\\n' 46; stty size\r")?
+                    b.expect("live-46")?
+                    b.expect("23 90")?
+                    d.expect("live-46")?
+                    assert !b.has(b"not input") && !b.has(b"xyz")
+                    // Make new queries fail without interrupting the owner's
+                    // existing sockets. The preview should recover by itself.
+                    std.sys.Fs.rename(peer, "$peer.offline")?
+                    d.expect("Offline - retrying")?
+                    std.sys.Fs.rename("$peer.offline", peer)?
+                    b.send(b"printf 'reconnected-%d\\n' 47\r")?
+                    b.expect("reconnected-47")?
+                    d.expect("reconnected-47")?
+                    d.send(b"\x1b[47;9u")?
+                    d.expect("REX_READY>")?
+                    d.send(b"printf 'local-%d\\n' 90\r")?
+                    d.expect("local-90")?
+                    assert !d.has(b"other-result-45") && !d.has(b"latest-output-in-long-log")
+                    d.send(b"\x1d")?
+                    d.finish(.Exited(0))?
+                    b.send(b"\x1d")?
+                    b.finish(.Exited(0))?
+                    a.send(b"\x1d")?
+                    a.finish(.Exited(0))?
+                })?
+            })?
+        })?
+    }
+}
+
+test "navigation survives a failed refresh after a remote host goes offline" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.os.Libc, pty.PtySys,
+    } {
+        with_home(|home: str| {
+            std.sys.Fs.make_dir_all("$home/peer")?
+            with_server(home, |socket: str| {
+                let d = start(home, [], Options { socket: socket.clone(), term: "xterm-256color" })?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                with_server("$home/peer", |peer: str| {
+                    for name in ["alpha", "beta", "gamma"] {
+                        let a = start("$home/peer", ["--new", "-s", name.clone()], Options { socket: peer.clone() })?
+                        defer stop(move a)
+                        a.expect("REX_READY>")?
+                        a.send(b"\x1d")?
+                        a.finish(.Exited(0))?
+                    }
+                    register_test_host(socket, "studio", "[\"unix://$peer\"]")?
+                    d.send(b"\x1b[47;9u\x1b[B\r")?
+                    d.expect("gamma")?
+                    d.send(b"\x1b[F")?
+                    d.expect("> gamma")?
+                })?
+                d.send(b"r")?
+                d.expect("Host unavailable")?
+                d.send(b"\x1b[Aq")?
+                d.expect("> studio")?
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}
+
+test "a session open on another client stays live behind the directory" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.SleepSys, std.os.Libc, pty.PtySys,
+    } {
+        with_home(|home: str| {
+            with_server(home, |socket: str| {
+                let local = Options { socket: socket.clone(), term: "xterm-256color" }
+                let owner = start(home, ["--new", "-s", "shared"], local)?
+                defer stop(move owner)
+                owner.expect("REX_READY>")?
+                owner.send(b"printf 'first-%d\\n' 23\r")?
+                owner.expect("first-23")?
+                owner.send(b"\x1b[50;9u")?
+                owner.expect("REX_READY>")?
+                owner.child.resize(pty.WinSize.new(35, 125))?
+                owner.expect("\x1b[35;1H")?
+                owner.send(b"printf 'second-%d\\n' 23\r")?
+                owner.expect("second-23")?
+
+                let browser = start(home, ["--new", "-s", "desk"], local)?
+                defer stop(move browser)
+                browser.expect("REX_READY>")?
+                browser.send(b"\x1b[47;9u")?
+                browser.expect("> desk")?
+                browser.send(b"\x1b[<0;65;3M\x1b[<0;65;3m")?
+                browser.expect("second-23")?
+                browser.expect("> shared")?
+                browser.send(b"xyz\x1b[200~pasted\x1b[201~")?
+                owner.send(b"printf 'changed-%d\\n' 56\r")?
+                owner.expect("changed-56")?
+                browser.expect("changed-56")?
+                browser.expect("SESSIONS")?
+                assert !owner.has(b"xyz") && !owner.has(b"pasted")
+                owner.send(b"stty size\r")?
+                owner.expect("34 125")?
+                browser.send(b"\x1b[<0;13;24M\x1b[<0;13;24m")?
+                browser.expect("first-23")?
+                browser.expect("> shared")?
+                browser.send(b"\x1b[50;9u")?
+                browser.expect("changed-56")?
+                browser.expect("> shared")?
+                browser.send(b"\x1b[<0;65;4M\x1b[<0;65;4m")?
+                browser.expect("> desk")?
+                browser.send(b"\x1b[47;9u")?
+                browser.expect("REX_READY>")?
+                browser.send(b"printf 'restored-%d\\n' 7\r")?
+                browser.expect("restored-7")?
+                browser.send(b"\x1d")?
+                browser.finish(.Exited(0))?
+                owner.send(b"printf 'alive-%d\\n' 19\r")?
+                owner.expect("alive-19")?
+                owner.send(b"\x1d")?
+                owner.finish(.Exited(0))?
+            })?
+        })?
+    }
+}

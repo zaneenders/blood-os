@@ -1,0 +1,258 @@
+/// Linux DRM/KMS, LP64. Keep the current mode and scan out a single XRGB8888
+/// dumb buffer. The guard inherits the same file description before modeset.
+namespace linuxvt
+
+priv const KDSETMODE: u64 = 0x4b3a
+priv const KDGETMODE: u64 = 0x4b3b
+priv const KD_TEXT: u64 = 0
+priv const KD_GRAPHICS: u64 = 1
+priv const VT_GETMODE: u64 = 0x5601
+priv const VT_SETMODE: u64 = 0x5602
+priv const VT_GETSTATE: u64 = 0x5603
+priv const VT_RELDISP: u64 = 0x5605
+priv const VT_ACKACQ: u64 = 2
+
+@derive(Copy)
+@repr(C)
+priv struct Resources {
+    priv fb_count: i32, priv fbs: u64, priv crtc_count: i32, priv crtcs: u64,
+    priv count: i32, priv connectors: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Connector {
+    priv id: u32, priv encoder: u32, priv kind: u32, priv index: u32, priv connection: i32,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Encoder { priv id: u32, priv kind: u32, priv crtc: u32 }
+
+/// drmModeModeInfo is 68 bytes, aligned to four. Preserve every byte.
+@derive(Copy)
+@repr(C)
+priv struct Crtc {
+    priv id: u32, priv buffer: u32, priv x: u32, priv y: u32,
+    priv width: u32, priv height: u32, priv valid: i32, priv mode: [u32; 17],
+}
+
+priv extern service Drm {
+    fn cap(fd: i32, cap: u64, mut value: u64) -> i32 = "drmGetCap";
+    fn master(fd: i32) -> i32 = "drmIsMaster";
+    fn acquire(fd: i32) -> i32 = "drmSetMaster";
+    fn release(fd: i32) -> i32 = "drmDropMaster";
+    fn resources(fd: i32) -> u64 = "drmModeGetResources";
+    fn free_resources(p: u64) = "drmModeFreeResources";
+    fn connector(fd: i32, id: u32) -> u64 = "drmModeGetConnector";
+    fn free_connector(p: u64) = "drmModeFreeConnector";
+    fn encoder(fd: i32, id: u32) -> u64 = "drmModeGetEncoder";
+    fn free_encoder(p: u64) = "drmModeFreeEncoder";
+    fn crtc(fd: i32, id: u32) -> u64 = "drmModeGetCrtc";
+    fn free_crtc(p: u64) = "drmModeFreeCrtc";
+    fn set(fd: i32, crtc: u32, fb: u32, x: u32, y: u32, @ptr outputs: [u32], count: i32,
+        @ptr mode: [u32]) -> i32 = "drmModeSetCrtc";
+    fn create(fd: i32, w: u32, h: u32, bpp: u32, flags: u32, mut handle: u32, mut pitch: u32,
+        mut size: u64) -> i32 = "drmModeCreateDumbBuffer";
+    fn destroy(fd: i32, handle: u32) -> i32 = "drmModeDestroyDumbBuffer";
+    fn offset(fd: i32, handle: u32, mut value: u64) -> i32 = "drmModeMapDumbBuffer";
+    fn add(fd: i32, w: u32, h: u32, depth: u8, bpp: u8, pitch: u32, handle: u32, mut id: u32) -> i32 = "drmModeAddFB";
+    fn remove(fd: i32, id: u32) -> i32 = "drmModeRmFB";
+    fn map(addr: u64, size: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap";
+    fn unmap(addr: u64, size: u64) -> i32 = "munmap";
+    fn copy(dest: u64, @ptr pixels: [u32], bytes: u64) -> u64 = "memcpy";
+    fn clear(dest: u64, value: i32, bytes: u64) -> u64 = "memset";
+}
+
+priv struct Output {
+    priv fd: i32 = -1, priv saved: u64 = 0, priv connector: u32 = 0,
+    priv width: u32 = 0, priv height: u32 = 0, priv handle: u32 = 0,
+    priv pitch: u32 = 0, priv size: u64 = 0, priv fb: u32 = 0, priv map: u64 = 0,
+    priv active: bool = false, priv managed: bool = false, priv graphics: bool = false,
+    priv vt: u64 = 0, priv signals: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] },
+}
+
+priv fn find_output(mut o: Output, fd: i32) -> bool needs { Drm, std.Unsafe } {
+    let dumb = 0u64
+    if Drm.cap(fd, 1, mut dumb) != 0 || dumb == 0 || Drm.master(fd) != 1 { return false }
+    let p = Drm.resources(fd)
+    if p == 0 { return false }
+    defer Drm.free_resources(p)
+    let res = std.ffi.Ptr.from_raw<Resources>(p).read()
+    if res.count <= 0 || res.connectors == 0 { return false }
+    let ids = std.ffi.Ptr.from_raw<u32>(res.connectors)
+    for i in 0..res.count.to_u64() {
+        let cp = Drm.connector(fd, ids.read_at(i))
+        if cp == 0 { continue }
+        defer Drm.free_connector(cp)
+        let c = std.ffi.Ptr.from_raw<Connector>(cp).read()
+        if c.connection != 1 || c.encoder == 0 { continue }
+        let ep = Drm.encoder(fd, c.encoder)
+        if ep == 0 { continue }
+        defer Drm.free_encoder(ep)
+        let id = std.ffi.Ptr.from_raw<Encoder>(ep).read().crtc
+        if id == 0 { continue }
+        let saved = Drm.crtc(fd, id)
+        if saved == 0 { continue }
+        let crtc = std.ffi.Ptr.from_raw<Crtc>(saved).read()
+        if crtc.valid == 0 || crtc.buffer == 0 || crtc.width == 0 || crtc.height == 0 ||
+            crtc.width.to_u64() * crtc.height.to_u64() > 16777216 {
+            Drm.free_crtc(saved)
+            continue
+        }
+        o.saved = saved
+        o.connector = c.id
+        o.width = crtc.width
+        o.height = crtc.height
+        return true
+    }
+    false
+}
+
+priv fn allocate(mut o: Output) -> bool needs { Drm } {
+    if Drm.create(o.fd, o.width, o.height, 32, 0, mut o.handle, mut o.pitch, mut o.size) != 0 ||
+        o.pitch < o.width * 4 || o.size < o.pitch.to_u64() * o.height.to_u64() ||
+        Drm.add(o.fd, o.width, o.height, 24, 32, o.pitch, o.handle, mut o.fb) != 0 { return false }
+    let offset = 0u64
+    if Drm.offset(o.fd, o.handle, mut offset) != 0 { return false }
+    let map = Drm.map(0, o.size, 3, 1, o.fd, offset)
+    if map == 0xffffffffffffffff || map == 0 { return false }
+    o.map = map
+    let _ = Drm.clear(map, 0, o.size)
+    true
+}
+
+priv fn set_buffer(o: Output, restore: bool) -> bool needs { Drm, std.Unsafe } {
+    let crtc = std.ffi.Ptr.from_raw<Crtc>(o.saved).read()
+    let fb = if restore { crtc.buffer } else { o.fb }
+    let x = if restore { crtc.x } else { 0u32 }
+    let y = if restore { crtc.y } else { 0u32 }
+    Drm.set(o.fd, crtc.id, fb, x, y, [o.connector], 1, crtc.mode) == 0
+}
+
+priv fn foreground() -> bool needs { vtinput.Tty, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if vtinput.Tty.foreground(0) != vtinput.Tty.group() || (std.os.Libc.fstat(0, mut st) ?? -1) != 0 { return false }
+    let dev = std.sys.stat_rdev(st)
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000)
+    let minor = (dev & 255) | ((dev >> 12) & 0xffffff00)
+    let state = 0u64
+    major == 4 && vtinput.Tty.query(0, VT_GETSTATE, mut state) == 0 && minor == (state & 65535)
+}
+
+priv fn open_output(mut o: Output) -> bool needs { Drm, vtinput.Tty, std.os.Libc, std.Unsafe } {
+    let mode = 0u64
+    if !foreground() || vtinput.Tty.query(0, KDGETMODE, mut mode) != 0 || mode != KD_TEXT ||
+        vtinput.Tty.query(0, VT_GETMODE, mut o.vt) != 0 || (o.vt & 255) != 0 { return false }
+    for index in 0..16u64 {
+        let fd = std.os.open("/dev/dri/card$index", std.os.O_RDWR | std.os.O_CLOEXEC, 0) ?? continue
+        if find_output(mut o, fd.borrow().raw_fd()) {
+            o.fd = std.os.into_raw(move fd)
+            return allocate(mut o)
+        }
+        std.os.close_quiet(move fd)
+    }
+    false
+}
+
+/// Consume SIGUSR1/2 synchronously on the console thread. This avoids
+/// running renderer or allocation code in asynchronous signal handlers.
+priv fn switches() -> std.sys.SigSet {
+    let signals = std.sys.SigSet { words: [0u64; 16] }
+    signals.words[0] = (1u64 << (std.os.SIGUSR1 - 1).to_u64()) | (1u64 << (std.os.SIGUSR2 - 1).to_u64())
+    signals
+}
+
+priv fn start_output(mut o: Output) -> bool needs { Drm, vtinput.Tty, std.os.Libc, std.Unsafe } {
+    if o.fd < 0 || o.managed || !foreground() { return false }
+    if vtinput.Tty.block(std.sys.SIG_BLOCK, switches(), mut o.signals) != 0 { return false }
+    o.managed = true
+    // struct vt_mode { VT_PROCESS, 0, SIGUSR1, SIGUSR2, 0 } on little-endian Linux.
+    let managed = 1u64 | (std.os.SIGUSR1.to_u64() << 16) | (std.os.SIGUSR2.to_u64() << 32)
+    if vtinput.Tty.query(0, VT_SETMODE, mut managed) != 0 || vtinput.Tty.set(0, KDSETMODE, KD_GRAPHICS) != 0 { return false }
+    o.graphics = true
+    if !set_buffer(o, false) { return false }
+    o.active = true
+    true
+}
+
+priv fn pending_switch() -> i32 needs { vtinput.Tty } {
+    vtinput.Tty.wait_signal(switches(), 0, [0i64; 2])
+}
+
+priv fn poll_output(mut o: Output) -> i32 needs { Drm, vtinput.Tty, std.Unsafe } {
+    if !o.managed { return 0 }
+    let changed = 0i32
+    loop {
+        let signal = pending_switch()
+        if signal == std.os.SIGUSR1 {
+            if o.active {
+                if !set_buffer(o, true) || Drm.release(o.fd) != 0 { return -1 }
+                o.active = false
+            }
+            if vtinput.Tty.set(0, VT_RELDISP, 1) != 0 { return -1 }
+        } else if signal == std.os.SIGUSR2 {
+            if vtinput.Tty.set(0, VT_RELDISP, VT_ACKACQ) != 0 || Drm.acquire(o.fd) != 0 || !set_buffer(o, false) { return -1 }
+            o.active = true
+            changed = 1
+        } else { return changed }
+    }
+}
+
+priv fn restore_vt(o: Output) needs { vtinput.Tty } {
+    let saved = o.vt
+    let _ = vtinput.Tty.query(0, VT_SETMODE, mut saved)
+}
+
+/// The guard forked before the modeset. Check actual ownership and the
+/// current framebuffer rather than relying on its stale copy of active.
+priv fn recover_display(o: Output) needs { Drm, vtinput.Tty, std.Unsafe } {
+    if o.fd < 0 { return }
+    if Drm.master(o.fd) == 1 {
+        let saved = std.ffi.Ptr.from_raw<Crtc>(o.saved).read()
+        let current = Drm.crtc(o.fd, saved.id)
+        if current != 0 {
+            if std.ffi.Ptr.from_raw<Crtc>(current).read().buffer == o.fb { let _ = set_buffer(o, true) }
+            Drm.free_crtc(current)
+        }
+        let _ = Drm.release(o.fd)
+    }
+    let _ = vtinput.Tty.set(0, KDSETMODE, KD_TEXT)
+    restore_vt(o)
+}
+
+priv fn close_output(mut o: Output) needs { Drm, vtinput.Tty, std.Unsafe } {
+    if o.active { let _ = set_buffer(o, true) }
+    if o.fd >= 0 && Drm.master(o.fd) == 1 { let _ = Drm.release(o.fd) }
+    if o.graphics { let _ = vtinput.Tty.set(0, KDSETMODE, KD_TEXT) }
+    if o.managed {
+        restore_vt(o)
+        while pending_switch() > 0 {}
+        let _ = vtinput.Tty.restore(std.sys.SIG_SETMASK, o.signals, 0)
+    }
+    if o.map != 0 { let _ = Drm.unmap(o.map, o.size) }
+    if o.fb != 0 { let _ = Drm.remove(o.fd, o.fb) }
+    if o.handle != 0 { let _ = Drm.destroy(o.fd, o.handle) }
+    if o.fd >= 0 { let _ = vtinput.Tty.close(o.fd) }
+    if o.saved != 0 { Drm.free_crtc(o.saved) }
+    o = Output {}
+}
+
+priv fn present_pixels(o: Output, pixels: [u32], stride: u32) needs { Drm } {
+    if stride == 0 { return }
+    present_region(o, pixels, stride, 0, 0, stride.to_u64(), pixels.len/stride.to_u64())
+}
+
+// The source is always the complete frame. Clip the rectangle before
+// computing offsets, and keep the display's byte pitch separate from stride.
+priv fn present_region(o: Output, pixels: [u32], stride: u32, x: u64, y: u64, w: u64, h: u64) needs { Drm } {
+    if !o.active || stride == 0 || stride > o.width { return }
+    let width = stride.to_u64()
+    let rows = pixels.len / width
+    if pixels.len % width != 0 || rows > o.height.to_u64() || x >= width || y >= rows || w == 0 || h == 0 { return }
+    let span = std.num.min(w, width-x)
+    for row in y..(y+std.num.min(h, rows-y)) {
+        let start = row * width + x
+        let _ = Drm.copy(o.map + row * o.pitch.to_u64() + x*4, pixels[start..start+span], span*4)
+    }
+}

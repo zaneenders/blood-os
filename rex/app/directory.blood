@@ -1,0 +1,455 @@
+/// Local sessions and hosts come from the attached server. An optional Rex
+/// CLI query merges the user's home directory or lists one chosen host. It
+/// runs with closed stdin and a bounded deadline, outside the rendering path.
+namespace blood_rex
+
+priv struct DirectoryJob {
+    priv section: str = "", priv address: str = "",
+    priv child: std.sys.IoChild,
+    priv deadline: u64,
+    priv capture: bool = false,
+    priv frame: bool = false,
+    priv draining: bool = false,
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn panel_note(label: str) -> DirectoryEntry {
+    DirectoryEntry { kind: .Note, label: label.clone() }
+}
+
+priv fn directory_error(mut panel: Sidebar, label: str) {
+    clear_directory(mut panel)
+    panel.new_after_list = false
+    if !panel.host.is_empty() {
+        panel.sessions = .Null
+        panel.directory_event = .Some(.DirectoryFailed)
+    }
+    panel.entries.push(panel_note(label))
+}
+
+priv fn session_suffix(id: str) -> str {
+    if id.len() <= 8 { return status_label(id) }
+    let part = std.text.from_utf8_slice(id[id.len() - 8..id.len()]) ?? ""
+    status_label(part)
+}
+
+priv fn build_sessions(mut panel: Sidebar, current: str, remote: bool) {
+    if panel.embedded && !remote {
+        let sessions = local_sessions(panel.sessions, false)
+        let matches = program_matches(panel, sessions, panel.query)
+        let total = matches.len()
+        panel.entries.push(DirectoryEntry { kind: .Heading, label: "SESSIONS", detail: "$total" })
+        let indexes = Map.new<str, u64>()
+        let groups = Vec.new<Vec<DirectoryEntry>>()
+        let loose = Vec.new<DirectoryEntry>()
+        for i in matches {
+            let item = sessions[i]
+            let entry = DirectoryEntry { kind: .Session, id: item.id.clone(), label: item.label.clone(),
+                detail: item.suffix.clone(), current: item.id == current }
+            // A spaced separator keeps ordinary paths and branch names intact.
+            // Search remains flat and keeps the original relevance order.
+            if panel.query.trim().is_empty() && (try item.label.find(" / ")) is .Ok(at) && at > 0 && at+3 < item.label.len() {
+                let name = item.label[0..at].clone()
+                if !indexes.contains(name) {
+                    indexes.insert(name.clone(), groups.len())
+                    groups.push([DirectoryEntry { kind: .Heading, label: name.clone(), group: name.clone() }])
+                }
+                entry.group = name.clone()
+                let index = indexes.get_cloned(name) ?? 0
+                groups[index].push(move entry)
+            } else { loose.push(move entry) }
+        }
+        let separate = !groups.is_empty() && !loose.is_empty()
+        for group in move groups { for entry in move group { panel.entries.push(move entry) } }
+        if separate {
+            panel.entries.push(DirectoryEntry { kind: .Heading, label: "Other sessions" })
+        }
+        for entry in move loose { panel.entries.push(move entry) }
+        if total == 0 {
+            if panel.query.trim().is_empty() { panel.entries.push(panel_note("No sessions")) }
+            else {
+                panel.entries.push(panel_note("No matching sessions"))
+                panel.entries.push(panel_note("Enter to create one"))
+            }
+        }
+        return
+    }
+    let n = panel.sessions.len()
+    let labels = Map.new<str, u64>()
+    panel.entries.push(DirectoryEntry { kind: .Heading, label: "SESSIONS", detail: "$n" })
+    for i in 0..n {
+        let .Some(row) = panel.sessions.at_view(i) else { continue }
+        let id = text_field(row, "session_id")
+        if id.is_empty() { continue }
+        let name = if remote && id == panel.preview.session { panel.preview.label.clone() }
+            else { session_label(text_field(row, "label"), true) }
+        let label = if name.is_empty() { "Unnamed" } else { name.clone() }
+        let here = !remote && id == current
+        let detail = if here { "here" } else { "" }
+        // Short IDs only help when two entries have the same visible name.
+        if labels.get_cloned(label) is .Some(prior) {
+            if !panel.entries[prior].current {
+                panel.entries[prior].detail = session_suffix(panel.entries[prior].id)
+            }
+            if !here { detail = session_suffix(id) }
+        } else { labels.insert(label.clone(), panel.entries.len()) }
+        panel.entries.push(DirectoryEntry {
+            kind: if remote { .Remote } else { .Session }, id,
+            label, detail, current: here,
+        })
+    }
+    if n == 0 { panel.entries.push(panel_note("No sessions")) }
+}
+
+priv fn build_directory(mut panel: Sidebar, current: str) {
+    let restore = panel.host.is_empty() && !panel.host_id.is_empty()
+    let keep = if restore { panel.host_id.clone() }
+        else if panel.selected < panel.entries.len() {
+            let e = panel.entries[panel.selected]
+            if panel.embedded && panel.typing && e.kind is .Session { "" }
+            else if !e.block.is_empty() { e.block.clone() } else { e.id.clone() }
+        }
+        else { panel.host_id.clone() }
+    panel.entries.clear()
+    let remote = !panel.host.is_empty()
+    let choosing = !remote && panel.host_picker
+    panel.current = current.clone()
+    if !choosing { build_sessions(mut panel, current, remote) }
+    if panel.embedded && !remote && !choosing {
+        expand_programs(mut panel)
+        if panel.activity_view {
+            activity_directory(mut panel)
+            directory_focus(mut panel, keep)
+            return
+        }
+    }
+    if !choosing && !panel.query.trim().is_empty() {
+        directory_focus(mut panel, keep)
+        return
+    }
+    let local = !remote && panel.live_host.is_empty()
+    let empty_hosts = local && !panel.hosts.is_null() && panel.hosts.len() == 0
+    if local && !empty_hosts {
+        let count = panel.hosts.len()
+        let needle = std.text.lower(panel.query.trim())
+        let start = panel.entries.len()
+        panel.entries.push(DirectoryEntry { kind: .Heading, label: if choosing { "New session on" } else { "HOSTS" }, detail: "$count" })
+        for i in 0..count {
+            let .Some(record) = panel.hosts.at_view(i) else { continue }
+            // hosts.list returns the record directly. The CLI adds its source.
+            let host = record.get_view("host") ?? record
+            let raw_label = text_field(host, "label").trim()
+            if raw_label.is_empty() { continue }
+            let label = session_label(raw_label, true)
+            let id = text_field(host, "id")
+            if choosing && !std.text.lower(label).contains(needle) && !std.text.lower(id).contains(needle) { continue }
+            let endpoints: Vec<str> = []
+            let addresses = field(host, "endpoints")
+            for j in 0..addresses.len() {
+                let .Some(value) = addresses.at_view(j) else { continue }
+                let endpoint = value.as_str() ?? ""
+                for target in endpoint_choices(endpoint) { endpoints.push(target.clone()) }
+            }
+            let key = if id.is_empty() { "host:$label" } else { id.clone() }
+            append_host(mut panel, key, label, endpoints, choosing)
+        }
+        if choosing { panel.entries[start].detail = "${panel.entries.len()-start-1}" }
+        if count == 0 { panel.entries.push(panel_note("Host list unavailable")) }
+        else if choosing && panel.entries.len() == start+1 { panel.entries.push(panel_note("No matching hosts")) }
+    }
+    if panel.tabs.len() > 1 && !choosing {
+        let title = if remote { "Blocks" } else if panel.embedded { "Tabs" } else { "Windows" }
+        panel.entries.push(DirectoryEntry { kind: .Heading, label: title, detail: if panel.embedded { "Alt+1-9" } else { "Super+1-9" } })
+        for tab in panel.tabs {
+            let slot = tab.slot
+            let name = tab.name
+            panel.entries.push(DirectoryEntry { kind: .Tab, id: "tab:$slot", slot,
+                label: "$slot   $name", current: tab.active })
+        }
+    }
+    if remote && panel.sessions.is_array() {
+        panel.entries.push(DirectoryEntry { kind: .NewRemote, id: "remote.new", label: "New session" })
+        if panel.host_picker && (keep.is_empty() || keep == panel.host_id) { keep = "remote.new" }
+    }
+    if !panel.embedded && !remote && !panel.launchers.is_empty() {
+        panel.entries.push(DirectoryEntry { kind: .Heading, label: "New block" })
+        for item in panel.launchers {
+            panel.entries.push(DirectoryEntry { kind: .Launcher, id: item.flavor.clone(), label: item.title.clone() })
+        }
+    }
+    // The empty list used to have no keyboard target. Keep Down from the
+    // last session pointed at the first tab or launcher when one exists.
+    if empty_hosts && panel.embedded {
+        panel.entries.push(DirectoryEntry { kind: .AddHost, id: "host.add", label: "Add saved host" })
+    } else if empty_hosts {
+        panel.entries.push(DirectoryEntry { kind: .Heading, label: "HOSTS", detail: "0" })
+        panel.entries.push(panel_note("No saved hosts"))
+        panel.entries.push(DirectoryEntry { kind: .AddHost, id: "host.add", label: "Add saved host" })
+    }
+    directory_focus(mut panel, keep)
+    if restore && panel.selected < panel.entries.len() && panel.entries[panel.selected].id == keep { panel.host_id = "" }
+}
+
+priv fn abort_directory(move job: DirectoryJob) needs { std.sys.Process } {
+    let DirectoryJob { child, .. } = move job
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn stop_directory(move jobs: Vec<DirectoryJob>) needs { std.sys.Process } {
+    for job in move jobs { abort_directory(move job) }
+}
+
+priv fn cancel_query(mut jobs: Vec<DirectoryJob>) needs { std.sys.Process } {
+    let job = jobs.swap_remove(0) ?? { return }
+    abort_directory(move job)
+}
+
+priv fn start_query(mut jobs: Vec<DirectoryJob>, mut panel: Sidebar, now: u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("rex")
+    cmd.args = ["--autostart=false", "--timeout=2s", "--color=never"]
+    let preview = !panel.preview.session.is_empty()
+    let ready = preview && !panel.preview.check_layout && panel.preview.active < panel.preview.blocks.len()
+    let capture = ready && panel.preview.pending_scroll != 0
+    let frame = ready && !capture
+    if panel.host.is_empty() {
+        cmd.args.push("hosts")
+        cmd.args.push("list")
+        cmd.args.push("--json")
+    } else {
+        if panel.endpoint >= panel.endpoints.len() {
+            directory_error(mut panel, "No usable endpoint")
+            return
+        }
+        let address = panel.endpoints[panel.endpoint]
+        cmd.args.push("--server=$address")
+        if capture {
+            let sid = panel.preview.session
+            let block = panel.preview.blocks[panel.preview.active]
+            cmd.args.push("capture")
+            cmd.args.push("--session=$sid")
+            cmd.args.push("--block=$block")
+            cmd.args.push("--format=vt")
+            cmd.args.push("--trim")
+            panel.message = "Loading history..."
+        } else {
+            cmd.args.push("api")
+            cmd.args.push("call")
+            if preview {
+                let sid = panel.preview.session
+                cmd.args.push("--session=$sid")
+                if frame {
+                    let id = quoted(panel.preview.blocks[panel.preview.active])
+                    let args = r#"{"format":"vt","trim":true,"area":{"from":{"tag":"active","x":0,"y":0}}}"#
+                    cmd.args.push("block.method")
+                    cmd.args.push("{\"block_id\":$id,\"method\":\"format\",\"args\":$args}")
+                } else { cmd.args.push("session.view") }
+            } else {
+                cmd.args.push("session.list")
+                panel.message = "Connecting..."
+            }
+        }
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) ?? {
+        if preview {
+            panel.message = "Rex CLI unavailable"
+            panel.preview.next_frame = now + 3_000_000_000
+        }
+        else if !panel.host.is_empty() { directory_error(mut panel, "Rex CLI unavailable") }
+        return
+    }
+    jobs.push_linear(DirectoryJob { child: move child, capture, frame, deadline: now + 5_000_000_000 })
+}
+
+/// Bound both the storage and the work in any one foreground turn.
+priv fn query_complete(mut job: DirectoryJob, now: u64) -> Option<bool> {
+    if now >= job.deadline { return .Some(false) }
+    job.draining = false
+    for i in 0..16u64 {
+        let n = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => return .Some(false),
+        }
+        // Capture includes all scrollback. Keep only the tail so long-running
+        // shells still show their latest output without an unbounded buffer.
+        if job.capture && job.output.len() > 524_288 { job.output.consume(job.output.len() - 262_144) }
+        else if job.output.len() > 2_097_152 { return .Some(false) }
+        if n == 0 {
+            let .Some(status) = job.child.try_wait() ?? { return .Some(false) } else { return .None }
+            return .Some(status is .Code { code: 0 })
+        }
+    }
+    job.draining = true
+    .None
+}
+
+priv fn refresh_sessions(mut panel: Sidebar, current: str, sessions: Option<std.json.Value>, now: u64) {
+    panel.next_update = now + 3_000_000_000
+    let .Some(rows) = sessions else {
+        panel.message = "Sessions unavailable"
+        return
+    }
+    if panel.message == "Sessions unavailable" { panel.message = "" }
+    // Discard snapshots for removed sessions, while keeping the other
+    // rows stable during the first status refresh after a switch.
+    if panel.embedded && panel.host.is_empty() {
+        let retained = Map.new<str, Vec<ProgramRow>>()
+        let collapsed = Set.new<str>()
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { continue }
+            let id = text_field(row, "session_id")
+            if panel.collapsed.contains(id) { let _ = collapsed.insert(id.clone()) }
+            if panel.programs.remove(id) is .Some(items) { retained.insert(id.clone(), move items) }
+        }
+        panel.programs = move retained
+        panel.collapsed = move collapsed
+        panel.discover = true
+    }
+    panel.sessions = rows.clone()
+    build_directory(mut panel, current)
+}
+
+priv fn update_directory(mut panel: Sidebar, mut jobs: Vec<DirectoryJob>, mut c: RexControl, home: bool,
+    size: vt.GridSize, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
+{
+    if !panel.open {
+        if !jobs.is_empty() { cancel_query(mut jobs) }
+        return false
+    }
+    let local = panel.host.is_empty()
+    let preview = !panel.preview.session.is_empty()
+    let refresh = panel.refresh || (local && c.hosts_changed)
+    let changed = false
+    if preview && !panel.preview.suspended && !refresh && jobs.is_empty() && now >= panel.preview.next_frame &&
+        panel.preview.screen.viewport_offset() == 0 {
+        panel.preview.check_layout = now >= panel.preview.next_layout
+        start_query(mut jobs, mut panel, now)
+        changed = jobs.is_empty()
+    }
+    if refresh {
+        cancel_query(mut jobs)
+        panel.refresh = false
+        panel.message = if preview { "Loading preview..." } else { "" }
+        if !preview { panel.endpoint = 0 }
+        if local {
+            c.hosts_changed = false
+            let catalog = try { rpc(mut c, "block_creator.list", "{}")? } catch {
+                RexError { .. } => std.json.Value.Null,
+            }
+            panel.launchers = launchers(catalog)
+            // A remote server cannot choose new connection destinations on
+            // this computer. Return locally before browsing another host.
+            if panel.live_host.is_empty() {
+                let hosts = try { rpc(mut c, "hosts.list", "{}")? } catch {
+                    RexError { .. } => std.json.Value.Null,
+                }
+                panel.hosts = field(hosts, "hosts")
+            }
+        }
+        if !local || (home && panel.live_host.is_empty()) { start_query(mut jobs, mut panel, now) }
+        changed = true
+    }
+    if local && (refresh || c.sessions_changed || now >= panel.next_update) {
+        let initial = std.mem.replace(mut c.startup.sessions, .Null)
+        let fresh = !c.sessions_changed && initial.is_array()
+        c.sessions_changed = false
+        // A rejected request leaves the connection usable. Transport errors
+        // still belong to the main loop because this socket also carries input.
+        let sessions = if fresh { Option.Some(move initial) } else { try { Option.Some(rex_sessions(mut c)?) } catch {
+            RexError { rejected: true, .. } => .None,
+            RexError { message, closed, .. } => fail RexError { message: message.clone(), closed },
+        } }
+        refresh_sessions(mut panel, c.session, sessions, now)
+        changed = true
+    }
+    if jobs.is_empty() {
+        if local && start_section(mut jobs, mut panel, now) { build_directory(mut panel, c.session); changed = true }
+        return changed
+    }
+    let .Some(ok) = query_complete(mut jobs[0], now) else { return changed }
+    let job = jobs.swap_remove(0) ?? { return changed }
+    if !job.section.is_empty() {
+        if local { finish_section(mut panel, job, ok, c.session) }
+        abort_directory(move job)
+        return true
+    }
+    if job.capture {
+        let offset = panel.preview.pending_scroll
+        panel.preview.pending_scroll = 0
+        if ok {
+            preview_load(mut panel.preview, job.output.view_of(), size)
+            panel.preview.last_frame = .None
+            panel.preview.screen.scroll(.Delta(offset.to_i64()))
+            panel.message = ""
+        } else { panel.message = "History unavailable" }
+        abort_directory(move job)
+        return true
+    }
+    let result = if ok { std.json.Value.parse_bytes(job.output.view_of()) ?? .Null } else { std.json.Value.Null }
+    let frame = job.frame
+    abort_directory(move job)
+    // A wheel event can arrive while either the layout or screen is in flight.
+    if preview && panel.preview.screen.viewport_offset() != 0 && panel.preview.pending_scroll == 0 { return changed }
+    if frame {
+        let content = field(result, "content").as_str()
+        let .Some(text) = content else {
+            panel.message = if panel.preview.loaded { "Offline - retrying" } else { "Preview unavailable" }
+            panel.preview.next_layout = 0
+            panel.preview.next_frame = now + 3_000_000_000
+            return true
+        }
+        panel.preview.next_frame = now + 750_000_000
+        changed = changed || !panel.message.is_empty()
+        panel.message = ""
+        if panel.preview.last_frame is .Some(previous) {
+            if previous == text { return changed }
+        }
+        preview_load(mut panel.preview, text, size)
+        panel.preview.last_frame = .Some(move text)
+    } else if preview {
+        if preview_layout(mut panel.preview, result) {
+            if result.get_view("label") is .Some(_) {
+                let name = session_label(text_field(result, "label"), true)
+                if !name.is_empty() && name != panel.preview.label {
+                    panel.preview.label = name
+                    build_directory(mut panel, c.session)
+                }
+            }
+            panel.preview.check_layout = false
+            panel.preview.next_layout = now + 10_000_000_000
+            start_query(mut jobs, mut panel, now)
+        } else {
+            panel.message = if ok { "No terminal to preview" } else { "Session unavailable" }
+            panel.preview.next_layout = 0
+            panel.preview.next_frame = now + 3_000_000_000
+        }
+    } else if local {
+        if result.get_view("hosts") is .Some(_) {
+            panel.hosts = field(result, "hosts")
+            build_directory(mut panel, c.session)
+        }
+    } else if result.get_view("sessions") is .Some(rows) && rows.is_array() {
+        // A host can have several addresses. Refresh and capture on the
+        // endpoint that actually provided the visible directory.
+        if panel.endpoint > 0 {
+            panel.endpoints.swap(0, panel.endpoint)
+            panel.endpoint = 0
+        }
+        panel.message = ""
+        panel.sessions = field(result, "sessions")
+        panel.directory_event = .Some(.Directory { sessions: panel.sessions.len() })
+        build_directory(mut panel, c.session)
+        if std.mem.replace(mut panel.new_after_list, false) { request_remote_shell(mut panel) }
+    } else {
+        panel.endpoint += 1
+        if panel.endpoint < panel.endpoints.len() { start_query(mut jobs, mut panel, now) }
+        else {
+            directory_error(mut panel, "Host unavailable")
+            panel.message = "Press R to retry"
+        }
+    }
+    true
+}

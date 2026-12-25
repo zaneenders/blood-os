@@ -1,0 +1,212 @@
+namespace wayland
+
+// Each test window uses three consecutive IDs for wl_surface, xdg_surface
+// and its role. One solid buffer suffices for the configure and map cycle.
+priv fn window_peer() -> Peer needs { Linux, std.os.Libc } fails { Invalid } {
+    let c = peer(-1, 64, 48, 1)
+    let seq = 0u64
+    create(mut c, 2, Object { kind: .Shell, version: 6 })?
+    create(mut c, 3, Object { kind: .SinglePixel })?
+    test_request(mut c, 3, 1, [4,0,0,0,0xffffffff], mut seq)?
+    test_request(mut c, 2, 1, [5], mut seq)?
+    test_request(mut c, 5, 1, [1,1], mut seq)?
+    test_request(mut c, 5, 2, [0,0,1,1], mut seq)?
+    c
+}
+
+priv fn map_test_window(mut c: Peer, sid: u32, popup_parent: u32, mut seq: u64)
+    needs { Linux, std.os.Libc } fails { Invalid }
+{
+    test_surface(mut c, sid)?
+    test_request(mut c, 2, 2, [sid+1,sid], mut seq)?
+    if popup_parent == 0 { test_request(mut c, sid+1, 1, [sid+2], mut seq)? }
+    else { test_request(mut c, sid+1, 2, [sid+2,popup_parent,5], mut seq)? }
+    test_request(mut c, sid, 6, [], mut seq)?
+    let token = c.serial
+    test_request(mut c, sid+1, 4, [token], mut seq)?
+    test_request(mut c, sid, 1, [4,0,0], mut seq)?
+    test_request(mut c, sid, 6, [], mut seq)?
+}
+
+test "Qt can destroy and recreate a tooltip on the same surface with a fresh configure" {
+    provide { Linux, std.os.Libc } {
+        let c = window_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        map_test_window(mut c, 10, 0, mut seq)?
+        map_test_window(mut c, 20, 11, mut seq)?
+        let root = c.surfaces[0].order
+        for round in 0..3u64 {
+            assert layers(c, root).len() == 2
+            let old = c.surfaces[1].popup_serial
+            test_request(mut c, 21, 3, [0,0,1,1], mut seq)?
+            test_request(mut c, 20, 6, [], mut seq)?
+            assert c.surfaces[1].geometry.is_some()
+            test_request(mut c, 21, 3, [9,9,1,1], mut seq)?
+            // Qt destroys the popup and xdg_surface, detaches its buffer,
+            // then reuses the wl_surface when a link is hovered again.
+            test_request(mut c, 22, 0, [], mut seq)?
+            test_request(mut c, 21, 0, [], mut seq)?
+            test_request(mut c, 20, 1, [0,0,0], mut seq)?
+            test_request(mut c, 20, 6, [], mut seq)?
+            assert layers(c, root).len() == 1 && c.surfaces[1].kind == .Popup
+            test_request(mut c, 2, 2, [21,20], mut seq)?
+            assert c.surfaces[1].geometry.is_none() && c.surfaces[1].pending_geometry.is_none()
+            assert (try test_request(mut c, 2, 2, [23,20], mut seq)) is .Err(Invalid { id: 2, code: 0, .. })
+            assert (try test_request(mut c, 21, 1, [22], mut seq)) is .Err(Invalid { id: 21, code: 2, .. })
+            test_request(mut c, 21, 2, [22,11,5], mut seq)?
+            assert !c.surfaces[1].configured && !c.surfaces[1].grabbed && c.surfaces[1].popup_serial == 0
+            assert (try test_request(mut c, 20, 1, [4,0,0], mut seq)) is .Err(Invalid { id: 21, code: 3, .. })
+            test_request(mut c, 20, 6, [], mut seq)?
+            assert (try test_request(mut c, 21, 4, [old], mut seq)) is .Err(Invalid { id: 21, code: 4, .. })
+            let fresh = c.serial
+            test_request(mut c, 21, 4, [fresh], mut seq)?
+            test_request(mut c, 20, 1, [4,0,0], mut seq)?
+            test_request(mut c, 20, 6, [], mut seq)?
+        }
+        assert layers(c, root).len() == 2 && c.surfaces[0].order == root
+    }
+}
+
+test "unmapping a toplevel reparents dialogs and requires a fresh configure without old hints" {
+    provide { Linux, std.os.Libc } {
+        let c = window_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        map_test_window(mut c, 10, 0, mut seq)?
+        map_test_window(mut c, 20, 0, mut seq)?
+        map_test_window(mut c, 30, 0, mut seq)?
+        test_request(mut c, 22, 1, [12], mut seq)?
+        test_request(mut c, 32, 1, [22], mut seq)?
+        test_request(mut c, 22, 2, [4,0x00646c6f], mut seq)?
+        test_request(mut c, 22, 7, [16,16], mut seq)?
+        test_request(mut c, 22, 8, [1,1], mut seq)?
+        test_request(mut c, 22, 11, [0], mut seq)?
+        assert c.surfaces[1].title == "old" && c.surfaces[1].fullscreen
+        let old = c.serial
+        test_request(mut c, 20, 1, [0,0,0], mut seq)?
+        test_request(mut c, 20, 6, [], mut seq)?
+        assert c.surfaces[2].transient == 12 && c.surfaces[1].transient == 0
+        assert c.surfaces[1].title.is_empty() && !c.surfaces[1].fullscreen
+        assert c.surfaces[1].min_w == 0 && c.surfaces[1].max_h == 0
+        assert c.surfaces[1].order == 0 && !c.surfaces[1].configured && !c.surfaces[1].acked
+        assert (try test_request(mut c, 20, 1, [4,0,0], mut seq)) is .Err(Invalid { id: 21, code: 3, .. })
+        test_request(mut c, 32, 1, [22], mut seq)?
+        assert c.surfaces[2].transient == 0
+        test_request(mut c, 20, 6, [], mut seq)?
+        assert (try test_request(mut c, 21, 4, [old], mut seq)) is .Err(Invalid { id: 21, code: 4, .. })
+        let token = c.serial
+        test_request(mut c, 21, 4, [token], mut seq)?
+        test_request(mut c, 20, 1, [4,0,0], mut seq)?
+        test_request(mut c, 20, 6, [], mut seq)?
+        assert c.surfaces[1].order == seq && c.surfaces[2].transient == 0
+        test_request(mut c, 22, 1, [12], mut seq)?
+        test_request(mut c, 32, 1, [22], mut seq)?
+        test_request(mut c, 22, 0, [], mut seq)?
+        assert c.surfaces[2].transient == 12 && c.surfaces[1].order == 0
+    }
+}
+
+test "parent unmap dismisses its popup tree from the leaves without disturbing other windows" {
+    provide { Linux, std.os.Libc } {
+        let c = window_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        map_test_window(mut c, 10, 0, mut seq)?
+        map_test_window(mut c, 20, 11, mut seq)?
+        map_test_window(mut c, 30, 21, mut seq)?
+        map_test_window(mut c, 40, 0, mut seq)?
+        map_test_window(mut c, 50, 41, mut seq)?
+        c.io.tx.clear()
+        test_request(mut c, 10, 1, [0,0,0], mut seq)?
+        test_request(mut c, 10, 6, [], mut seq)?
+        let .Some(child) = event_at(c.io.tx.view_of(), 32, 1)? else { fail bad("missing child popup_done") }
+        let .Some(parent) = event_at(c.io.tx.view_of(), 22, 1)? else { fail bad("missing parent popup_done") }
+        assert child < parent && event_at(c.io.tx.view_of(), 52, 1)?.is_none()
+        assert c.surfaces[1].dismissed && c.surfaces[2].dismissed && !c.surfaces[4].dismissed
+        assert (try map_test_window(mut c, 60, 11, mut seq)) is .Err(Invalid { id: 2, code: 3, .. })
+    }
+}
+
+test "only xdg-shell version seven clients get edge constraints for filled windows" {
+    provide { Linux, std.os.Libc } {
+        for version in [1u32,4u32,5u32,6u32,7u32] {
+            let c = window_peer()?
+            defer close_peer(move c)
+            c.objects.insert(2, Object { kind: .Shell, version })
+            let seq = 0u64
+            map_test_window(mut c, 10, 0, mut seq)?
+            let bytes = c.io.tx.view_of()
+            assert event_at(bytes, 12, 2)?.is_some() == (version >= 4)
+            assert event_at(bytes, 12, 3)?.is_some() == (version >= 5)
+            let .Some(at) = event_at(bytes, 12, 0)? else { fail bad("no initial toplevel configure") }
+            assert std.bytes.load_u32_le(bytes, at+8) == (if version >= 7 { 24u32 } else { 8u32 })
+            if version >= 7 {
+                for n in 0..4u64 { assert std.bytes.load_u32_le(bytes, at+20+4*n) == 10+n.to_u32() }
+            }
+            c.io.tx.clear()
+            test_request(mut c, 12, 10, [], mut seq)?
+            let .Some(normal) = event_at(c.io.tx.view_of(), 12, 0)? else { fail bad("no restored configure") }
+            assert std.bytes.load_u32_le(c.io.tx.view_of(), normal+8) == 4
+            assert std.bytes.load_u32_le(c.io.tx.view_of(), normal+12) == 4
+        }
+    }
+}
+
+test "default window bounds include subsurfaces while explicit geometry is clamped only on commit" {
+    provide { Linux, std.os.Libc } {
+        let c = window_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        map_test_window(mut c, 10, 0, mut seq)?
+        create(mut c, 6, Object { kind: .Subcompositor })?
+        test_surface(mut c, 20)?
+        test_request(mut c, 6, 1, [21,20,10], mut seq)?
+        test_request(mut c, 21, 1, [bits(-2), bits(-1)], mut seq)?
+        sample(mut c, 20, 0xff222222, mut seq)?
+        assert window_rect(c, c.surfaces[0]).w == 1
+        test_request(mut c, 10, 6, [], mut seq)?
+        let r = window_rect(c, c.surfaces[0])
+        assert r.x == -2 && r.y == -1 && r.w == 3 && r.h == 2
+        assert hit(c, 1, 0, 0) == (20u32,0i64,0i64)
+        assert hit(c, 1, 2, 1) == (10u32,0i64,0i64)
+        test_request(mut c, 11, 3, [bits(-9),0,12,5], mut seq)?
+        test_request(mut c, 21, 1, [bits(-1),0], mut seq)?
+        assert window_rect(c, c.surfaces[0]).w == 3
+        test_request(mut c, 10, 6, [], mut seq)?
+        let clipped = window_rect(c, c.surfaces[0])
+        assert clipped.x == -1 && clipped.y == 0 && clipped.w == 2 && clipped.h == 2
+        test_request(mut c, 21, 0, [], mut seq)?
+        assert bounds(c, c.surfaces[0], 0).w == 1 && window_rect(c, c.surfaces[0]).w == 2
+        test_request(mut c, 11, 3, [4,4,1,1], mut seq)?
+        assert (try test_request(mut c, 10, 6, [], mut seq)) is .Err(Invalid { id: 11, code: 5, .. })
+    }
+}
+
+test "an empty anchor rectangle cannot position an xdg popup" {
+    provide { Linux, std.os.Libc } {
+        let c = window_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        map_test_window(mut c, 10, 0, mut seq)?
+        test_request(mut c, 5, 2, [0,0,0,1], mut seq)?
+        assert (try map_test_window(mut c, 20, 11, mut seq)) is .Err(Invalid { id: 2, code: 5, .. })
+    }
+}
+
+test "unsupported device and invalid subsurface requests report the interface and error code" {
+    provide { Linux, std.os.Libc } {
+        let c = window_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        create(mut c, 6, Object { kind: .Seat, version: 11 })?
+        create(mut c, 7, Object { kind: .Subcompositor })?
+        assert (try test_request(mut c, 6, 2, [8], mut seq)) is .Err(Invalid { id: 6, code: 0, .. })
+        map_test_window(mut c, 10, 0, mut seq)?
+        test_surface(mut c, 13)?
+        assert (try test_request(mut c, 7, 1, [14,10,13], mut seq)) is .Err(Invalid { id: 7, code: 0, .. })
+        assert (try test_request(mut c, 7, 1, [14,13,13], mut seq)) is .Err(Invalid { id: 7, code: 1, .. })
+        test_request(mut c, 7, 1, [14,13,10], mut seq)?
+        assert (try test_request(mut c, 14, 2, [13], mut seq)) is .Err(Invalid { id: 14, code: 0, .. })
+    }
+}

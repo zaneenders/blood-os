@@ -1,0 +1,35 @@
+namespace wayland
+
+test "registry discovery awaits sync across fragmented replies and handles a removed global" {
+    provide { Linux, std.os.Libc } {
+        let c = peer(-1, 2, 2, 0)
+        defer close_peer(move c)
+        let seq = 0u64
+        test_request(mut c, 1, 1, [2], mut seq)?
+        event(mut c.io, 2, 1, [2])
+        test_request(mut c, 1, 0, [3], mut seq)?
+        let rx = Stream { fd: -1 }
+        let found = Vec.new<Global>()
+        let finished = false
+        for byte in c.io.tx.view_of() {
+            rx.rx.push_byte(byte)
+            if read_globals(mut rx, mut found)? { finished = true; break }
+        }
+        assert finished
+        assert found.len()+1 == globals().len()
+        assert found[0].interface == "wl_compositor" && found[0].version == 7
+        assert found[1].name == 3 && found[1].interface == "wl_output"
+    }
+}
+
+test "registry discovery rejects control characters before printing client-provided names" {
+    let tx = Stream { fd: -1 }
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(1)
+    put_text(mut buf, "wl_bad\x1b[0m")
+    buf.push_u32_le(1)
+    packet(mut tx, 2, 0, buf)
+    let rx = Stream { fd: -1, rx: std.mem.take(mut tx.tx) }
+    let entries = Vec.new<Global>()
+    assert (try read_globals(mut rx, mut entries)) is .Err(_)
+}

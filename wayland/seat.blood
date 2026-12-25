@@ -1,0 +1,245 @@
+/// US XKB v1 keymap. XKB keycodes are evdev codes plus eight.
+namespace wayland
+
+priv fn key_pair(ev: u32) -> (u32, u32) {
+    for (start, plain, upper) in [
+        (2u32, "1234567890-=", "!@#$$%^&*()_+"),
+        (16u32, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (30u32, "asdfghjkl;'\x60", "ASDFGHJKL:\"\x7e"),
+        (43u32, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+        (57u32, " ", " "),
+    ] {
+        if ev >= start && ev < start + plain.len().to_u32() {
+            let i = (ev-start).to_u64()
+            return (plain.byte(i).to_u32(), upper.byte(i).to_u32())
+        }
+    }
+    (0,0)
+}
+
+pub fn printable(cp: u32) -> Option<(u32, bool)> {
+    if cp < 32 || cp > 126 { return .None }
+    for k in 2..58u32 {
+        let (lo, hi) = key_pair(k)
+        if cp == lo || cp == hi { return .Some((k, cp != lo)) }
+    }
+    .None
+}
+
+priv fn hex_byte(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let a = (n/16).to_u64()
+    let b = (n%16).to_u64()
+    "${digits[a..a+1]}${digits[b..b+1]}"
+}
+
+priv fn key_name(ev: u32) -> str {
+    let (lo, hi) = key_pair(ev)
+    if lo != 0 { return "0x${hex_byte(lo)}, 0x${hex_byte(hi)}" }
+    if ev >= 59 && ev <= 68 { return "F${ev-58}" }
+    match ev {
+        1 => "Escape", 14 => "BackSpace", 15 => "Tab, ISO_Left_Tab",
+        28 => "Return", 29 => "Control_L", 42 => "Shift_L", 54 => "Shift_R",
+        55 => "KP_Multiply", 56 => "Alt_L", 58 => "Caps_Lock", 69 => "Num_Lock", 70 => "Scroll_Lock",
+        71 => "KP_7", 72 => "KP_8", 73 => "KP_9", 74 => "KP_Subtract",
+        75 => "KP_4", 76 => "KP_5", 77 => "KP_6", 78 => "KP_Add",
+        79 => "KP_1", 80 => "KP_2", 81 => "KP_3", 82 => "KP_0", 83 => "KP_Decimal",
+        87 => "F11", 88 => "F12", 96 => "KP_Enter", 97 => "Control_R", 98 => "KP_Divide",
+        99 => "Print", 100 => "Alt_R",
+        102 => "Home", 103 => "Up", 104 => "Prior", 105 => "Left", 106 => "Right",
+        107 => "End", 108 => "Down", 109 => "Next", 110 => "Insert", 111 => "Delete",
+        119 => "Pause", 125 => "Super_L", 126 => "Super_R", 127 => "Menu", _ => "",
+    }
+}
+
+priv fn xkb() -> str {
+    let codes: str = "xkb_keymap {\nxkb_keycodes \"blood\" { minimum=8; maximum=255;\n"
+    let symbols: str = "xkb_symbols \"blood\" {\n"
+    for ev in 1..128u32 {
+        let key = key_name(ev)
+        if key.is_empty() { continue }
+        let code = ev + 8
+        codes.push("<K$ev> = $code;\n")
+        symbols.push("key <K$ev> { [ $key ] };\n")
+    }
+    codes.push("};\nxkb_types \"blood\" {\n")
+    codes.push("type \"ONE_LEVEL\" { modifiers=None; map[None]=Level1; };\n")
+    codes.push("type \"TWO_LEVEL\" { modifiers=Shift; map[Shift]=Level2; };\n")
+    codes.push("type \"ALPHABETIC\" { modifiers=Shift+Lock; map[Shift]=Level2; map[Lock]=Level2; };\n")
+    codes.push("};\nxkb_compatibility \"blood\" {};\n")
+    codes.push(symbols)
+    codes.push("modifier_map Lock { <K58> }; modifier_map Mod2 { <K69> };\n")
+    codes.push("modifier_map Shift { <K42>, <K54> }; modifier_map Control { <K29>, <K97> };\n")
+    codes.push("modifier_map Mod1 { <K56>, <K100> }; modifier_map Mod4 { <K125>, <K126> };\n};\n};\n\x00")
+    codes
+}
+
+priv fn make_keymap() -> (i32, u32) needs { Linux, std.os.Libc } fails { std.os.Errno } {
+    let text = xkb()
+    let fd = Linux.file(c"blood-os-keymap", 3)?
+    errdefer drop_fd(fd)
+    std.os.write_raw_all(fd, text)?
+    let _ = std.os.Libc.fcntl(fd, 1033, 15)?
+    (fd, text.len().to_u32())
+}
+
+priv fn enter_keyboard(mut s: Stream, id: u32, token: u32, surface: u32, mods: u32, locked: u32, keys: [u32]) {
+    let b = std.bytes.Bytes.new()
+    put_words(mut b, [token, surface, keys.len.to_u32()*4])
+    put_words(mut b, keys)
+    packet(mut s, id, 1, b)
+    event(mut s, id, 4, [token, mods, 0, locked, 0])
+}
+
+priv fn seat_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    exact(data, 1)?
+    let id = word(data, 0)?
+    let kind: Kind = match req.op {
+        0 => .Pointer, 1 => .Keyboard,
+        2 => fail protocol_error(req.id, 0, "seat has no touch capability"),
+        _ => fail bad("invalid seat request"),
+    }
+    create(mut c, id, Object { kind, version: obj.version })?
+    if kind == .Keyboard {
+        enqueue_fd(mut c.io, -1)
+        event(mut c.io, id, 0, [1, c.key_size])
+        if obj.version >= 4 { event(mut c.io, id, 5, [0, 400]) }
+        if c.focus != 0 {
+            let token = serial(mut c)
+            enter_keyboard(mut c.io, id, token, c.focus, c.mods, c.locked, c.keys.view_of())
+        }
+    } else if c.pointer != 0 {
+        event(mut c.io, id, 0, [c.enter_serial, c.pointer, bits(c.pointer_x*256), bits(c.pointer_y*256)])
+        if obj.version >= 5 { event(mut c.io, id, 5, []) }
+    }
+}
+
+priv fn focus(mut c: Peer, target: u32) {
+    if c.focus == target { return }
+    if target == 0 { c.data.generation += 1; c.data.paste = std.bytes.Bytes.new() }
+    else if c.focus == 0 { send_selection(mut c) }
+    let token = serial(mut c)
+    for id in c.objects.keys_view() {
+        let obj = c.objects.get(id) ?? continue
+        if obj.kind != .Keyboard { continue }
+        if c.focus != 0 { event(mut c.io, id, 2, [token, c.focus]) }
+        if target != 0 { enter_keyboard(mut c.io, id, token, target, c.mods, c.locked, c.keys.view_of()) }
+    }
+    c.focus = target
+    if target == 0 { c.mods = 0; c.locked = 0; c.keys.clear() }
+}
+
+// Native key transitions must stay balanced across modifier changes, lost
+// focus and VT switches. Older clients receive two edges for each repeat.
+priv fn transition(mut c: Peer, ev: u32, down: bool, mods: u32, locked: u32, ms: u32) {
+    if c.focus == 0 || ev == 0 || ev > 127 { return }
+    let held = c.keys.contains(ev)
+    let change = c.mods != mods || c.locked != locked
+    if !held && !down && !change { return }
+    if down && !held { c.keys.push(ev) }
+    if !down && held {
+        for i in 0..c.keys.len() {
+            if c.keys[i] != ev { continue }
+            let _ = c.keys.swap_remove(i) ?? { return }
+            break
+        }
+    }
+    let release = serial(mut c)
+    let token = serial(mut c)
+    let update = serial(mut c)
+    for id in c.objects.keys_view() {
+        let obj = c.objects.get(id) ?? continue
+        if obj.kind != .Keyboard { continue }
+        if held && (!down || obj.version < 10) { event(mut c.io, id, 3, [release, ms, ev, 0]) }
+        if down {
+            let state = if held && obj.version >= 10 { 2u32 } else { 1u32 }
+            event(mut c.io, id, 3, [token, ms, ev, state])
+        }
+        if change { event(mut c.io, id, 4, [update, mods, 0, locked, 0]) }
+    }
+    c.mods = mods
+    c.locked = locked
+}
+
+pub fn Server.key_state(mut s: Server, ev: u32, down: bool, mods: u32, locked: u32) {
+    for c in mut s.peers { transition(mut c, ev, down, mods, locked, s.ms) }
+}
+
+pub fn Server.release_keys(mut s: Server) {
+    for c in mut s.peers {
+        let keys = c.keys.clone()
+        for ev in keys { transition(mut c, ev, false, 0, 0, s.ms) }
+    }
+}
+
+priv fn key(mut c: Peer, ev: u32, mods: u32, ms: u32) {
+    if c.focus == 0 || c.keys.contains(ev) { return }
+    let a = serial(mut c)
+    let b = serial(mut c)
+    let d = serial(mut c)
+    let after = serial(mut c)
+    for id in c.objects.keys_view() {
+        let obj = c.objects.get(id) ?? continue
+        if obj.kind != .Keyboard { continue }
+        if mods != c.mods || c.locked != 0 { event(mut c.io, id, 4, [a, mods, 0, 0, 0]) }
+        event(mut c.io, id, 3, [b, ms, ev, 1])
+        event(mut c.io, id, 3, [d, ms, ev, 0])
+        if mods != c.mods || c.locked != 0 { event(mut c.io, id, 4, [after, c.mods, 0, c.locked, 0]) }
+    }
+}
+
+priv fn pointer(mut c: Peer, target: u32, x: i64, y: i64, button: u32, down: bool, ms: u32) {
+    if target == 0 && c.pointer == 0 { return }
+    let token = serial(mut c)
+    let click = serial(mut c)
+    if c.pointer != target {
+        c.cursor = .None
+        c.enter_serial = token
+        c.dirty = true
+    }
+    if target == 0 { c.buttons = 0 }
+    if down && button != 0 { c.click_serial = click }
+    c.pointer_x = x
+    c.pointer_y = y
+    for id in c.objects.keys_view() {
+        let obj = c.objects.get(id) ?? continue
+        if obj.kind != .Pointer { continue }
+        if c.pointer != target && c.pointer != 0 { event(mut c.io, id, 1, [token, c.pointer]) }
+        if target != 0 {
+            if c.pointer != target { event(mut c.io, id, 0, [token, target, bits(x*256), bits(y*256)]) }
+            else { event(mut c.io, id, 2, [ms, bits(x*256), bits(y*256)]) }
+            if button != 0 { event(mut c.io, id, 3, [click, ms, button, if down { 1 } else { 0 }]) }
+        }
+        if obj.version >= 5 { event(mut c.io, id, 5, []) }
+    }
+    c.pointer = target
+}
+
+// Vertical scroll. The continuous value is 24.8 fixed point. Wheel steps
+// carry a separate 120ths value and fingers end a gesture with axis_stop.
+priv fn axis(mut io: Stream, id: u32, version: u32, ms: u32, source: u32, value: i64, steps: i64) {
+    if version >= 5 {
+        event(mut io, id, 6, [source])
+        if source == 0 && steps != 0 {
+            if version >= 8 { event(mut io, id, 9, [0, bits(steps)]) }
+            else if steps%120 == 0 { event(mut io, id, 8, [0, bits(steps/120)]) }
+        }
+        if value == 0 { event(mut io, id, 7, [ms, 0]); return }
+    }
+    if value != 0 { event(mut io, id, 4, [ms, 0, bits(value)]) }
+}
+
+pub fn Server.scroll(mut s: Server, x: i64, y: i64, source: u32, value: i64, steps: i64) {
+    if !s.visible || s.active == 0 || source > 2 || (source == 0 && value == 0) { return }
+    s.location = .Some((x, y))
+    for c in mut s.peers {
+        rehit(mut c, s.active, x, y, s.ms)
+        if c.pointer == 0 || c.drag.device != 0 { continue }
+        for id in c.objects.keys_view() {
+            let obj = c.objects.get(id) ?? continue
+            if obj.kind != .Pointer || (obj.version < 5 && value == 0) { continue }
+            axis(mut c.io, id, obj.version, s.ms, source, value, steps)
+            if obj.version >= 5 { event(mut c.io, id, 5, []) }
+        }
+    }
+}

@@ -1,0 +1,130 @@
+/// Local character selection. VT owns the endpoints, so scrolling, eviction
+/// and reflow move the selection with the text on each screen.
+namespace blood_rex
+
+@derive(Copy)
+priv struct SelectionDrag {
+    priv active: bool = false,
+    priv alternate: bool = false,
+    priv moved: bool = false,
+    priv col: u64 = 0,
+    priv row: u64 = 0,
+}
+
+priv fn selection_row(t: vt.Terminal, row: u64) -> u64 {
+    if t.is_alt_screen() { t.alt.viewport_abs_row(row) }
+    else { t.primary.viewport_abs_row(row) }
+}
+
+/// Both renderers use half-open ranges. Include both cells of a wide glyph
+/// even when the user started at the tail or stopped on the leading cell.
+priv fn selection_span(t: vt.Terminal, row: u64) -> (u64, u64) {
+    let .Some(sel) = t.selection() else { return (0, 0) }
+    let (a, b) = sel.ordered()
+    let abs = selection_row(t, row)
+    if abs < a.abs_row || abs > b.abs_row { return (0, 0) }
+    let lo = if abs == a.abs_row { std.num.min(a.col, t.cols() - 1) } else { 0u64 }
+    let hi = if abs == b.abs_row { std.num.min(b.col, t.cols() - 1) + 1 } else { t.cols() }
+    if lo > 0 && t.cell(row, lo).width() is .WideTail { lo -= 1 }
+    if hi < t.cols() && t.cell(row, hi - 1).width() is .Wide { hi += 1 }
+    (lo, hi)
+}
+
+/// Keep the foreground readable on the lavender highlight even in reverse
+/// video. Selection must never reveal concealed cells.
+priv fn selected_style(style: vt.Style, reverse: bool) -> vt.Style {
+    let attrs = style.attrs & (vt.ATTR_BOLD | vt.ATTR_ITALIC | vt.ATTR_HIDDEN | vt.ATTR_STRIKE | vt.ATTR_OVERLINE)
+    if reverse { attrs = attrs | vt.ATTR_REVERSE }
+    vt.Style { fg: vt.PackedColor.rgb(36, 26, 52), bg: vt.PackedColor.rgb(203, 180, 255),
+        attrs, underline: style.underline() }
+}
+
+priv fn selection_changed(mut p: View) {
+    p.changed = true
+    if p.term.is_alt_screen() { p.term.alt.mark_all_dirty() }
+    else { p.term.primary.mark_all_dirty() }
+}
+
+/// A focus change, modal action or pointer reset must not complete a copy.
+priv fn cancel_selection_drag(mut p: View) {
+    if !p.selection.active { return }
+    if p.selection.alternate { p.term.alt.selection = .None }
+    else { p.term.primary.selection = .None }
+    p.selection = SelectionDrag {}
+    selection_changed(mut p)
+}
+
+priv fn clear_selection(mut p: View) {
+    cancel_selection_drag(mut p)
+    if p.term.selection() is .Some(_) {
+        p.term.clear_selection()
+        selection_changed(mut p)
+    }
+}
+
+priv fn selection_mouse(mut w: Workspace, i: u64, kind: u8, button: u8, col: u64, row: u64, mods: u8) -> bool {
+    if (!w.rex && !w.embedded) || i != w.active || previewing(w) || sidebar_focused(w) { return false }
+    let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    if !wheel && button != 0 { return false }
+    let x = std.num.min(col, w.views[i].term.cols() - 1)
+    let y = std.num.min(row, w.views[i].term.rows() - 1)
+    let alternate = w.views[i].term.is_alt_screen()
+    if kind == terminal.MOUSE_PRESS {
+        if x != col || y != row { return false }
+        clear_selection(mut w.views[i])
+        let local = w.views[i].exit_code is .Some(_) || w.views[i].term.viewport_offset() != 0 ||
+            w.views[i].term.modes().mouse_tracking is .None
+        if !local && (mods & terminal.MOD_SHIFT) == 0 { return false }
+        let anchor = vt.AbsPoint.new(selection_row(w.views[i].term, y), x)
+        w.views[i].term.set_selection(vt.Selection { anchor, focus: anchor, kind: .Char })
+        w.views[i].selection = SelectionDrag { active: true, alternate, col, row }
+        selection_changed(mut w.views[i])
+        return true
+    }
+    let drag = w.views[i].selection
+    if !drag.active { return false }
+    if drag.alternate != alternate || w.views[i].term.selection() is .None {
+        cancel_selection_drag(mut w.views[i])
+        return true
+    }
+    let release = kind == terminal.MOUSE_RELEASE
+    if wheel {
+        if alternate { return true }
+        scroll_view(mut w, i, .Delta(if kind == terminal.MOUSE_SCROLL_UP { 3 } else { -3 }))
+    } else if !release && kind != terminal.MOUSE_DRAG { return true }
+    let .Some(old) = w.views[i].term.selection() else { cancel_selection_drag(mut w.views[i]); return true }
+    let focus = vt.AbsPoint.new(selection_row(w.views[i].term, y), x)
+    if drag.col != x || drag.row != y || (wheel && focus != old.focus) { w.views[i].selection.moved = true }
+    if release && !w.views[i].selection.moved {
+        // A click can focus a pane or clear the highlight. Never replace the
+        // clipboard just because output scrolled under a stationary pointer.
+        cancel_selection_drag(mut w.views[i])
+        return true
+    }
+    if focus != old.focus {
+        w.views[i].term.set_selection(vt.Selection { focus, ..old })
+        selection_changed(mut w.views[i])
+    }
+    if release {
+        w.views[i].selection = SelectionDrag {}
+        copy_selection(mut w)
+    }
+    true
+}
+
+priv fn selection_shortcut(w: Workspace, code: u32, mods: u8) -> bool {
+    if (!w.rex && !w.embedded) || (mods != terminal.MOD_SUPER && mods != KEYBOARD_META) { return false }
+    (code == 'c' || code == 'C' || code == 'v' || code == 'V') && !sidebar_focused(w) && action_available(w)
+}
+
+/// Invoked only after the palette, key sequences and Rex bindings have had
+/// first refusal. Neither a server action nor terminal output may paste.
+priv fn selection_key(mut w: Workspace, code: u32, mods: u8, kind: u8) -> bool {
+    if !selection_shortcut(w, code, mods) { return false }
+    if kind != terminal.KEY_PRESS { return true }
+    w.actions.repeat_guard = .Some(code)
+    if code == 'c' || code == 'C' { copy_selection(mut w) }
+    else if w.files.busy { file_notice(mut w, "Cancel the current transfer first") }
+    else { paste_terminal(mut w, w.files.clipboard) }
+    true
+}

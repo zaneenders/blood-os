@@ -1,0 +1,134 @@
+namespace blood_rex
+
+priv fn native_pane(mut c: Canvas, mut p: View, r: CellRect, cursor: bool) needs { Glyphs } {
+    let src = pane_source(p.term, r)
+    if p.pane_graphics.refresh_pixels || p.pane_graphics.canvas.width != src.cols*c.cw ||
+        p.pane_graphics.canvas.height != src.rows*c.ch {
+        canvas_grid(mut p.pane_graphics.canvas, p.term, c.cw, c.ch, src.cols, src.rows, 0, 0)
+        p.pane_graphics.canvas.origin_x = src.x
+        p.pane_graphics.canvas.origin_y = src.y
+        render_pixels(mut p.pane_graphics.canvas, p.term, p.pane_graphics.draws.view_of(), cursor)
+    }
+    let pane = p.pane_graphics.canvas
+    let x = (r.x + c.left)*c.cw
+    let y = (r.y + c.top)*c.ch
+    if x + pane.width > c.width || y + pane.height > c.height { return }
+    if src.cols != r.cols || src.rows != r.rows {
+        fill_rect(mut c, x, y, r.cols*c.cw, r.rows*c.ch, RAIL_BG)
+    }
+    for row in 0..pane.height {
+        c.pixels.items.copy_from_slice((y + row)*c.width + x, pane.pixels.view_of(), row*pane.width, pane.width)
+    }
+}
+
+priv fn pane_heading(mut c: Canvas, r: CellRect, title: str, active: bool, activity: Activity, phase: u64)
+    needs { Glyphs }
+{
+    let x = (r.x + c.left)*c.cw
+    let y = (r.y + c.top - 1)*c.ch
+    let ink = if active { RAIL_TEXT } else { RAIL_MUTED }
+    fill_rect(mut c, x, y, r.cols*c.cw, c.ch, if active { 0xff312b40 } else { 0xff211c2d })
+    if active { fill_rect(mut c, x, y, std.num.max(1u64, c.cw/5), c.ch, RAIL_ACTIVE) }
+    let left = if activity == .None { 1u64 } else { 3u64 }
+    if activity != .None {
+        draw_activity(mut c.pixels.view_of_mut(), c.width, x + c.cw*3/2, y + c.ch/2,
+            std.num.min(c.ch, c.cw*2), activity, phase)
+    }
+    rail_line(mut c, x + left*c.cw, y, r.cols - left - 4, title, "", ink, active)
+    let side = std.num.min(c.cw*2, c.ch*4/5)
+    let zx = x + (r.cols - 2)*c.cw - side/2
+    let zy = y + (c.ch - side)/2
+    rail_stroke(mut c, zx, zy, side, [4,10, 4,4, 10,4], ink)
+    rail_stroke(mut c, zx, zy, side, [14,4, 20,4, 20,10], ink)
+    rail_stroke(mut c, zx, zy, side, [4,14, 4,20, 10,20], ink)
+    rail_stroke(mut c, zx, zy, side, [14,20, 20,20, 20,14], ink)
+}
+
+priv fn pane_border(mut c: Canvas, border: PaneDivider) {
+    let r = border.area
+    let x = (r.x + c.left)*c.cw
+    let y = (r.y + c.top)*c.ch
+    let edge = std.num.max(1u64, c.cw/8)
+    fill_rect(mut c, x, y, r.cols*c.cw, r.rows*c.ch, RAIL_BG)
+    if border.vertical {
+        fill_rect(mut c, x, y + c.ch/2, r.cols*c.cw, edge, RAIL_EDGE)
+        if r.cols >= 6 { pill(mut c, x + (r.cols - 4)*c.cw/2, y + c.ch/2 - edge, 4*c.cw, 3*edge, 0xff5c526c) }
+    } else {
+        fill_rect(mut c, x + c.cw/2, y, edge, r.rows*c.ch, RAIL_EDGE)
+        if r.rows >= 4 { pill(mut c, x + c.cw/2 - edge, y + (r.rows - 2)*c.ch/2, 3*edge, 2*c.ch, 0xff5c526c) }
+    }
+}
+
+priv fn float_heading(mut c: Canvas, area: CellRect, title: str) needs { Glyphs } {
+    let x = (area.x + c.left)*c.cw
+    let y = (area.y + c.top)*c.ch
+    let width = area.cols*c.cw
+    fill_rect(mut c, x, y, width, c.ch, 0xff423851)
+    if area.cols < 7 { return }
+    rail_line(mut c, x+c.cw, y, area.cols - 6, title, "", RAIL_TEXT, true)
+    let right = x + width
+    let edge = std.num.max(1u64, c.cw/8)
+    fill_rect(mut c, right - 5*c.cw, y + c.ch/2, c.cw, edge, RAIL_MUTED)
+    let side = std.num.min(c.cw*2, c.ch)
+    rail_stroke(mut c, right - 2*c.cw, y + (c.ch - side)/2, side, [5,19, 19,5, 19,15, 19,5, 9,5], RAIL_MUTED)
+}
+
+priv fn native_layers(mut w: Workspace) needs { Glyphs } {
+    let layers = pane_grid(w, selected_slot(w))
+    let show_cursor = !sidebar_focused(w) && !actions_open(w) && !pane_dialog(w)
+    for layer in layers {
+        if layer.floating && layer.area.rows > 1 {
+            let title = layer_title(w, layer)
+            float_heading(mut w.graphics.canvas, layer.area, title)
+        }
+        for border in layer.borders { pane_border(mut w.graphics.canvas, border) }
+        for place in layer.panes {
+            let r = place.area
+            let .Some(i) = block_index(w, place.block) else {
+                let c = w.graphics.canvas
+                let x = (r.x + c.left)*c.cw
+                let y = (r.y + c.top)*c.ch
+                let height = r.rows*c.ch
+                let width = r.cols*c.cw
+                fill_rect(mut w.graphics.canvas, x, y, width, height, RAIL_BG)
+                let name = w.layout.labels.get_cloned(place.block) ?? "Unavailable"
+                if place.heading { pane_heading(mut w.graphics.canvas, r, name, false, .None, 0) }
+                rail_line(mut w.graphics.canvas, x, y, r.cols, "No terminal available", "", RAIL_MUTED, false)
+                continue
+            }
+            if place.heading {
+                let title = pane_name(w.views[i])
+                pane_heading(mut w.graphics.canvas, r, title, i == w.active, w.views[i].activity, w.sidebar.phase)
+            }
+            native_pane(mut w.graphics.canvas, mut w.views[i], r, i == w.active && show_cursor)
+        }
+        if layer.floating {
+            let a = layer.area
+            let x = (a.x + w.graphics.canvas.left)*w.cell_width
+            let y = (a.y + w.graphics.canvas.top)*w.cell_height
+            let width = a.cols*w.cell_width
+            let height = a.rows*w.cell_height
+            let edge = std.num.max(1u64, w.cell_width/8)
+            fill_rect(mut w.graphics.canvas, x, y, edge, height, 0xff655578)
+            fill_rect(mut w.graphics.canvas, x + width - edge, y, edge, height, 0xff655578)
+            fill_rect(mut w.graphics.canvas, x, y + height - edge, width, edge, 0xff655578)
+            let grip = std.num.min(w.cell_width, w.cell_height)
+            rail_stroke(mut w.graphics.canvas, x + width - grip, y + height - grip, grip, [4,21,21,4], RAIL_ACTIVE)
+        }
+    }
+    if w.panes.guide is .Some(r) {
+        let x = (r.x + w.graphics.canvas.left)*w.cell_width
+        let y = (r.y + w.graphics.canvas.top)*w.cell_height
+        let width = r.cols*w.cell_width
+        let height = r.rows*w.cell_height
+        let edge = std.num.max(1u64, w.cell_width/6)
+        if r.cols == 1 { fill_rect(mut w.graphics.canvas, x + width/2, y, edge, height, RAIL_ACTIVE) }
+        else if r.rows == 1 { fill_rect(mut w.graphics.canvas, x, y + height/2, width, edge, RAIL_ACTIVE) }
+        else {
+            fill_rect(mut w.graphics.canvas, x, y, edge, height, RAIL_ACTIVE)
+            fill_rect(mut w.graphics.canvas, x + width - edge, y, edge, height, RAIL_ACTIVE)
+            fill_rect(mut w.graphics.canvas, x, y, width, edge, RAIL_ACTIVE)
+            fill_rect(mut w.graphics.canvas, x, y + height - edge, width, edge, RAIL_ACTIVE)
+        }
+    }
+}

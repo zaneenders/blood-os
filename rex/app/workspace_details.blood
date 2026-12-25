@@ -1,0 +1,171 @@
+/// All entries here describe the active attachment. The only input method
+/// takes one local key name, including shortcuts intercepted by Blood.
+namespace blood_rex
+
+priv fn workspace_tools(mut items: Vec<RexCommand>, w: Workspace) {
+    let terminal_pane = w.views[w.active].creator == "com.superlogical.terminal"
+    session_tools(mut items, w)
+    items.push(RexCommand { title: if terminal_pane { "Show Terminal Info" } else { "Show Pane Info" },
+        id: "pane.info", keywords: "working directory resume modes pane block ID" })
+    items.push(RexCommand { title: "Show Connected Clients", id: "session.connections",
+        keywords: "server version attachment size owner" })
+    items.push(RexCommand { title: "Name This Client", id: "client.label",
+        prompt: "Connection label, empty to remove" })
+    if terminal_pane {
+        items.push(RexCommand { title: "Send Key to Terminal", id: "pane.send_key",
+            prompt: "One key, e.g. ctrl+b or enter", keywords: "bypass shortcut binding" })
+        items.push(RexCommand { title: "Show Listening Ports", id: "pane.ports",
+            keywords: "development servers TCP localhost" })
+    }
+}
+
+priv fn detail_row(mut items: Vec<RexCommand>, title: str, detail: str) {
+    items.push(RexCommand { kind: .Choice, id: "", title: action_label(title), detail: action_label(detail) })
+}
+
+priv fn connections(mut c: RexControl, w: Workspace, mut rows: Vec<RexCommand>)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let version = try { rpc(mut c, "server.version", "{}")? } catch {
+        RexError { rejected: true, .. } => std.json.Value.Null,
+        _ => ?,
+    }
+    if !version.is_null() {
+        let name = text_field(version, "rex_version")
+        let platform = text_field(version, "platform")
+        let api = number_field(version, "api_revision")
+        detail_row(mut rows, "Rex $name", "$platform   API $api")
+    }
+    let sid = quoted(c.session)
+    let data = rpc(mut c, "session.list_clients", "{\"session_id\":$sid}")?
+    let .Some(clients) = data.get_view("clients") else { return }
+    let owner = w.views[w.active].owner
+    for i in 0..clients.len() {
+        let .Some(client) = clients.at_view(i) else { continue }
+        let id = text_field(client, "client_id")
+        if id.is_empty() { continue }
+        let info = field(client, "info")
+        let label = text_field(info, "label")
+        let app = text_field(info, "name")
+        let title = if !label.is_empty() { label.clone() } else if !app.is_empty() { app.clone() } else { "Rex client" }
+        let tags = Vec.new<str>()
+        let platform = text_field(info, "platform")
+        if id == c.client_id { tags.push("You") }
+        if id == owner { tags.push("Size owner") }
+        if text_field(client, "connection_state") == "lost" { tags.push("Offline") }
+        if !platform.is_empty() { tags.push(platform) }
+        tags.push(session_suffix(id))
+        detail_row(mut rows, title, std.text.join(tags, "   "))
+    }
+}
+
+priv fn port_rows(data: std.json.Value, mut rows: Vec<RexCommand>) {
+    let status = text_field(data, "status")
+    if status == "unsupported" { detail_row(mut rows, "Port reporting unavailable", ""); return }
+    let partial = status != "ok" || (field(data, "truncated").as_bool() ?? false)
+    if data.get_view("ports") is .Some(ports) {
+        for i in 0..std.num.min(ports.len(), 2000u64) {
+            let .Some(row) = ports.at_view(i) else { continue }
+            if text_field(row, "protocol") != "tcp" { continue }
+            let port = number_field(row, "port")
+            let addr = text_field(row, "address")
+            if port == 0 || port > 65535 || addr.is_empty() { continue }
+            let display = if addr.contains(":") { "[$addr]" } else { addr.clone() }
+            let pid = number_field(row, "pid")
+            detail_row(mut rows, "$display:$port", if pid == 0 { "TCP" } else { "TCP   PID $pid" })
+        }
+        if ports.len() > 2000 { partial = true }
+    }
+    if partial { detail_row(mut rows, "Some ports may be missing", "Partial result") }
+    if rows.is_empty() { detail_row(mut rows, "No listening ports in this pane", "") }
+}
+
+priv fn show_details(mut c: RexControl, mut w: Workspace, cmd: str)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let menu = ActionMenu { kind: .Details, title: "Connected Clients", hint: "Filter", confirm: "Enter to close",
+        target: active_block(w) }
+    if cmd == "pane.info" {
+        menu.title = "Pane Info"
+        if w.views[w.active].creator == "com.superlogical.terminal" {
+            menu.title = "Terminal Info"
+            let info = terminal_info(mut c, menu.target)?
+            terminal_rows(info, mut menu.items)
+            if w.rows < 4 { file_notice(mut w, info_summary(info)) }
+            w.files.info = move info
+        }
+        pane_rows(mut c, w, mut menu.items)?
+    } else if cmd == "pane.ports" {
+        if w.views[w.active].creator != "com.superlogical.terminal" { fail pane_error("Choose a terminal pane") }
+        menu.title = "Listening Ports"
+        let data = terminal_rpc(mut c, menu.target, "ports", "{}")?
+        port_rows(data, mut menu.items)
+    } else { connections(mut c, w, mut menu.items)? }
+    begin_menu(mut w, move menu)
+}
+
+priv fn send_key_name(mut c: RexControl, w: Workspace, arg: str)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if w.views[w.active].exit_code is .Some(code) { fail pane_error(finished_notice(code)) }
+    let key = arg.trim()
+    if w.views[w.active].creator != "com.superlogical.terminal" || key.is_empty() || key.len() > 128 {
+        fail pane_error("Choose one key in a terminal")
+    }
+    let name = quoted(key)
+    let result = terminal_rpc(mut c, active_block(w), "input", "{\"parts\":[{\"key\":$name}]}")?
+    if number_field(result, "bytes_written") == 0 { fail pane_error("Key produced no input") }
+}
+
+// Whitelist display fields. The rest of a block description may contain
+// a large API schema, examples or program-specific launch information.
+priv fn pane_rows(mut c: RexControl, w: Workspace, mut rows: Vec<RexCommand>)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let id = active_block(w)
+    let sid = quoted(c.session)
+    let data = try { rpc(mut c, "session.describe_block", "{\"session_id\":$sid,\"block_id\":${quoted(id)}}")? } catch {
+        RexError { rejected: true, .. } => std.json.Value.Null,
+        _ => ?,
+    }
+    let block = field(data, "block")
+    let flavor = text_field(block, "flavor")
+    let owner = w.views[w.active].owner
+    detail_row(mut rows, if flavor.is_empty() { w.views[w.active].creator.clone() } else { flavor.clone() }, "Block type")
+    if !owner.is_empty() {
+        detail_row(mut rows, if owner == c.client_id { "This client" } else { session_suffix(owner) }, "Size owner")
+    }
+    detail_row(mut rows, id, "Pane")
+    detail_row(mut rows, selected_window(w), "Window")
+    let layer = text_field(block, "layer_id")
+    if !layer.is_empty() { detail_row(mut rows, layer, "Layer") }
+    detail_row(mut rows, c.session, "Session")
+}
+
+priv fn terminal_rows(info: TerminalInfo, mut items: Vec<RexCommand>) {
+    let dir = if info.cwd.is_empty() { "Unknown" } else { info.cwd.clone() }
+    detail_row(mut items, dir, "Directory")
+    if info.modes is .Some(m) {
+        let display = Vec.new<str>()
+        display.push(if m.alternate { "Alternate" } else { "Primary" })
+        if m.bracketed_paste { display.push("bracketed paste") }
+        if m.mouse { display.push("mouse") }
+        if !m.cursor_visible { display.push("hidden cursor") }
+        if m.synchronized_output { display.push("sync output") }
+        detail_row(mut items, std.text.join(display, ", "), "Screen")
+    }
+    if info.input_mode is .Some(input) {
+        let keys = if input.canonical { "Line input" } else { "Char input" }
+        let echo = if input.echo { "echo on" } else { "echo off" }
+        let signals = if input.signals { "signals on" } else { "signals off" }
+        detail_row(mut items, "$keys, $echo, $signals", "Input")
+    }
+    if info.records.is_empty() { detail_row(mut items, "No saved programs", "Resume") }
+    for i in 0..std.num.min(100u64, info.records.len()) {
+        let record = info.records[i]
+        let status = if record.trusted { "trusted" } else { "needs approval" }
+        let role = if record.chosen { "Resume" } else { "Available" }
+        detail_row(mut items, record.program, "$role, $status")
+    }
+    if info.records.len() > 100 { detail_row(mut items, "First 100 programs shown", "") }
+}

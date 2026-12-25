@@ -1,0 +1,139 @@
+/// A view is a snapshot. Window order and pane geometry may change without
+/// replacing the terminals, which are bound to stable block IDs.
+namespace blood_rex
+
+@derive(Copy, Eq)
+priv struct FractionRect {
+    priv x: f64 = 0.0, priv y: f64 = 0.0,
+    priv width: f64 = 1.0, priv height: f64 = 1.0,
+}
+
+// Preorder arena per layer. Child indices avoid recursive owning types, and
+// the server's fractional rect is kept even when zoom changes the presentation.
+priv struct RexNode {
+    priv rect: FractionRect,
+    priv block: str = "",
+    priv split: str = "",
+    priv vertical: bool = false,
+    priv ratio: f64 = 0.5,
+    priv before: u64 = 0, priv after: u64 = 0,
+}
+
+priv struct RexLayer {
+    priv id: str,
+    priv floating: bool,
+    priv minimized: bool,
+    priv bounds: FractionRect,
+    priv nodes: Vec<RexNode> = [],
+}
+
+priv struct RexWindow {
+    priv id: str, priv label: str,
+    priv focused: str, priv zoomed: str, priv tiled_zoomed: str,
+    priv layers: Vec<RexLayer> = [],
+}
+
+priv struct RexLayout {
+    priv windows: Vec<RexWindow> = [],
+    priv active: str = "",
+    priv blocks: Vec<str> = [],
+    priv focused: str = "",
+    priv owners: Map<str, str> = Map.new<str, str>(),
+    priv creators: Map<str, str> = Map.new<str, str>(),
+    priv forwarded: Set<str> = Set.new<str>(),
+    priv labels: Map<str, str> = Map.new<str, str>(),
+    priv slots: Map<str, u64> = Map.new<str, u64>(),
+}
+
+priv fn fraction_at(data: std.json.Value, i: u64, fallback: f64) -> f64 {
+    let .Some(value) = data.at_view(i) else { return fallback }
+    value.as_f64() ?? fallback
+}
+
+priv fn fraction_rect(data: std.json.Value, key: str, fallback: FractionRect) -> FractionRect {
+    let .Some(a) = data.get_view(key) else { return fallback }
+    if a.len() != 4 { return fallback }
+    FractionRect { x: fraction_at(a, 0, fallback.x), y: fraction_at(a, 1, fallback.y),
+        width: fraction_at(a, 2, fallback.width), height: fraction_at(a, 3, fallback.height) }
+}
+
+priv fn read_node(mut nodes: Vec<RexNode>, data: std.json.Value, bounds: FractionRect, depth: u64) -> u64 {
+    let index = nodes.len()
+    let rect = fraction_rect(data, "rect", bounds)
+    nodes.push(RexNode { rect, block: text_field(data, "block_id") })
+    if depth >= 128 { return index }
+    let .Some(split) = data.get_view("split") else { return index }
+    let .Some(left) = split.get_view("before") else { return index }
+    let .Some(right) = split.get_view("after") else { return index }
+    let ratio = field(split, "ratio").as_f64() ?? 0.5
+    let before = read_node(mut nodes, left, rect, depth + 1)
+    let after = read_node(mut nodes, right, rect, depth + 1)
+    nodes[index] = RexNode { rect, split: text_field(split, "split_id"), before, after,
+        vertical: text_field(split, "direction") == "vertical",
+        ratio: if ratio > 0.0 && ratio < 1.0 { ratio } else { 0.5 } }
+    index
+}
+
+priv fn layout_label(data: std.json.Value) -> str {
+    let label = text_field(data, "label")
+    if label.trim().is_empty() { "" } else { session_label(label, true) }
+}
+
+priv fn read_layer(data: std.json.Value, mut layout: RexLayout, slot: u64) -> RexLayer {
+    let kind = text_field(data, "kind")
+    let floating = !kind.is_empty() && kind != "tiled"
+    let bounds = fraction_rect(data, "bounds", FractionRect {})
+    let layer = RexLayer { id: text_field(data, "layer_id"), floating, bounds,
+        minimized: floating && text_field(data, "state") == "minimized" }
+    if data.get_view("layout") is .Some(tree) && !tree.is_null() {
+        let _ = read_node(mut layer.nodes, tree, bounds, 0)
+    }
+    let .Some(blocks) = data.get_view("blocks") else { return layer }
+    let legacy = layer.nodes.is_empty()
+    let available = Map.new<str, bool>()
+    for i in 0..blocks.len() {
+        let .Some(block) = blocks.at_view(i) else { continue }
+        let id = text_field(block, "block_id")
+        if id.is_empty() { continue }
+        if legacy { layer.nodes.push(RexNode { block: id.clone(), rect: bounds }) }
+        let label = layout_label(block)
+        if !label.is_empty() && label != "shell" { layout.labels.insert(id.clone(), label) }
+        if !field(block, "availability").is_null() { continue }
+        if text_field(block, "creator_name") == "com.superlogical.terminal" || terminal_ui(block) {
+            if !text_field(block, "host").is_empty() { let _ = layout.forwarded.insert(id.clone()) }
+            layout.owners.insert(id.clone(), text_field(block, "owner"))
+            layout.creators.insert(id.clone(), text_field(block, "creator_name"))
+            available.insert(id.clone(), true)
+        }
+    }
+    // Keep unsupported leaves in the tree, but never request their data plane.
+    // Use layout order, not the (independently ordered) block inventory.
+    for node in layer.nodes {
+        if node.block.is_empty() || layout.slots.get_cloned(node.block) is .Some(_) { continue }
+        layout.slots.insert(node.block.clone(), slot)
+        if available.get_cloned(node.block) ?? false { layout.blocks.push(node.block.clone()) }
+    }
+    layer
+}
+
+priv fn rex_layout(view_data: std.json.Value) -> RexLayout {
+    let layout = RexLayout { active: text_field(view_data, "active_window_id") }
+    let .Some(windows) = view_data.get_view("windows") else { return layout }
+    for i in 0..windows.len() {
+        let .Some(win) = windows.at_view(i) else { continue }
+        let window = RexWindow { id: text_field(win, "window_id"), label: layout_label(win),
+            focused: text_field(win, "focused_block_id"), zoomed: text_field(win, "zoomed_block_id"),
+            tiled_zoomed: text_field(win, "tiled_zoomed_block_id") }
+        if win.get_view("layers") is .Some(layers) {
+            for j in 0..layers.len() {
+                let .Some(layer) = layers.at_view(j) else { continue }
+                window.layers.push(read_layer(layer, mut layout, i + 1))
+            }
+        }
+        if window.id == layout.active && layout.blocks.contains(window.focused) {
+            layout.focused = window.focused.clone()
+        }
+        layout.windows.push(move window)
+    }
+    layout
+}

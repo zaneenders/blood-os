@@ -1,0 +1,155 @@
+namespace desktop
+
+priv fn wait_display_exit(mut job: pty.Pty, expected: u32)
+    needs { std.os.Libc, std.sys.SleepSys, pty.PtySys, std.test.Asserts } fails { std.sys.IoError }
+{
+    let limit = std.perf.now_ns() + 6_000_000_000
+    let buf = std.bytes.Bytes.new()
+    while job.try_wait() is .None && std.perf.now_ns() < limit {
+        if job.is_eof() { let _ = std.sys.SleepSys.usleep(1000); continue }
+        buf.clear()
+        let _ = try { job.read_within(mut buf, std.time.millis(100))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 0u64,
+            _ => ?,
+        }
+    }
+    assert job.try_wait() == .Some(pty.ExitStatus.Exited(expected))
+}
+
+priv fn wait_page_pixel(mut job: pty.Pty, mut screen: vt.Terminal, rgba: u32)
+    needs { std.os.Libc, pty.PtySys } fails { std.sys.IoError, image.Error }
+{
+    let deadline = std.perf.now_ns() + 15_000_000_000
+    let buf = std.bytes.Bytes.new()
+    while std.perf.now_ns() < deadline {
+        buf.clear()
+        let n = try { job.read_within(mut buf, std.time.millis(200))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 { break }
+        screen.feed(buf.view_of())
+        if screen.kitty_has_pending() || screen.kitty_image_count() != 1 { continue }
+        if screen.sink.kitty.images[0].root is .Png { bytes, .. } {
+            let frame = image.png_decode(bytes.view_of(), image.Caps {}, .Libpng)?
+            let w = frame.w.to_u64()
+            let i = (frame.h.to_u64()/2*w+w/2)*4
+            if std.bytes.load_u32_be(frame.pixels.view_of(), i) == rgba { return }
+        }
+    }
+    fail std.sys.io(.TimedOut, "Waiting for the expected color on the nested desktop")
+}
+
+test "default Rex desktop serves new shells and plain Ladybird on the same live display" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        let root = std.sys.Fs.resolve(".")?
+        let temp = std.test.TempDir.new_in("/tmp", "display-rex")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let user = std.sys.Env.var("HOME") ?? ""
+        std.sys.Fs.make_dir_all("$home/rex")?
+        let server = private_server(home, "$home/rex/server.sock")?
+        defer stop_server(move server)
+        std.sys.Fs.symlink("$root/bin/blood-os", "$home/blood-os")?
+        let env: Vec<(str, str)> = [
+            ("HOME", home.clone()), ("XDG_RUNTIME_DIR", home.clone()), ("LANG", "C.UTF-8"),
+            ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("TERM", "xterm-kitty"),
+            ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ("WAYLAND_DISPLAY", "stale"), ("WAYLAND_SOCKET", "12345"),
+            ("XKB_CONFIG_ROOT", "$home/retired-keymap"),
+        ]
+        let job = pty.Pty.spawn("$root/bin/blood-os", ["--nested"],
+            pty.SpawnOptions { env: .Clear(move env), cwd: home.clone(), size: pty.WinSize.new(32, 100) })?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        let screen = vt.Terminal.new(32, 100)
+        let _ = read_frame(mut job, mut screen, 0)?
+        let socket = "$home/blood-${job.process_id().raw()}"
+        job.write_all("web\r./blood-os --wayland-info > globals && touch connected\r")?
+        wait_nested_marker(mut job, mut screen, "$home/connected")?
+        let globals = std.sys.Fs.read_text("$home/globals")?
+        assert globals.starts_with("Wayland display $socket\n") && globals.contains("xdg_wm_base v")
+        // Switch and create in one input batch. A second shell must get the
+        // second display and the original one must keep its environment.
+        job.write_all("export SPACE_NAME=first\r\x1b[50;9u\x1b[110;9u")?
+        job.write_all("echo other-$$SPACE_NAME > second && ./blood-os --wayland-info > display2 && touch ready2\r")?
+        wait_nested_marker(mut job, mut screen, "$home/ready2")?
+        assert std.sys.Fs.read_text("$home/second")? == "other-\n"
+        assert std.sys.Fs.read_text("$home/display2")?.starts_with("Wayland display $socket-2\n")
+        job.write_all("\x1b[49;9uecho $$SPACE_NAME > first && touch ready1\r")?
+        wait_nested_marker(mut job, mut screen, "$home/ready1")?
+        assert std.sys.Fs.read_text("$home/first")? == "first\n"
+        if std.sys.Env.var("BLOOD_TEST_LADYBIRD") == .Some("1") {
+            // Keep the real launcher's AppImage available in the disposable HOME.
+            // Do not add any browser flags, QT variables or launch wrappers.
+            if std.sys.Fs.exists("$user/.local/opt/ladybird/Ladybird.AppImage")? {
+                std.sys.Fs.make_dir_all("$home/.local/opt")?
+                std.sys.Fs.symlink("$user/.local/opt/ladybird", "$home/.local/opt/ladybird")?
+            }
+            std.sys.write_text("$home/page.html", "<!doctype html><title>Plain Ladybird</title><body style='background:#207bc4'><script>document.onkeydown=e=>{if(e.key==='x')document.body.style.background='#23b47e'}</script>")?
+            job.write_all("ladybird file://$home/page.html && ./blood-os --wayland-info > after && touch closed\r")?
+            wait_page_pixel(mut job, mut screen, 0x207bc4ff)?
+            job.write_all(b"x")?
+            wait_page_pixel(mut job, mut screen, 0x23b47eff)?
+            job.write_all(b"\x11")?
+            wait_nested_marker(mut job, mut screen, "$home/closed")?
+            assert std.sys.Fs.read_text("$home/after")? == globals
+        }
+        job.write_all(b"\x1b[24~")?
+        wait_display_exit(mut job, 0)?
+        assert !std.sys.Fs.exists(socket)?
+        assert !std.sys.Fs.exists("$socket-2")?
+    }
+}
+
+test "nested exec gives a standard client its own display and closes it on exit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        let root = std.sys.Fs.resolve(".")?
+        let temp = std.test.TempDir.new_in("/tmp", "way-exec")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let user = std.sys.Env.var("HOME") ?? ""
+        let env: Vec<(str, str)> = [
+            ("HOME", home.clone()), ("XDG_RUNTIME_DIR", home.clone()), ("TERM", "xterm-kitty"), ("LANG", "C.UTF-8"),
+            ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ("PATH", "$root/bin:/usr/bin"), ("WAYLAND_DISPLAY", "stale"), ("WAYLAND_SOCKET", "12345"),
+        ]
+        let job = pty.Pty.spawn("$root/bin/blood-os", ["--nested", "--exec", "blood-os", "--wayland-info"],
+            pty.SpawnOptions { env: .Clear(move env), cwd: home.clone(), size: pty.WinSize.new(32, 100) })?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        wait_display_exit(mut job, 0)?
+        assert !std.sys.Fs.exists("$home/blood-${job.process_id().raw()}")?
+    }
+}
+
+test "automatic Wayland keeps the shell usable on runtime failure and explicit modes honor the request" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        let root = std.sys.Fs.resolve(".")?
+        let user = std.sys.Env.var("HOME") ?? ""
+        for mode in ["auto", "--no-wayland", "--wayland"] {
+            let temp = std.test.TempDir.new_in("/tmp", "way-option")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let home = temp.path()
+            let runtime = if mode == "--no-wayland" { home.clone() } else { "relative" }
+            let args: Vec<str> = ["--nested"]
+            if mode != "auto" { args.push(mode.clone()) }
+            args.push("--standalone")
+            let env: Vec<(str, str)> = [
+                ("HOME", home.clone()), ("XDG_RUNTIME_DIR", runtime), ("TERM", "xterm-kitty"), ("LANG", "C.UTF-8"),
+                ("PATH", "/usr/bin"), ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ]
+            let job = pty.Pty.spawn("$root/bin/blood-os", args, pty.SpawnOptions {
+                cwd: home.clone(), env: .Clear(move env), size: pty.WinSize.new(32, 100),
+            })?
+            defer { let _ = pty.Pty.kill_and_close(move job) }
+            if mode == "--wayland" { wait_display_exit(mut job, 1)?; continue }
+            let screen = vt.Terminal.new(32, 100)
+            let _ = read_frame(mut job, mut screen, 0)?
+            job.write_all("echo \"[$$WAYLAND_DISPLAY]\" > display && touch ready\r")?
+            wait_nested_marker(mut job, mut screen, "$home/ready")?
+            assert std.sys.Fs.read_text("$home/display")? == "[]\n"
+            assert !std.sys.Fs.exists("$home/blood-${job.process_id().raw()}")?
+            job.write_all(b"\x1b[24~")?
+            wait_display_exit(mut job, 0)?
+        }
+    }
+}

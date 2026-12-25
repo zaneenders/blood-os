@@ -1,0 +1,12 @@
+Package {
+    name: "vtinput"
+    src: "."
+    ffi: Ffi {
+        symbols: [
+            "tcgetpgrp", "getpgrp", "tcgetattr", "tcsetattr", "ioctl", "sigprocmask",
+            "sigtimedwait", "sigfillset", "sigaction", "pipe2", "close", "fork", "setpgid",
+            "waitpid", "_exit", "sd_journal_print"
+        ]
+        linux: Link { libs: ["systemd"] }
+    }
+}

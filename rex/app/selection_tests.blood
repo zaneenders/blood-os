@@ -1,0 +1,173 @@
+namespace blood_rex
+
+priv fn select_at(mut w: Workspace, kind: u8, x: u64, y: u64, mods: u8 = 0) {
+    mouse_at(mut w, kind, 0, x, y, mods, 0, 0)
+}
+
+test "left drag copies graphemes with both halves of wide characters and ordinary clicks leave the clipboard alone" {
+    let w = action_workspace()
+    w.views[0].term.feed_str("A猫éB")
+    w.files.clipboard = "previous"
+    select_at(mut w, terminal.MOUSE_PRESS, 3, 0)
+    select_at(mut w, terminal.MOUSE_DRAG, 2, 0)
+    assert selection_span(w.views[0].term, 0) == (1u64, 4u64)
+    assert w.files.clipboard == "previous"
+    select_at(mut w, terminal.MOUSE_RELEASE, 2, 0)
+    assert w.files.clipboard == "猫é" && w.views[0].tx.is_empty()
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 1, 0)
+    assert w.files.clipboard == "A猫" && selection_span(w.views[0].term, 0) == (0u64, 3u64)
+    w.files.clipboard = ""
+    handle_key(mut w, 'c', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.files.clipboard == "A猫" && w.views[0].tx.is_empty()
+    select_at(mut w, terminal.MOUSE_PRESS, 4, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 4, 0)
+    assert w.views[0].term.selection() is .None && w.files.clipboard == "A猫"
+    handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_REPEAT, .None)
+    handle_key(mut w, 'v', 0, terminal.KEY_REPEAT, .None)
+    handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_RELEASE, .None)
+    assert (w.views[0].tx.to_str() ?? "") == "A猫"
+}
+
+test "mouse reporting wins except for Shift selection and Ctrl-click links" {
+    let w = action_workspace()
+    w.views[0].term.feed_str("\x1b[?1049h\x1b[H\x1b[?1002h\x1b[?1006h\x1b]8;;https://example.test/\x07link\x1b]8;;\x07")
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut w, terminal.MOUSE_DRAG, 3, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 3, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<0;1;1M\x1b[<32;4;1M\x1b[<0;4;1m"
+    w.views[0].tx.clear()
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0, terminal.MOD_SHIFT)
+    select_at(mut w, terminal.MOUSE_DRAG, 2, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 3, 0)
+    assert w.files.clipboard == "link" && w.views[0].tx.is_empty()
+    select_at(mut w, terminal.MOUSE_PRESS, 1, 0, terminal.MOD_CTRL)
+    select_at(mut w, terminal.MOUSE_RELEASE, 1, 0)
+    assert w.files.clipboard == "https://example.test/" && w.views[0].term.selection() is .None
+    assert w.views[0].tx.is_empty()
+}
+
+test "selection follows absolute scrollback rows while dragging and enforces bracketed paste" {
+    let w = Workspace { rex: true, bar: false, rows: 4, cols: 12 }
+    add_view(mut w, 1)
+    w.views[0].term.feed_str("aa\r\nbb\r\ncc\r\ndd\r\nee\r\nff")
+    select_at(mut w, terminal.MOUSE_PRESS, 1, 1)
+    select_at(mut w, terminal.MOUSE_SCROLL_UP, 0, 0)
+    assert w.views[0].term.viewport_offset() == 2
+    assert selection_span(w.views[0].term, 3) == (0u64, 2u64)
+    select_at(mut w, terminal.MOUSE_RELEASE, 0, 0)
+    assert w.files.clipboard == "aa\nbb\ncc\ndd"
+    handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.views[0].tx.is_empty() && w.notice.contains("bracketed")
+    w.views[0].term.feed_str("\x1b[?2004h")
+    handle_key(mut w, 'v', KEYBOARD_META, terminal.KEY_PRESS, .None)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[200~aa\nbb\ncc\ndd\x1b[201~"
+    assert w.views[0].term.viewport_offset() == 0 && w.views[0].term.selection() is .None
+}
+
+test "wrapped rows copy without hard breaks and text and pixel renderers highlight the selection through trailing blanks" {
+    let w = Workspace { rex: true, bar: false, rows: 4, cols: 6 }
+    add_view(mut w, 1)
+    w.views[0].term.feed_str("\x1b[2;7mabcdefghi\x1b[0m")
+    select_at(mut w, terminal.MOUSE_PRESS, 2, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 4, 1)
+    assert w.files.clipboard == "cdefghi"
+    let out = std.bytes.Bytes.new()
+    paint(mut w, mut out, 1)
+    let host = vt.Terminal.new(4, 6)
+    host.feed(out.view_of())
+    let color = vt.Color.Rgb { r: 203, g: 180, b: 255 }
+    assert host.style_at(0, 2).bg() == color && !host.style_at(0, 2).has_attr(vt.ATTR_REVERSE)
+    assert host.style_at(1, 4).bg() == color && host.style_at(1, 5).bg() != color
+    let canvas = Canvas {}
+    canvas_size(mut canvas, w.views[0].term, 1, 1, 4)
+    draw_background(mut canvas, w.views[0].term, 0, 0, true)
+    assert canvas.pixels[2] == 0xffcbb4ff && canvas.pixels[10] == 0xffcbb4ff && canvas.pixels[11] != 0xffcbb4ff
+    handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+    assert w.views[0].term.selection() is .None
+    paint(mut w, mut out, 2)
+    host.feed(out.view_of())
+    assert host.style_at(1, 4).bg() != color
+}
+
+test "a clipped pane copies visible columns only and holds selection during a drag over another terminal" {
+    let w = pane_fixture()?
+    fixture_sizes(mut w)
+    w.views[0].term.resize(34, 64)
+    w.views[0].term.feed_str("hideAB\r\nomitCD\x1b[2;64H")
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 1)
+    select_at(mut w, terminal.MOUSE_DRAG, 1, 2)
+    select_at(mut w, terminal.MOUSE_RELEASE, 75, 2)
+    assert w.active == 0 && w.files.clipboard == "AB\nCD"
+    assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+    assert w.views[1].term.selection() is .None
+    w.views[0].term.feed_str("\x1b[1;4H猫OK\x1b[2;64H")
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 1)
+    select_at(mut w, terminal.MOUSE_RELEASE, 2, 1)
+    assert w.files.clipboard == "OK"
+}
+
+test "changing windows, mouse leave, screen changes and hidden text never publish an accidental selection" {
+    let w = pair()
+    w.rex = true
+    w.files.clipboard = "keep"
+    w.views[0].term.feed_str("visible\x1b[8mhidden\x1b[0m")
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut w, terminal.MOUSE_DRAG, 4, 0)
+    choose(mut w, 2)
+    select_at(mut w, terminal.MOUSE_RELEASE, 4, 0)
+    assert w.views[0].term.selection() is .None && w.views[1].tx.is_empty()
+    choose(mut w, 1)
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut w, terminal.MOUSE_LEAVE, 3, 0)
+    assert !w.views[0].selection.active && w.files.clipboard == "keep"
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    w.views[0].term.feed_str("\x1b[?1049h")
+    select_at(mut w, terminal.MOUSE_RELEASE, 3, 0)
+    w.views[0].term.feed_str("\x1b[?1049l")
+    assert w.views[0].term.selection() is .None && w.files.clipboard == "keep"
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 10, 0)
+    assert w.files.clipboard == "keep" && w.notice.contains("hidden")
+    w.files.busy = true
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 5, 0)
+    assert w.files.clipboard == "keep" && w.notice.contains("transfer")
+}
+
+test "the desktop clipboard publishes deliberate copies and respects bracketed paste" {
+    let c = Client.new(80, 24, 9, 18)
+    c.state.views[0].term.feed_str("Hi猫\x1b]52;c;dW50cnVzdGVk\x07")
+    assert c.take_copy().is_none()
+    c.receive_copy(1, "old")
+    select_at(mut c.state, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut c.state, terminal.MOUSE_RELEASE, 2, 0)
+    c.receive_copy(2, "stale")
+    assert c.take_copy() == .Some("Hi猫") && c.take_copy().is_none()
+    c.receive_copy(3, "first\nsecond")
+    c.key('v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.take_input().is_empty()
+    c.key('v', terminal.MOD_SUPER, terminal.KEY_RELEASE, .None)
+    c.state.views[0].term.feed_str("\x1b[?2004h")
+    c.key('v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.take_input().to_str()? == "\x1b[200~first\nsecond\x1b[201~"
+    c.key('v', terminal.MOD_SUPER, terminal.KEY_RELEASE, .None)
+    c.receive_copy(4, "unsafe\x1b[201~")
+    c.key('v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert c.take_input().is_empty()
+}
+
+test "Rex bindings and the command palette take priority over local clipboard shortcuts" {
+    let w = action_workspace()
+    w.files.clipboard = "private"
+    assert owns_shortcut(w, 'c', terminal.MOD_SUPER) && owns_shortcut(w, 'v', terminal.MOD_SUPER)
+    w.actions.keys = parse_keymap(std.json.Value.parse(r#"{"bindings":[{"keys":["cmd+v"],"action":"client.palette"}]}"#)?)
+    handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert actions_open(w) && w.views[0].tx.is_empty()
+    handle_key(mut w, 'v', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.views[0].tx.is_empty() && w.files.clipboard == "private"
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'c', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    assert std.bytes.eq(w.views[0].tx.view_of(), b"\x03")
+}

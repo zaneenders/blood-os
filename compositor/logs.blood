@@ -1,0 +1,124 @@
+/// Read only this user's desktop events and crash metadata. In particular
+/// do not fetch journal MESSAGE, command lines, stack traces or core images.
+namespace desktop
+
+priv fn log_field(record: std.json.Value, key: str) -> str {
+    let .Some(value) = record.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn crash_program(record: std.json.Value) -> str {
+    let name = log_field(record, "COREDUMP_COMM")
+    if name == "AppRun" {
+        let exe = std.text.lower(log_field(record, "COREDUMP_EXE"))
+        return if exe.ends_with("/bin/ladybird") { "Ladybird" } else { "" }
+    }
+    if name == "blood-os" || name == "blood-rex" || name == "rex" || name == "ladybird" || name == "Ladybird" {
+        return name
+    }
+    if !name.starts_with("ladybird-") || name.len() > 15 { return "" }
+    for cp in name.chars() { if cp != '-' && (cp < 'a' || cp > 'z') { return "" } }
+    name
+}
+
+priv fn crash_signal(number: u64) -> str {
+    match number {
+        4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT", 7 => "SIGBUS", 8 => "SIGFPE",
+        9 => "SIGKILL", 11 => "SIGSEGV", 31 => "SIGSYS", _ => "signal $number",
+    }
+}
+
+priv fn log_line(record: std.json.Value, zone: Option<time.TimeZone>) -> str needs { WallClock } {
+    let micros = std.num.parse_i64(log_field(record, "__REALTIME_TIMESTAMP")) ?? return ""
+    if micros <= 0 { return "" }
+    let time = timestamp_at(c"%Y-%m-%d %H:%M:%S", micros/1_000_000, zone)
+    let event = log_field(record, "BLOOD_OS_EVENT")
+    if !event.is_empty() {
+        if !event.starts_with("space=") || event.len() > 256 { return "" }
+        for cp in event.chars() {
+            if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') { continue }
+            if cp != ' ' && cp != '=' && cp != '-' && cp != '_' { return "" }
+        }
+        let pid = std.num.parse_u64(log_field(record, "_PID")) ?? return ""
+        return "$time  blood-os[$pid] $event"
+    }
+    let program = crash_program(record)
+    if program.is_empty() { return "" }
+    let pid = std.num.parse_u64(log_field(record, "COREDUMP_PID")) ?? return ""
+    let signal = std.num.parse_u64(log_field(record, "COREDUMP_SIGNAL")) ?? return ""
+    "$time  $program[$pid] crashed ${crash_signal(signal)}"
+}
+
+@derive(Copy, Eq)
+priv enum LogGroup { Desktop, Crashes, Marks }
+
+// Apply the bounds independently. A long run of busy frames should never
+// push every crash or every user marker out of the summary.
+priv fn journal_args(uid: u32, group: LogGroup) -> Vec<str> {
+    let count = match group { .Desktop => "100", .Crashes => "30", .Marks => "10" }
+    let args: Vec<str> = ["--no-pager", "--quiet", "-n", count, "-o", "json"]
+    if group != .Crashes {
+        args.push("--output-fields=_PID,BLOOD_OS_EVENT")
+        args.push("_UID=$uid")
+        args.push("SYSLOG_IDENTIFIER=blood-os")
+        if group == .Marks { args.push("BLOOD_OS_MARK=1") }
+        return move args
+    }
+    args.push("--output-fields=COREDUMP_PID,COREDUMP_COMM,COREDUMP_EXE,COREDUMP_SIGNAL")
+    args.push("MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1")
+    args.push("COREDUMP_UID=$uid")
+    for name in ["blood-os", "blood-rex", "rex", "AppRun", "Ladybird", "ladybird", "ladybird-hub",
+        "ladybird-render", "ladybird-gpu", "ladybird-net", "ladybird-image", "ladybird-webrtc",
+        "ladybird-camera", "ladybird-media", "ladybird-audio"] {
+        args.push("COREDUMP_COMM=$name")
+    }
+    move args
+}
+
+priv struct LogEntry { priv time: i64, priv line: str }
+priv struct History {
+    priv entries: Vec<LogEntry> = [],
+    priv cursors: Set<str> = Set.new<str>(),
+}
+
+priv fn collect_logs(mut history: History, rows: str, zone: Option<time.TimeZone>) needs { WallClock } {
+    for row in rows.lines() {
+        let data = std.json.Value.parse(row) ?? continue
+        let cursor = log_field(data, "__CURSOR")
+        if !cursor.is_empty() && history.cursors.contains(cursor) { continue }
+        let line = log_line(data, zone)
+        if line.is_empty() { continue }
+        if !cursor.is_empty() { history.cursors.insert(cursor) }
+        let time = std.num.parse_i64(log_field(data, "__REALTIME_TIMESTAMP")) ?? continue
+        history.entries.push(LogEntry { time, line })
+    }
+    // Sort by journal time, even across a local daylight saving transition.
+    history.entries.sort_by(|a: LogEntry, b: LogEntry| -> std.Ordering { a.time.cmp(b.time) })
+}
+
+priv fn show_logs() -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, WallClock } fails { std.sys.IoError }
+{
+    let uid = std.os.current_euid() ?? return 1
+    let status = DesktopStatus {}
+    load_zones(mut status, zone_directory())
+    let history = History {}
+    let complete = true
+    for group in [LogGroup.Desktop, LogGroup.Crashes, LogGroup.Marks] {
+        let cmd = std.sys.command("journalctl")
+        cmd.args = journal_args(uid, group)
+        cmd.timeout_ns = 8_000_000_000
+        let result = std.sys.Process.run_status(cmd) ?? { complete = false; continue }
+        if !(result.status is .Code { code: 0 }) { complete = false; continue }
+        collect_logs(mut history, result.stdout, status.zone)
+    }
+    let zone = if status.zone_name.is_empty() { "system default" } else { status.zone_name.clone() }
+    std.sys.Stdio.write_out("Recent desktop events and crashes  ($zone)\n")?
+    for entry in history.entries { std.sys.Stdio.write_out("${entry.line}\n")? }
+    if !complete {
+        std.sys.Stdio.eprintln("Could not read all desktop logs from the local journal.")
+        return 1
+    }
+    if history.entries.is_empty() { std.sys.Stdio.write_out("No matching events visible in the local journal.\n")? }
+    0
+}

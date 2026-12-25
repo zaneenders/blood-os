@@ -1,0 +1,218 @@
+/// The status menus use the launcher's focus, input, scroll and dismissal
+/// rules. Keep an address with each row so a refresh cannot retarget a click.
+namespace desktop
+
+priv fn control_title(control: Control) -> str {
+    match control { .Wifi => "Wi-Fi", .Bluetooth => "Bluetooth", .Battery => "Battery", .None => "" }
+}
+
+priv fn battery_line(b: Battery) -> str {
+    if b.full { return if b.plugged { "Fully charged  ·  Power adapter" } else { "Fully charged" } }
+    let status = if b.charging { "Charging" } else if b.plugged { "Plugged in" } else { "On battery" }
+    if b.minutes == 0 { return status }
+    let h = b.minutes/60
+    let m = b.minutes%60
+    let time = if h == 0 { "${m}m" } else if m == 0 { "${h}h" } else { "${h}h ${m}m" }
+    if b.charging { "$status  ·  $time to full" } else { "$status  ·  $time left" }
+}
+
+priv fn control_detail(w: Workspace) -> str {
+    let r = w.status.radios
+    let kind = w.launcher.control
+    if kind == .Battery {
+        if w.status.battery is .Some(b) { return battery_line(b) }
+        return "No system battery detected"
+    }
+    if !r.code.is_empty() && kind == .Bluetooth { return "Matching code on both devices?" }
+    if w.launcher.confirm != .Idle { return w.launcher.subject.clone() }
+    if r.notice_for == kind && !r.notice.is_empty() { return r.notice.clone() }
+    if kind == .Wifi {
+        if !r.wifi.known { return if r.wifi_due == 0 { "Checking Wi-Fi…" } else { "NetworkManager unavailable" } }
+        if r.wifi.blocked { return "Wi-Fi blocked by hardware" }
+        if !r.wifi.powered { return "Wi-Fi is off" }
+        for ap in r.wifi.networks {
+            if ap.active {
+                let state = if r.wifi.connectivity == "portal" { "Sign in" }
+                    else if r.wifi.connectivity == "limited" || r.wifi.connectivity == "none" { "Limited" }
+                    else { "Connected" }
+                return "$state  ·  ${ap.name}"
+            }
+        }
+        return "Choose a network"
+    }
+    if !r.blue.known { return if r.blue_due == 0 { "Checking Bluetooth…" } else { "Bluetooth unavailable" } }
+    if !r.blue.powered { return "Bluetooth is off" }
+    if r.blue.scanning { return "Searching for nearby devices…" }
+    let n = 0u64
+    for d in r.blue.devices { if d.connected { n += 1 } }
+    if n == 0 { "No devices connected" } else if n == 1 { "1 device connected" } else { "$n devices connected" }
+}
+
+priv fn battery_items(b: Battery) -> Vec<LaunchItem> {
+    let source = if b.charging || b.plugged { "Power adapter" } else { "Battery" }
+    let items: Vec<LaunchItem> = [LaunchItem { action: .Info, name: "Power source", detail: source }]
+    if b.milliwatts > 0 {
+        let n = (b.milliwatts+50)/100
+        items.push(LaunchItem { action: .Info, name: if b.charging { "Charging at" } else { "Power draw" }, detail: "${n/10}.${n%10} W" })
+    }
+    if b.capacity > 0 { items.push(LaunchItem { action: .Info, name: "Full charge vs. design", detail: "${b.capacity}%" }) }
+    if b.cycles is .Some(n) { items.push(LaunchItem { action: .Info, name: "Charge cycles", detail: "$n" }) }
+    items
+}
+
+priv fn confirm_action(op: RadioOp) -> str {
+    match op {
+        .WifiOff => "Turn off Wi-Fi", .BlueOff => "Turn off Bluetooth",
+        .Pair => "Pair device", .Join => "Join network", .Disconnect => "Disconnect", _ => "Confirm",
+    }
+}
+
+priv fn control_items(w: Workspace) -> Vec<LaunchItem> {
+    let r = w.status.radios
+    let panel = w.launcher
+    if panel.control == .Battery {
+        if w.status.battery is .Some(b) { return battery_items(b) }
+        return []
+    }
+    if !r.code.is_empty() && panel.control == .Bluetooth {
+        return [LaunchItem { action: .Confirm, name: "Codes match", detail: "Pair" },
+            LaunchItem { action: .Cancel, name: "Cancel" }]
+    }
+    if panel.confirm != .Idle {
+        return [LaunchItem { action: .Confirm, name: confirm_action(panel.confirm), detail: "Enter" },
+            LaunchItem { action: .Cancel, name: "Cancel", detail: "Esc" }]
+    }
+    let items = Vec.new<LaunchItem>()
+    if panel.control == .Wifi && r.wifi.known && !r.wifi.blocked {
+        let on = r.wifi.powered
+        items.push(LaunchItem { action: .Radio(if on { .WifiOff } else { .WifiOn }), name: "Wi-Fi" })
+        if on {
+            for ap in r.wifi.networks {
+                let security = if ap.security.is_empty() { "Open" } else if ap.security.contains("802.1X") { "Enterprise" }
+                    else if ap.security.contains("WPA3") { "WPA3" } else if ap.security.contains("WPA2") { "WPA2" } else { "Secure" }
+                let info = if ap.active { "Connected" } else { security }
+                items.push(LaunchItem { action: if ap.active { .Info } else { .Radio(.Join) },
+                    name: ap.name.clone(), terms: ap.id.clone(), detail: "$info  ${ap.signal}%" })
+            }
+            items.push(LaunchItem { action: .Radio(.WifiScan), name: "Scan for networks", detail: "Refresh" })
+        }
+    } else if panel.control == .Bluetooth && r.blue.known {
+        let on = r.blue.powered
+        items.push(LaunchItem { action: .Radio(if on { .BlueOff } else { .BlueOn }), name: "Bluetooth" })
+        if on {
+            for dev in r.blue.devices {
+                let op = if dev.connected { RadioOp.Disconnect } else if dev.paired { RadioOp.Connect } else { RadioOp.Pair }
+                let detail = if dev.connected { "Connected" } else if dev.paired { "Connect" } else { "Pair" }
+                if dev.connected && dev.battery is .Some(n) { detail.push("  $n%") }
+                items.push(LaunchItem { action: .Radio(op), name: dev.name.clone(), terms: dev.id.clone(), detail })
+            }
+            items.push(LaunchItem { action: .Radio(.BlueScan), name: "Find devices", detail: "Scan" })
+        }
+    }
+    if items.is_empty() { items.push(LaunchItem { action: .Radio(.Idle), name: "Check again" }) }
+    items
+}
+
+priv fn refresh_controls(mut w: Workspace) {
+    if w.launcher.control == .None { return }
+    let next = control_items(w)
+    let selected = 0u64
+    if w.launcher.selected < w.launcher.items.len() {
+        let old = w.launcher.items[w.launcher.selected]
+        for i in 0..next.len() {
+            if next[i].action == old.action && next[i].terms == old.terms { selected = i; break }
+        }
+    }
+    w.launcher.items = move next
+    w.launcher.selected = selected
+    let rows = launch_rows(w)
+    if selected < w.launcher.first { w.launcher.first = selected }
+    if selected >= w.launcher.first+rows { w.launcher.first = selected+1-rows }
+    if w.launcher.first+rows > w.launcher.items.len() {
+        w.launcher.first = std.num.max(rows, w.launcher.items.len())-rows
+    }
+    w.redraw = true
+}
+
+priv fn show_controls(mut w: Workspace, kind: Control, settings: bool = false) {
+    if !w.launcher.open { toggle_launcher(mut w) }
+    std.text.zeroize(mut w.launcher.password)
+    w.launcher = Launcher { open: true, control: kind, settings }
+    if kind == .Wifi { w.status.radios.wifi_due = 0 }
+    if kind == .Bluetooth { w.status.radios.blue_due = 0 }
+    if kind == .Battery { w.status.next_battery = 0 }
+    refresh_controls(mut w)
+}
+
+priv fn control_cancel(mut w: Workspace) {
+    let kind = w.launcher.control
+    let settings = w.launcher.settings
+    if kind == .Bluetooth && !w.status.radios.code.is_empty() { w.status.radios.answer = .Some(false) }
+    if w.launcher.confirm != .Idle { show_controls(mut w, kind, settings) }
+    else if w.launcher.settings { launch_search(mut w, "", true) }
+    else { close_launcher(mut w) }
+}
+
+priv fn queue_radio(mut w: Workspace, op: RadioOp, id: str) {
+    if w.status.radios.busy != .Idle || w.status.radios.pending.is_some() { return }
+    let password = std.mem.take(mut w.launcher.password)
+    w.status.radios.pending = .Some(RadioRequest { op, id: id.clone(), password: move password })
+    w.status.radios.busy = op
+    let kind = w.launcher.control
+    let settings = w.launcher.settings
+    show_controls(mut w, kind, settings)
+}
+
+priv fn control_select(mut w: Workspace) {
+    if w.launcher.selected >= w.launcher.items.len() { return }
+    let item = w.launcher.items[w.launcher.selected].clone()
+    if item.action == .Cancel { control_cancel(mut w); return }
+    if item.action == .Confirm {
+        if w.launcher.control == .Bluetooth && !w.status.radios.code.is_empty() {
+            w.status.radios.answer = .Some(true)
+        } else if w.launcher.confirm != .Idle {
+            let id = w.launcher.target.clone()
+            let op = w.launcher.confirm
+            queue_radio(mut w, op, id)
+        }
+        return
+    }
+    let .Radio(op) = item.action else { return }
+    if op == .Idle {
+        let kind = w.launcher.control
+        let settings = w.launcher.settings
+        show_controls(mut w, kind, settings)
+        return
+    }
+    if w.status.radios.busy != .Idle { return }
+    if op == .WifiOff || op == .BlueOff || op == .Disconnect || op == .Pair || op == .Join {
+        w.launcher.confirm = op
+        w.launcher.target = item.terms.clone()
+        w.launcher.subject = if op == .WifiOff { "This disconnects your network." }
+            else if op == .BlueOff { "This disconnects all devices." } else { item.name.clone() }
+        if op == .Join {
+            for ap in w.status.radios.wifi.networks {
+                if ap.id == item.terms {
+                    w.launcher.secured = !ap.security.is_empty() && !ap.security.contains("802.1X") && !ap.security.contains("OWE")
+                }
+            }
+        }
+        refresh_controls(mut w)
+    } else { queue_radio(mut w, op, item.terms) }
+}
+
+priv fn control_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
+    if kind == terminal.KEY_RELEASE { return }
+    if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS { control_cancel(mut w) }
+    else if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS && mods == 0 { control_select(mut w) }
+    else if code == terminal.KEY_UP || code == terminal.KEY_DOWN { launch_move(mut w, code == terminal.KEY_DOWN) }
+    else if w.launcher.secured {
+        if blood_rex.edit_query(w.launcher.password, code, mods, shifted) is .Some(value) {
+            if value.len() <= 128 {
+                std.text.zeroize(mut w.launcher.password)
+                w.launcher.password = move value
+                w.redraw = true
+            } else { std.text.zeroize(mut value) }
+        }
+    }
+}

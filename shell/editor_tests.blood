@@ -1,0 +1,286 @@
+namespace blood_shell
+
+test "Rex labels shell tabs by directory and cannot inject a second title" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/demo"), ("REX_BLOCK", "block:1")])?
+    assert rex_title(std.sys.EnvMap.empty(), "/tmp").is_empty()
+    assert rex_title(env, "/home/demo") == "\x1b]2;bsh ~\x07"
+    assert rex_title(env, "/home/demo/build") == "\x1b]2;bsh ~/build\x07"
+    assert rex_title(env, "/home/demos") == "\x1b]2;bsh /home/demos\x07"
+    let title = rex_title(env, "/tmp/\x07\x1b]0;bad")
+    assert title.split("\x07").len() == 2 && title.split("\x1b").len() == 2
+}
+
+test "history preserves the draft, filters private entries and searches older matches" {
+    let h = Vec.new<str>()
+    for s in [" private", " ", "echo one", "other", "echo two"] { remember(mut h, s) }
+    assert h.len() == 3
+    let e = Editor { at: h.len() }
+    paste(mut e, h, "draft")
+    browse(mut e, h, true)
+    assert e.line.text() == "echo two"
+    browse(mut e, h, false)
+    assert e.line.text() == "draft"
+    let reverse = tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }
+    let _ = edit(mut e, h, reverse)
+    paste(mut e, h, "echo")
+    assert e.found == .Some(2u64)
+    let _ = edit(mut e, h, reverse)
+    assert e.found == .Some(0u64)
+    let _ = edit(mut e, h, tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert !e.searching && e.line.text() == "draft"
+    for i in 0..HISTORY_LIMIT { remember(mut h, "$i") }
+    assert h.len() == HISTORY_LIMIT && h[0] == "0"
+}
+
+test "single-line paste, grapheme editing and viewports honor terminal boundaries" {
+    let e = Editor { at: 0 }
+    paste(mut e, [], "a\r\n王\nb\te\u{301}")
+    assert e.line.text() == "a 王 b e\u{301}"
+    let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_BACKSPACE })
+    assert e.line.text() == "a 王 b "
+    let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_HOME })
+    for width in 1..15u64 {
+        let line = frame(e, [], "/long/path bsh> ", width)
+        let end = line.find("\x1b[K") ?? 0u64
+        assert end > 0
+        assert ui.tokens.str_width_with(line[1..end], .Unicode) < width
+    }
+}
+
+test "clipboard controls are stripped in a single TUI edit" {
+    let e = Editor { at: 0 }
+    paste(mut e, [], "echo \x1b[31mred\x1b[0m\rsafe\ttext\x1b]2;title\x07")
+    assert e.line.text() == "echo red safe text"
+    assert e.line.undo_len() == 1 && !terminal.has_term_hazard(e.line.text())
+}
+
+test "Tab escapes shell operators, extends a shared prefix, and completes inside quotes" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-completion")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let name = "file name $$x|o'h"
+        std.sys.write_text("$path/$name", "x")?
+        std.sys.write_text("$path/fiddle", "y")?
+        let env = std.sys.EnvMap.empty()
+        for quote in ["", "'", "\""] {
+            let e = Editor { at: 0 }
+            e.line.set_text("cat $quote$path/f")
+            complete(mut e, env, 0, false)
+            assert e.line.text().ends_with("/fi")
+            complete(mut e, env, 0, false)
+            assert e.menu.names.contains("fiddle")
+            let _ = edit(mut e, [], tui.KeyEvent { code: 'l' })
+            complete(mut e, env, 0, false)
+            assert parse(e.line.text(), env, 0)?[0].args == ["cat", "$path/$name"]
+        }
+    }
+}
+
+priv fn observe(mut child: pty.Pty, target: str)
+    needs { std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.new()
+    let end = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < end {
+        let n = try { child.read_within(mut buf, std.time.millis(200))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 { break }
+        if (buf.to_str() ?? "").contains(target) { return }
+    }
+    fail std.sys.io(.TimedOut, target)
+}
+
+test "directory names with control characters appear as visible escapes in a live prompt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-prompt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ø\x1b[2J\n")?
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.sys.Fs.resolve("./bin/bsh")?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: dir, size: pty.WinSize.new(24, 180) })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "/ø\\e[2J\\n bsh> ")?
+    }
+}
+
+test "bsh hands a real terminal to foreground commands and recovers after Ctrl+C" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let path = std.sys.Fs.resolve("./bin/bsh")?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp" })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "/tmp bsh> ")?
+        assert child.line_mode() is .RawNoEcho
+        // Typeahead after Enter belongs to cat, including its newline.
+        child.write_all("cat\rchild-ready\n")?
+        observe(mut child, "child-ready\r\n")?
+        assert child.line_mode() is .CanonicalEcho
+        child.write_all("\x03")?
+        observe(mut child, "[130] /tmp bsh> ")?
+        assert child.line_mode() is .RawNoEcho
+        child.write_all("exit 19\x03echo $$?\r")?
+        observe(mut child, "130\r\n")?
+        child.write_all("echo héllz\x7fo\r")?
+        observe(mut child, "héllo\r\n\x1b[?2004h")?
+        child.write_all("\x1b[A\r")?
+        observe(mut child, "héllo\r\n\x1b[?2004h")?
+        child.write_all("\x12hé\r")?
+        observe(mut child, "héllo\r\n\x1b[?2004h")?
+        child.write_all("\x1b[200~echo A\nexit 9\x1b[201~\r")?
+        observe(mut child, "A exit 9\r\n\x1b[?2004h")?
+        child.write_all("\x04")?
+        let buf = std.bytes.Bytes.new()
+        while child.read_within(mut buf, std.time.millis(3000))? > 0 {}
+        assert (buf.to_str() ?? "").ends_with("\x1b[?2004l")
+    }
+}
+
+test "command positions use the current PATH, deduplicate executables and ignore non-executable files" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-commands")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.symlink("/bin/echo", "$dir/unique-tool")?
+        std.sys.Fs.symlink("/bin/echo", "$dir/unique-\x1b[31m")?
+        std.sys.write_text("$dir/unique-data", "")?
+        std.sys.Fs.make_dir_all("$dir/unique-dir")?
+        let env = std.sys.EnvMap.from([("PATH", "$dir:$dir")])?
+        let e = Editor { at: 0 }
+        for prefix in ["", "echo 'a|b' | ", "< file ", "echo abc|"] {
+            e.line.set_text("${prefix}uni")
+            complete(mut e, env, 0, false)
+            assert e.line.text() == "${prefix}unique-tool "
+        }
+        e.line.set_text("exp")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "export "
+        e.line.set_text("cd $dir/uni")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "cd $dir/unique-dir/"
+        e.line.set_text("echo >$dir/unique-da")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "echo >$dir/unique-data "
+        assert matches_for("echo # uni", env, 0).names.is_empty()
+    }
+}
+
+test "Tab previews, wraps and cancels without editing the draft or expanding variable values" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let env = std.sys.EnvMap.from([("BSH_A", "hidden"), ("BSH_B", "private")])?
+        let e = Editor { at: 0 }
+        e.line.set_text("echo $$BSH_")
+        complete(mut e, env, 0, false)
+        assert e.menu.names == ["BSH_A", "BSH_B"]
+        assert menu_row(e.menu, 80, false) == "[2] BSH_A  BSH_B"
+        complete(mut e, env, 0, false)
+        assert e.menu.preview == "A"
+        complete(mut e, env, 0, true)
+        assert e.menu.preview == "B"
+        assert e.line.text() == "echo $$BSH_"
+        let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert e.menu.names.is_empty() && e.line.text() == "echo $$BSH_"
+        complete(mut e, env, 0, true)
+        let _ = edit(mut e, [], tui.KeyEvent { code: '/' })
+        assert e.line.text() == "echo $$BSH_B/"
+        e.line.set_text("echo \"$$BSH_A")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "echo \"$$BSH_A"
+    }
+}
+
+test "color preserves viewport text and cursor position at every width" {
+    let e = Editor { at: 0 }
+    let label = "/長い bsh> "
+    let text = "echo '王 e\u{301}' | cat -n > $$OUT # comment"
+    e.line.set_text(text.clone())
+    for i in 0..text.len() {
+        for cols in 1..50u64 {
+            e.color = false
+            let plain = frame(e, [], label, cols)
+            e.color = true
+            let colored = frame(e, [], label, cols)
+            assert terminal.sanitize(colored) == terminal.sanitize(plain)
+            let pos = plain.find("\x1b[K")?
+            assert colored.ends_with(plain[pos..plain.len()])
+        }
+        let _ = e.line.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    }
+    assert !color_enabled(std.sys.EnvMap.from([("NO_COLOR", "1")])?)
+    assert !color_enabled(std.sys.EnvMap.from([("TERM", "dumb")])?)
+    assert paint(label, text, 0, text.len(), true).starts_with("\x1b[1;31m")
+}
+
+test "a live colored prompt cycles Tab and Shift+Tab and accepts the preview on Enter" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let path = std.sys.Fs.resolve("./bin/bsh")?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp",
+            env: .Overlay([("NO_COLOR", ""), ("TERM", "xterm-256color"), ("BSH_TEST_A", "first"), ("BSH_TEST_B", "second")]) })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[1;36m/tmp bsh> \x1b[0m")?
+        child.write_all("echo $$BSH_TEST_\t")?
+        observe(mut child, "\x1b[1;32mecho\x1b[0m")?
+        child.write_all("\t")?
+        observe(mut child, "[1/2] \x1b[7mBSH_TEST_A")?
+        child.write_all("\x1b[Z")?
+        observe(mut child, "[2/2] \x1b[7mBSH_TEST_B")?
+        child.write_all("\r")?
+        observe(mut child, "second\r\n\x1b[?2004h")?
+    }
+}
+
+test "first argument suggestions respect pipes, redirects and later path arguments" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let env = std.sys.EnvMap.empty()
+        let e = Editor { at: 0 }
+        for (input, expected) in [("git stat", "git status "), ("echo hi | blood bu", "echo hi | blood build "),
+            ("rex > file capt", "rex > file capture "), ("git 'chec", "git 'checkout' ")] {
+            e.line.set_text(input.clone())
+            complete(mut e, env, 0, false)
+            assert e.line.text() == expected
+        }
+        assert !matches_for("git add stat", env, 0).names.contains("status")
+        assert !matches_for("git > stat", env, 0).names.contains("status")
+        assert !matches_for("echo git stat", env, 0).names.contains("status")
+        e.line.set_text("git sta")
+        complete(mut e, env, 0, true)
+        let _ = edit(mut e, [], tui.KeyEvent { code: ' ' })
+        assert e.line.text() == "git status "
+    }
+}
+
+test "plain terminal completion keeps menu controls and suppresses color" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let path = std.sys.Fs.resolve("./bin/bsh")?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp",
+            env: .Overlay([("NO_COLOR", "1"), ("TERM", "xterm-256color")]) })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\r/tmp bsh> \x1b[K")?
+        child.write_all("git sta\t\t")?
+        observe(mut child, "[1/2] stash  status")?
+        child.write_all("\x07")?
+        observe(mut child, "\r/tmp bsh> git sta\x1b[K")?
+    }
+}
+
+test "large menus fit narrow screens and preserve text after the caret" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let menu = Menu { names: ["長い名前/", "other"], selected: .Some(0u64) }
+        for cols in 1..40u64 {
+            let row = menu_row(menu, cols, true)
+            assert ui.tokens.str_width_with(terminal.sanitize(row), .Unicode) < cols
+        }
+        let e = Editor { at: 0 }
+        e.line.set_text("git sta -s")
+        for i in 0..3 { let _ = e.line.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT }) }
+        complete(mut e, std.sys.EnvMap.empty(), 0, true)
+        assert e.menu.preview == "tus"
+        commit_menu(mut e)
+        assert e.line.text() == "git status -s"
+        let many = Menu {}
+        for i in 0..100u64 { many.names.push("item$i") }
+        cycle(mut many, true, true)
+        assert menu_row(many, 30, false).starts_with("[100/100] item99")
+    }
+}

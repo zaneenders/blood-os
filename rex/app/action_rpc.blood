@@ -1,0 +1,207 @@
+/// A Lua action may suspend for rex.ui.input or rex.ui.pick. Its response
+/// can arrive during another RPC, including the reply that resumes it.
+namespace blood_rex
+
+// A single RPC can deliver many interleaved requests. Limit both retained
+// payload and the number of replies that can block a desktop turn.
+priv const COMMAND_LIMIT: u64 = 256
+priv const REQUESTS_PER_TURN: u64 = 4
+
+priv struct RexCommands {
+    priv changed: str = "",
+    priv request: str = "",
+    priv response: std.json.Value = .Null,
+    priv events: std.VecDeque<QueuedEvent> = std.VecDeque.new<QueuedEvent>(),
+    priv event_bytes: u64 = 0,
+    priv queued: std.VecDeque<std.json.Value> = std.VecDeque.new<std.json.Value>(),
+}
+
+priv fn action_response(mut state: RexCommands, msg: std.json.Value) -> bool {
+    if state.request.is_empty() || text_field(msg, "type") != "response" ||
+        text_field(msg, "id") != state.request { return false }
+    state.request = ""
+    state.response = msg.clone()
+    true
+}
+
+priv fn action_event(mut state: RexCommands, msg: std.json.Value, bytes: u64) -> bool fails { RexError } {
+    if action_response(mut state, msg) { return true }
+    if text_field(msg, "type") != "event" { return false }
+    let .Some(event) = msg.get_view("payload") else { return false }
+    let kind = text_field(event, "type")
+    if kind == "keymap_changed" {
+        state.changed = text_field(field(event, "payload"), "hash")
+        if state.changed.is_empty() { state.changed = "reload" }
+        return true
+    }
+    if kind != "client_perform_requested" && kind != "client_call_requested" &&
+        kind != "client_prompt_requested" && kind != "client_prompt_ended" { return false }
+    if state.events.len() >= COMMAND_LIMIT || bytes > REX_LIMIT - state.event_bytes {
+        fail rex_error("Too many pending Rex requests.")
+    }
+    state.events.push_back(QueuedEvent { data: event.to_owned(), bytes })
+    state.event_bytes += bytes
+    true
+}
+
+priv fn action_error(code: str, message: str) -> str {
+    "\"error\":{\"code\":${quoted(code)},\"message\":${quoted(message)}}"
+}
+
+priv fn client_reply(mut c: RexControl, id: str, fields: str) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let call = quoted(id)
+    try {
+        let _ = rpc(mut c, "client.reply", "{\"call_id\":$call,$fields}")?
+        true
+    } catch {
+        // A peer may have answered or cancelled this prompt at the same time.
+        RexError { rejected: true, message, .. } => !message.contains("bad_request"),
+        _ => ?,
+    }
+}
+
+priv fn perform_action(mut w: Workspace, payload: std.json.Value) -> str {
+    let session = text_field(payload, "session_id")
+    let block = text_field(payload, "block_id")
+    if (!session.is_empty() && session != w.session_id) || w.views.is_empty() ||
+        (!block.is_empty() && block != w.views[w.active].block_id) {
+        return action_error("refused", "The requested pane is not focused in this client.")
+    }
+    let action = text_field(payload, "action")
+    let args = field(payload, "args")
+    if run_client_action(mut w, action, args, false) { return "\"result\":null" }
+    action_error("refused", "This command is unavailable or requires local input.")
+}
+
+priv fn action_target_matches(w: Workspace) -> bool {
+    !w.views.is_empty() && w.actions.block == w.views[w.active].block_id
+}
+
+priv fn end_prompt(mut w: Workspace, id: str) {
+    if id.is_empty() || w.actions.menu.call != id { return }
+    // A prompt and its peer's cancellation can arrive in the same read.
+    // Never replay the answer into the terminal after closing the menu.
+    w.actions.deferred = DeferredInput {}
+    close_menu(mut w)
+}
+
+priv fn service_requests(mut c: RexControl, mut w: Workspace)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    for i in 0..REQUESTS_PER_TURN {
+        let .Some(event) = c.commands.events.pop_front() else { break }
+        c.commands.event_bytes -= event.bytes
+        let kind = text_field(event.data, "type")
+        let .Some(payload) = event.data.get_view("payload") else { continue }
+        let id = text_field(payload, "call_id")
+        if id.is_empty() { continue }
+        if kind == "client_prompt_ended" {
+            end_prompt(mut w, id)
+            continue
+        }
+        let reply = if kind == "client_prompt_requested" {
+            if (!w.actions.waiting || action_target_matches(w)) && show_prompt(mut w, id, payload) { continue }
+            action_error("not_supported", "This client cannot show the requested prompt right now.")
+        } else if kind == "client_perform_requested" { perform_action(mut w, payload) }
+        else {
+            // Do not relay arbitrary server requests. Blood Rex advertises no
+            // additional servers to client.action on this control connection.
+            action_error("not_supported", "No other server is available to this action.")
+        }
+        let _ = client_reply(mut c, id, reply)?
+    }
+    // An already received cancellation must win over a pending answer, even
+    // if the two events straddle this turn's request budget.
+    if !c.commands.events.is_empty() { return }
+    if !w.actions.menu.reply.is_empty() {
+        let id = w.actions.menu.call.clone()
+        let result = std.mem.take(mut w.actions.menu.reply)
+        if client_reply(mut c, id, "\"result\":$result")? { close_menu(mut w) }
+        else { w.actions.menu.error = "Invalid answer"; w.redraw = true }
+    }
+}
+
+priv fn complete_action(mut state: RexCommands, mut w: Workspace) {
+    let msg = std.mem.replace(mut state.response, .Null)
+    let error = field(msg, "error")
+    w.actions.waiting = false
+    if !action_target_matches(w) {
+        w.actions.deferred = DeferredInput {}
+        action_notice(mut w, "Action target changed")
+        return
+    }
+    if !error.is_null() {
+        // Typeahead may be the answer to a prompt that never opened.
+        w.actions.deferred = DeferredInput {}
+        action_notice(mut w, text_field(error, "message"))
+        return
+    }
+    let response = field(msg, "payload")
+    let items = field(response, "client_actions")
+    if items.len() > COMMAND_LIMIT - state.queued.len() {
+        w.actions.deferred = DeferredInput {}
+        state.queued.clear()
+        action_notice(mut w, "Too many Rex actions. Batch discarded")
+        return
+    }
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        state.queued.push_back(item.to_owned())
+    }
+    let result = field(response, "result")
+    if !result.is_null() { action_notice(mut w, result.as_str() ?? result.encode()) }
+}
+
+priv fn service_actions(mut c: RexControl, mut w: Workspace) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !w.actions.rename.is_empty() {
+        // Reuse the sidebar's ID-based rename in the full-screen client too.
+        w.sidebar.rename = Rename { id: w.session_id.clone(), name: std.mem.take(mut w.actions.rename) }
+        save_rename(mut c, mut w)?
+        if !w.sidebar.rename.id.is_empty() {
+            cancel_rename(mut w)
+            action_notice(mut w, "Rename failed")
+        }
+    }
+    if !c.commands.changed.is_empty() {
+        if c.commands.changed != w.actions.keys.hash { load_actions(mut c, mut w)? }
+        else { c.commands.changed = "" }
+    }
+    service_requests(mut c, mut w)?
+    if !c.commands.events.is_empty() { return true }
+    if !c.commands.response.is_null() { complete_action(mut c.commands, mut w) }
+    if !c.commands.queued.is_empty() && !actions_open(w) && !w.actions.waiting {
+        let item = c.commands.queued.pop_front() ?? .Null
+        let _ = run_client_action(mut w, text_field(item, "action"), field(item, "args"), false)
+        if has_deferred(w.actions.deferred) && (actions_open(w) || c.commands.queued.is_empty()) {
+            replay_action_input(mut w)
+        }
+        return true
+    }
+    if !w.actions.outgoing.is_empty() {
+        if !action_target_matches(w) {
+            w.actions.outgoing = ""
+            w.actions.waiting = false
+            w.actions.deferred = DeferredInput {}
+            action_notice(mut w, "Action target changed")
+            return false
+        }
+        // Finish older terminal writes before sending a key or action.
+        if input_pending(w.views[w.active]) { return true }
+        c.seq += 1
+        let id = "${c.seq}"
+        let payload = std.mem.take(mut w.actions.outgoing)
+        if c.disconnected { fail rex_error("Rex connection lost.") }
+        send_frame(mut c.socket, 1, "{\"type\":\"request\",\"id\":\"$id\",$payload}")?
+        c.commands.request = id.clone()
+    }
+    if has_deferred(w.actions.deferred) && (!w.actions.waiting || actions_open(w)) {
+        replay_action_input(mut w)
+        return true
+    }
+    !c.commands.events.is_empty() || !c.commands.changed.is_empty()
+}
+

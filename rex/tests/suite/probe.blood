@@ -1,0 +1,101 @@
+/// The child application for the integration tests. Run only under a test PTY.
+namespace blood_rex_pty
+
+priv fn receive(expected: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + 3_000_000_000u64
+    while data.len() < expected.len {
+        let now = std.perf.now_ns()
+        if now >= deadline || std.sys.read_fd_within(0, "probe", mut data, deadline - now, false)? == 0 { break }
+    }
+    if !std.bytes.eq(data.view_of(), expected) { fail std.sys.io(.Invalid, "unexpected terminal reply") }
+}
+
+priv fn restore_tty(fd: std.os.Fd, saved: std.sys.TtyMode) needs { std.sys.Tty } {
+    let _ = try std.sys.Tty.restore(fd, saved)
+}
+
+priv fn record_size(fd: std.os.Fd, path: str) needs { std.sys.Tty, std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Tty.winsize(fd)?
+    let rows = size.rows
+    let cols = size.cols
+    std.sys.Fs.write_atomic(path, "$rows $cols\n")?
+}
+
+priv fn exercise_child(name: str, fd: std.os.Fd)
+    needs { std.sys.Tty, std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError }
+{
+    let saved = std.sys.Tty.raw_mode(fd)?
+    defer restore_tty(fd, saved)
+    if name == "size-first" {
+        std.sys.Stdio.write_out("SIZE_FIRST")?
+        receive(b"t\r")?
+        record_size(fd, "selected")?
+    } else if name == "size-second" {
+        std.sys.Fs.write_atomic("size-ready", b"")?
+        receive(b"n\r")?
+        record_size(fd, "narrow")?
+        receive(b"r\r")?
+        record_size(fd, "wide")?
+    } else if name == "mouse" {
+        std.sys.Stdio.write_out(b"\x1b[?1049h\x1b[?1002h\x1b[?1006hWAIT_MOUSE")?
+        receive(b"\x1b[<0;2;1M\x1b[<32;4;2M\x1b[<0;5;2m\x1b[<64;5;4M\x1b[<65;5;4M")?
+        std.sys.Stdio.write_out(b"\x1b[?1006l\x1b[?1002l\x1b[?1049lMOUSE_OK\r\n")?
+    } else if name == "rex-keys" {
+        std.sys.Stdio.write_out(b"\x1b[>3uWAIT_KEYS")?
+        receive(b"\x1b[97;5u\x1b[97;5:2u\x1b[97;1:3u")?
+        std.sys.Stdio.write_out(b"\x1b[<uKEYS_OK\r\n")?
+    } else if name == "rex-pointer" {
+        std.sys.Stdio.write_out(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[HWAIT_POINTER")?
+        receive(b"\x1b[<0;7;5M\x1b[<32;11;5M\x1b[<0;11;5m\x1b[<64;11;5M")?
+        std.sys.Stdio.write_out(b"\x1b[?1006l\x1b[?1002l\x1b[?1049lPOINTER_OK\r\n")?
+    } else if name == "rex-switch" {
+        std.sys.Stdio.write_out(b"\x1b[?1000hWAIT_SWITCH")?
+        receive(b"\x1b[M !!x\x1b[M#!!")?
+        std.sys.Stdio.write_out(b"\x1b[?1000l")?
+        std.sys.Fs.write_atomic("switch-drained", b"")?
+    } else if name == "rex-mouse" {
+        std.sys.Stdio.write_out(b"\x1b[?1049h\x1b[?1000h\x1b[HWAIT_REX_MOUSE")?
+        // Column 99 in the legacy encoding is a single non-UTF-8 byte.
+        receive(b"\x1b[M \x83\x21")?
+        std.sys.Stdio.write_out(b"\x1b[?1000l\x1b[?1049lREX_MOUSE_OK\r\n")?
+    } else if name == "transcript" {
+        std.sys.Stdio.write_out(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[21;3H\x1b[6n")?
+        receive(b"\x1b[21;3R")?
+        std.sys.Fs.write_atomic("prompt", b"")?
+        receive(b"\x1b[<64;46;12M")?
+        std.sys.Fs.write_atomic("scrolled", b"")?
+        receive(b"\x1b[5~\x1b[6~")?
+        std.sys.Fs.write_atomic("paged", b"")?
+    } else if name == "graphics" {
+        let size = std.sys.Tty.winsize(fd)?
+        if size.rows != 23 || size.cols != 90 || size.x_pixels != 720 || size.y_pixels != 368 {
+            fail std.sys.io(.Invalid, "reported terminal dimensions")
+        }
+        std.sys.Stdio.write_out(b"\x1b_Ga=q,i=93,f=24,s=1,v=1;AAAA\x1b\\")?
+        receive(b"\x1b_Gi=93;OK\x1b\\")?
+        std.sys.Stdio.write_out(b"\x1b[38;2;12;34;56;48;2;201;202;203mPROBE_OK\x1b[0m\r\n")?
+    } else { fail std.sys.io(.Invalid, "unknown probe") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Tty.Live, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() != 1 || std.sys.Env.var("BLOOD_REX_TEST_PROBE") is .None ||
+            (args[0] != "rex-switch" && args[0] != "rex-mouse" && args[0] != "rex-pointer" && args[0] != "rex-keys" &&
+            args[0] != "size-first" && args[0] != "size-second" &&
+            (std.sys.Env.var("TERM_PROGRAM") != .Some("blood-rex") ||
+            std.sys.Env.var("COLORTERM") != .Some("truecolor") || std.sys.Env.var("BLOOD_REX_WINDOW") != .Some("1"))) {
+            std.sys.Stdio.eprintln("Expected a Blood Rex test window.")
+            return 2
+        }
+        let fd = std.os.from_raw(0)
+        defer std.os.close_quiet(move fd)
+        try {
+            exercise_child(args[0], fd)?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Probe failed at $path ($kind)"); 1u8 },
+        }
+    }
+}

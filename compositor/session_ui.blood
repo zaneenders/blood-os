@@ -1,0 +1,322 @@
+namespace desktop
+
+priv const SESSION_INK: u32 = 0xfff6f3fc
+priv const SESSION_MUTED: u32 = 0xffb2afc2
+priv const SESSION_ACCENT: u32 = 0xffff8696
+
+priv fn clipped_label(mut c: Canvas, x: u64, y: u64, text: str, limit: u64, ink: u32, bold: u32) needs { Display } {
+    let n = 0u64
+    let truncated = std.text.char_count(text) > limit
+    for cp in text.chars() {
+        if n == limit { break }
+        if truncated && n + 1 == limit { glyph(mut c, x + n*c.cw, y, '…', ink, bold); break }
+        glyph(mut c, x + n*c.cw, y, cp, ink, bold)
+        n += 1
+    }
+}
+
+priv fn search_box(w: Workspace) -> Bounds {
+    let b = picker_bounds(w)
+    box(b.x + 2*w.cell_width, (b.y + picker_top(w))/2, b.w - 4*w.cell_width, 2*w.cell_height)
+}
+
+priv fn draw_picker(mut c: Canvas, w: Workspace) needs { Display } {
+    let p = w.picker
+    let b = picker_bounds(w)
+    let cw = c.cw
+    let ch = c.ch
+    let wide = b.w >= 30*cw
+    let edge = std.num.max(1u64, cw / 8)
+    let left = b.x + 2*cw
+    let right = b.x + b.w - 2*cw
+    let top = b.y + ch/2
+    rect(mut c, b.x, b.y, b.w, b.h, 0xff14101f)
+    rect(mut c, b.x, b.y, edge, b.h, 0xff383147)
+    rect(mut c, b.x, b.y + 2*ch - edge, b.w, edge, 0xff383147)
+    label(mut c, left, top, "Sessions", SESSION_INK, 1)
+    label(mut c, right - 4*cw, top, "Hide", SESSION_MUTED, 0)
+    let add = new_button(w)
+    if over_bounds(w, add) { rounded(mut c, add, ch/2, 0xffffb0b6, 0xffff899b) }
+    else { rounded(mut c, add, ch/2, 0xffff96a3, 0xfffb7589) }
+    label(mut c, add.x + cw, top, if wide { "+ New ⌘N" } else { "+ New" }, 0xff2c1020, 1)
+
+    let base = picker_top(w)
+    let search = search_box(w)
+    pill(mut c, search, ch/2, 0xff10111a, 0xff565361, edge)
+    let y = search.y + ch/2
+    let capacity = b.w/cw - 9
+    let length = std.text.char_count(p.query)
+    if p.query.is_empty() {
+        label(mut c, left + 2*cw, y, if wide { "Find or name a session" } else { "Find or name" }, 0xff9b99ae, 0)
+    } else {
+        let first = 0u64
+        if length > capacity {
+            for i in 0..(length - capacity) { first += std.text.scalar_len(p.query.byte(first)) }
+        }
+        label(mut c, left + 2*cw, y, p.query[first..p.query.len()], SESSION_INK, 0)
+    }
+    let cursor = std.num.min(length, capacity)
+    rect(mut c, left + (cursor + 2)*cw - edge, y, edge + 1, ch, SESSION_ACCENT)
+
+    let rows = picker_rows(w)
+    if p.matches.is_empty() {
+        let text = if !p.list_error.is_empty() { "Retrying session list..." }
+            else if !p.loaded { "Waiting for Rex..." } else if p.query.is_empty() { "No sessions yet" } else { "No matches" }
+        clipped_label(mut c, left, base + ch/2, text, b.w/cw - 4, SESSION_INK, 1)
+        if !p.list_error.is_empty() && rows >= 2 {
+            clipped_label(mut c, left, base + 2*ch, p.list_error, b.w/cw - 4, SESSION_ACCENT, 0)
+        } else if p.loaded && rows >= 2 {
+            clipped_label(mut c, left, base + 2*ch, if p.query.is_empty() { "Type a name or choose New" }
+                else { "Create with this name" }, b.w/cw - 4, SESSION_MUTED, 0)
+        }
+    }
+    for row in 0..rows {
+        let i = p.first + row
+        if i >= p.matches.len() { break }
+        let item = p.items[p.matches[i]]
+        let selected = i == p.selected
+        let current = item.id == w.client.session()
+        let top_row = base + row*2*ch
+        if selected || p.hover == .Some(i) {
+            let color = if selected { 0xff403042u32 } else { 0xff292937u32 }
+            rounded(mut c, box(b.x + cw, top_row, b.w - 2*cw, 2*ch - edge), ch/2, color, color)
+        }
+        let line = top_row + ch/2
+        label(mut c, left + cw, line, ">_", if selected { SESSION_ACCENT } else { 0xff9894a9 }, 1)
+        let detail = if current { "Current" } else if !item.suffix.is_empty() { item.suffix.clone() }
+            else if p.hover == .Some(i) { "Open" } else { "" }
+        let limit = b.w/cw - 10 - detail.len()
+        clipped_label(mut c, left + 4*cw, line, item.label, limit, SESSION_INK, if selected { 1 } else { 0 })
+        label(mut c, right - (detail.len()+1)*cw, line, detail, if current { 0xff80e0cb } else { 0xff9d98af }, 0)
+    }
+    if p.matches.len() > rows {
+        let h = 2*rows*ch
+        let length = std.num.max(cw, h*rows/p.matches.len())
+        let offset = (h - length)*p.first/(p.matches.len() - rows)
+        rect(mut c, b.x + b.w - cw/2, base + offset, edge + 1, length, 0xff91879d)
+    }
+    if b.h < 8*ch { return }
+    let footer = b.y + b.h - 2*ch
+    rect(mut c, left, footer, right - left, edge, 0xff383744)
+    if rows < 2 && !p.list_error.is_empty() {
+        clipped_label(mut c, left, footer + ch/2, p.list_error, b.w/cw - 4, SESSION_ACCENT, 0)
+    } else if !p.message.is_empty() {
+        clipped_label(mut c, left, footer + ch/2, p.message, b.w/cw - 4, SESSION_ACCENT, 0)
+    } else if p.matches.is_empty() {
+        label(mut c, left, footer + ch/2, if p.loaded { "Enter Create   Esc" } else { "Esc Close" }, SESSION_MUTED, 0)
+    } else {
+        label(mut c, left, footer + ch/2, if wide { "↑↓ Select   Enter Open" }
+            else { "↑↓   Enter Open" }, SESSION_MUTED, 0)
+    }
+}
+
+priv fn rail_toolbar(w: Workspace) -> bool {
+    w.rex && w.client.sidebar_open() && w.frame.w >= 52*w.cell_width && w.client.has_tools()
+}
+
+priv fn rail_edge(w: Workspace) -> u64 {
+    let area = client_bounds(w)
+    area.x + (w.client.cols()-w.client.sidebar_width())*w.cell_width
+}
+
+priv fn rail_button(w: Workspace, tool: blood_rex.RailTool) -> Bounds {
+    let cw = w.cell_width
+    let right = w.frame.x+w.frame.w-2*w.cell_height
+    let pitch = if rail_toolbar(w) { std.num.min(4*cw, (right-rail_edge(w))/5) } else { 4*cw }
+    let x = match tool {
+        .Add => rail_edge(w),
+        .Commands => rail_edge(w)+pitch,
+        .Activity => rail_edge(w)+2*pitch,
+        .Search => right-(if w.frame.w >= 52*cw { 2u64 } else { 1u64 })*pitch,
+        .Sidebar => right-pitch,
+    }
+    box(x, w.frame.y, pitch, 2*w.cell_height)
+}
+
+priv fn session_button(w: Workspace) -> Bounds { rail_button(w, .Search) }
+priv fn sidebar_button(w: Workspace) -> Bounds { rail_button(w, .Sidebar) }
+
+priv fn rail_tools(w: Workspace) -> Vec<blood_rex.RailTool> {
+    if rail_toolbar(w) { [.Add, .Commands, .Activity, .Search, .Sidebar] }
+    else if w.frame.w >= 52*w.cell_width { [.Search, .Sidebar] }
+    else { [.Search] }
+}
+
+priv fn pane_tool(w: Workspace, i: u64) -> blood_rex.TitleTool {
+    if rail_toolbar(w) && i == 3 { .ClosePane } else { blood_rex.title_tool(i) }
+}
+
+@derive(Copy)
+priv struct TitleTab {
+    priv slot: u64,
+    priv add: bool = false,
+    priv active: bool = false,
+    priv unread: bool = false,
+}
+
+priv fn show_pane_tools(w: Workspace) -> bool {
+    w.rex && w.frame.w >= 84*w.cell_width && w.client.has_tools()
+}
+
+priv fn title_right(w: Workspace) -> u64 {
+    let cw = w.cell_width
+    if rail_toolbar(w) { rail_edge(w) - (if show_pane_tools(w) { 16u64 } else { 1u64 })*cw }
+    else if w.rex { session_button(w).x - (if show_pane_tools(w) { 18u64 } else { 1u64 })*cw }
+    else { w.frame.x + w.frame.w - 5*cw }
+}
+
+// Hit testing and drawing use the same slot order, including gaps left by
+// closed tabs. On a small screen keep the session name and drag area usable.
+priv fn title_tabs(w: Workspace) -> Vec<TitleTab> {
+    let tabs = Vec.new<TitleTab>()
+    if !w.show_tabs && !w.client.previewing_remote() { return tabs }
+    let room = (title_right(w) - w.frame.x) / w.cell_width - close_cells(w)
+    let cells = w.client.tab_cells()
+    if w.frame.w < 48*w.cell_width || room < 14 + cells { return tabs }
+    let free = w.client.free_tab()
+    let capacity = std.num.clamp((room - 14)/cells, 1u64, 10u64)
+    // Keep the active tab and its add button together on narrow desktops.
+    let add = free != 0 && w.client.can_add_tab()
+    if add && capacity == 1 { return tabs }
+    let (first, end) = w.client.tab_range(if add { capacity - 1 } else { capacity })
+    for slot in first..end {
+        if w.client.tab(slot) is .Some((active, unread)) {
+            tabs.push(TitleTab { slot, active, unread })
+        }
+    }
+    if add && tabs.len() < capacity { tabs.push(TitleTab { slot: free, add: true }) }
+    tabs
+}
+
+priv fn close_cells(w: Workspace) -> u64 {
+    if w.rex && w.client.has_tools() { 3 } else { 0 }
+}
+
+priv fn tab_width(w: Workspace, tabs: Vec<TitleTab>) -> u64 {
+    let cells = tabs.len()*w.client.tab_cells()
+    for tab in tabs { if tab.active { cells += close_cells(w) } }
+    cells*w.cell_width
+}
+
+priv fn title_action(mut w: Workspace) -> bool {
+    if w.rex && (w.client.actions_open() || w.client.pane_modal() || w.client.renaming()) { return true }
+    let tabs = title_tabs(w)
+    if show_pane_tools(w) {
+        let pitch = 4*w.cell_width
+        for i in 0..4u64 {
+            if over_bounds(w, box(title_right(w) + i*pitch, w.frame.y, pitch, 2*w.cell_height)) {
+                let command = pane_tool(w, i)
+                w.client.title_command(command)
+                return true
+            }
+        }
+    }
+    let pitch = w.cell_width*w.client.tab_cells()
+    let left = title_right(w) - tab_width(w, tabs)
+    for i in 0..tabs.len() {
+        if over_bounds(w, box(left, w.frame.y, pitch, 2*w.cell_height)) {
+            w.client.select_tab(tabs[i].slot)
+            return true
+        }
+        left += pitch
+        if tabs[i].active {
+            let close = close_cells(w)*w.cell_width
+            if over_bounds(w, box(left, w.frame.y, close, 2*w.cell_height)) {
+                w.client.title_command(.CloseTab)
+                return true
+            }
+            left += close
+        }
+    }
+    if !w.rex { return false }
+    for tool in rail_tools(w) {
+        if !over_bounds(w, rail_button(w, tool)) { continue }
+        reset_pointer(mut w)
+        match tool {
+            .Add => w.client.title_command(.Block),
+            .Commands => w.client.title_command(.Palette),
+            .Activity => w.client.toggle_activity(),
+            .Search => w.client.search_sessions(),
+            .Sidebar => handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None),
+        }
+        w.redraw = true
+        return true
+    }
+    false
+}
+
+priv fn interface_label(mut c: Canvas, w: Workspace, x: u64, y: u64, cols: u64, text: str, ink: u32, bold: bool) needs { Display } {
+    if !w.client.interface_label(mut c.pixels.view_of_mut(), c.width, x, y+c.ch/2, cols*c.cw, text, ink, bold) {
+        clipped_label(mut c, x, y, text, cols, ink, if bold { 1 } else { 0 })
+    }
+}
+
+priv fn draw_window_title(mut c: Canvas, w: Workspace) needs { Display } {
+    let f = w.frame
+    let cw = c.cw
+    let ch = c.ch
+    let y = f.y + ch/2
+    let left = f.x + 4*cw
+    let right = title_right(w)
+    if show_pane_tools(w) {
+        for i in 0..4u64 {
+            let x = right + i*4*cw
+            let hot = over_bounds(w, box(x, f.y, 4*cw, 2*ch))
+            if hot { rounded(mut c, box(x, f.y + ch/4, 4*cw, ch*3/2), ch/3, 0xff393248, 0xff393248) }
+            blood_rex.draw_title_tool(mut c.pixels.view_of_mut(), c.width, x + 2*cw, f.y + ch,
+                std.num.min(cw*9/5, ch), pane_tool(w, i), if hot { SESSION_INK } else { SESSION_MUTED })
+        }
+        if !rail_toolbar(w) { rect(mut c, right + 16*cw, f.y + ch/2, std.num.max(1u64, cw/8), ch, 0xff3b3449) }
+    }
+    if w.rex {
+        if rail_toolbar(w) {
+            rect(mut c, rail_edge(w), f.y, std.num.max(1u64, cw/8), 2*ch, 0xff383147)
+        }
+        for tool in rail_tools(w) {
+            let b = rail_button(w, tool)
+            let hot = over_bounds(w, b)
+            let active = (tool == .Activity && w.client.activity_view()) || (tool == .Search && w.client.search_focused())
+            if (active || hot) && b.w > cw {
+                let bg = if active { 0xff373046u32 } else { 0xff252031u32 }
+                rounded(mut c, box(b.x+cw/3, b.y+ch/5, b.w-2*(cw/3), ch*8/5), ch*3/4, bg, bg)
+            }
+            blood_rex.draw_rail_tool(mut c.pixels.view_of_mut(), c.width, b.x+b.w/2, b.y+ch,
+                std.num.min(2*cw, ch), tool, if active || hot { SESSION_INK } else { 0xffa69cb8 })
+        }
+    }
+    let name = if w.rex { w.client.window_caption() } else { "Blood Rex" }
+    let tabs = title_tabs(w)
+    let pitch = w.client.tab_cells()*cw
+    right -= tab_width(w, tabs)
+    let x = right
+    for tab in tabs {
+        let state = if tab.add { blood_rex.Activity.None } else { w.client.tab_activity(tab.slot) }
+        let width = if state == .None { pitch - cw } else { pitch - cw/4 }
+        let extra = if tab.active { close_cells(w)*cw } else { 0u64 }
+        if tab.active { rounded(mut c, box(x, f.y + ch/4, width+extra, ch*3/2), ch/3, 0xff464356, 0xff464356) }
+        if extra != 0 {
+            blood_rex.draw_title_tool(mut c.pixels.view_of_mut(), c.width, x+pitch+cw, f.y+ch, 2*cw, .CloseTab, 0xffffadb8)
+        }
+        let slot = tab.slot
+        let text = if tab.add { "+" } else { "$slot" }
+        let left_pad = if state == .None { (width - text.len()*cw)/2 } else { cw/2 }
+        label(mut c, x + left_pad, y, text,
+            if tab.unread { SESSION_ACCENT } else if tab.add { SESSION_MUTED } else { SESSION_INK }, 1)
+        if state != .None {
+            blood_rex.draw_activity(mut c.pixels.view_of_mut(), c.width, x + pitch - 3*cw/2, f.y + ch,
+                2*cw, state, w.client.activity_phase())
+        }
+        x += pitch+extra
+    }
+    if !rail_toolbar(w) && !tabs.is_empty() && right >= left + 18*cw && !w.client.previewing_remote() {
+        right -= 6*cw
+        interface_label(mut c, w, right, y, 5, "Tabs", SESSION_MUTED, false)
+    }
+    if w.client.previewing_remote() && right >= left + 25*cw {
+        right -= 13*cw
+        let badge = box(right + cw, f.y + ch/4, 11*cw, ch*3/2)
+        rounded(mut c, badge, ch/3, 0xff253e41, 0xff253e41)
+        label(mut c, badge.x + cw, y, "Read only", 0xff80e0cb, 0)
+    }
+    if right > left + cw { interface_label(mut c, w, left, y, (right - left)/cw - 1, name, 0xffddd5ef, true) }
+}

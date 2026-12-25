@@ -1,0 +1,77 @@
+/// Surface and buffer damage occupy different coordinate systems until
+/// commit. Keep a bounding box in each, then clip against the new buffer.
+namespace wayland
+
+@derive(Copy)
+priv struct Bounds {
+    priv left: i64 = 0, priv top: i64 = 0, priv right: i64 = 0, priv bottom: i64 = 0,
+}
+
+@derive(Copy)
+priv struct Damage {
+    priv surface: Bounds = Bounds {}, priv buffer: Bounds = Bounds {},
+}
+
+priv fn union_box(a: Bounds, b: Bounds) -> Bounds {
+    if b.left >= b.right || b.top >= b.bottom { return a }
+    if a.left >= a.right || a.top >= a.bottom { return b }
+    Bounds { left: std.num.min(a.left,b.left), top: std.num.min(a.top,b.top),
+        right: std.num.max(a.right,b.right), bottom: std.num.max(a.bottom,b.bottom) }
+}
+
+priv fn damage(mut pending: Damage, buffer: bool, data: [u8]) fails { Invalid } {
+    exact(data, 4)?
+    let left = signed(data, 0)?
+    let top = signed(data, 1)?
+    let bounds = Bounds { left, top, right: left+signed(data, 2)?, bottom: top+signed(data, 3)? }
+    if buffer { pending.buffer = union_box(pending.buffer, bounds) }
+    else { pending.surface = union_box(pending.surface, bounds) }
+}
+
+// A synchronized child may have multiple waiting snapshots. Its last visible
+// pixels are an unsafe base for incremental updates. Use a full copy there,
+// on geometry changes and for mixed damage with a nontrivial transform.
+priv fn partial(s: Surface, b: Buffer, u: Update, pending: Damage, sync: bool) -> Option<Bounds> {
+    if sync || s.front.w != b.w || s.front.h != b.h || s.front.opaque != b.opaque ||
+        s.pixels.len() != b.w*b.h || b.stride == 0 || u.dx != 0 || u.dy != 0 ||
+        u.scale != s.scale || u.transform != s.transform { return .None }
+    let a = pending.surface
+    let r = pending.buffer
+    if a.left < a.right {
+        if u.transform != 0 || u.view.w != 0 || u.view.dw != 0 || s.view.w != 0 || s.view.dw != 0 { return .None }
+        let k = u.scale.to_i64()
+        r = union_box(r, Bounds { left: a.left*k, top: a.top*k, right: a.right*k, bottom: a.bottom*k })
+    }
+    if r.left >= r.right { return .None }
+    r.left = std.num.max(0i64, r.left)
+    r.top = std.num.max(0i64, r.top)
+    r.right = std.num.min(b.w.to_i64(), r.right)
+    r.bottom = std.num.min(b.h.to_i64(), r.bottom)
+    if r.left >= r.right || r.top >= r.bottom { return .Some(Bounds {}) }
+    let area = (r.right-r.left)*(r.bottom-r.top)
+    if area.to_u64()*2 >= b.w*b.h { .None } else { .Some(r) }
+}
+
+priv fn read_damage(mut pixels: Vec<u32>, obj: Object, r: Bounds) -> u64
+    needs { Linux, std.os.Libc } fails { Invalid }
+{
+    let b = obj.buffer
+    check_pool(obj.fd, b.offset + (b.h-1)*b.stride + b.w*4)?
+    let column = r.left.to_u64()
+    let span = (r.right-r.left).to_u64()
+    if span == b.w && b.stride == span*4 {
+        let start = r.top.to_u64()*span
+        let end = r.bottom.to_u64()*span
+        let bytes = (end-start)*4
+        let n = Linux.pread(obj.fd, mut pixels.items.slice_mut(start, end), bytes, (b.offset+start*4).to_i64()) ?? -1
+        if n != bytes.to_i64() { fail bad("short damage read") }
+        return end-start
+    }
+    for row in r.top.to_u64()..r.bottom.to_u64() {
+        let start = row*b.w + column
+        let offset = b.offset + row*b.stride + column*4
+        let n = Linux.pread(obj.fd, mut pixels.items.slice_mut(start, start+span), span*4, offset.to_i64()) ?? -1
+        if n != (span*4).to_i64() { fail bad("short damage read") }
+    }
+    span*(r.bottom-r.top).to_u64()
+}

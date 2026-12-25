@@ -1,0 +1,245 @@
+namespace desktop
+
+priv fn start_workspace(mut w: Workspace, selection: str, native: bool) {
+    w.native_desktop = native
+    if native && w.rex { w.show_tabs = false }
+    w.home = native || w.rex
+    if !w.rex { return }
+    if selection.is_empty() {
+        if native { toggle_size(mut w) }
+        open_picker(mut w)
+        // Wait for the local socket before issuing a single create request.
+        // A later detach, disconnect or manual search must never create a shell.
+        w.picker.start_new = native
+    }
+    else { w.target = .Some(SessionRequest { name: selection.clone(), mode: .Resolve }) }
+}
+
+priv fn return_home(mut w: Workspace, failed: bool) {
+    reset_pointer(mut w)
+    w.client.reset()
+    w.rex_failed = failed
+    w.home = true
+    w.redraw = true
+    if w.rex {
+        w.picker = Picker {}
+        open_picker(mut w)
+        if failed { w.picker.message = "Connection lost" }
+    }
+}
+
+priv fn desktop_turn(mut w: Workspace, mut t: blood_rex.Transport, now: u64, exit_with_shell: bool = false)
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, pty.PtySys, linuxvt.Console }
+{
+    if w.picker.open && now >= w.picker.refresh_at {
+        refresh_picker(mut w, t, now)
+        if w.picker.start_new && w.picker.loaded {
+            w.picker.start_new = false
+            w.target = .Some(SessionRequest { name: "", mode: .Start })
+        }
+        if w.target is .None { replay_waiting(mut w) }
+    }
+    if std.mem.replace(mut w.target, .None) is .Some(target) {
+        let ready = try {
+            if (target.mode != .Open && target.mode != .Pick) || target.name != w.client.session() {
+                t.attach(mut w.client, target.name, target.mode)?
+            }
+            true
+        } catch {
+            blood_rex.RexError { .. } => false,
+        }
+        if ready {
+            w.home = false
+            w.rex_failed = false
+            close_picker(mut w)
+            replay_waiting(mut w)
+        } else {
+            diagnose(mut w, .RexAttachFailed)
+            w.waiting = WaitingInput {}
+            let message = if target.mode == .Create || target.mode == .Start { "Could not create session" } else { "Session unavailable" }
+            if w.client.session().is_empty() {
+                open_picker(mut w)
+                w.picker.message = message
+                w.picker.refresh_at = 0
+            } else { w.client.sidebar_error(message) }
+            w.redraw = true
+        }
+    }
+    // Never start a local PTY when a Rex attachment is missing.
+    if !t.active() && (w.rex || w.home) { return }
+    let ok = try { t.step(mut w.client, now)?; true } catch {
+        blood_rex.RexError { .. } => false,
+    }
+    if w.client.take_connection_event() is .Some(change) { diagnose(mut w, .Connection(change)) }
+    if !ok || w.client.done() {
+        if !ok { diagnose(mut w, .RexTransportFailed) }
+        t.detach()
+        return_home(mut w, !ok)
+        // Exiting the only shell may end a nested standalone run. A second
+        // space or a graphical application keeps the desktop alive.
+        if exit_with_shell && !w.rex && w.way.front == 0 && !w.way.launch && !w.way.opening { w.done = true }
+        return
+    }
+    if w.way.focused && !w.home && !w.way.shown && render_client(mut w.client, now) {
+        w.way.local_dirty = true
+        w.redraw = true
+    }
+}
+
+priv fn expect(mut w: Workspace, mut t: blood_rex.Transport, needle: str, caption: str = "")
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError }
+{
+    let until = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < until {
+        try { t.step(mut w.client, std.perf.now_ns())? } catch {
+            blood_rex.RexError { message, .. } => fail std.sys.io(.Invalid, message),
+        }
+        if w.client.done() { break }
+        for row in 0..w.client.rows() {
+            let text = w.client.line(row)
+            if needle == "blood-os >" {
+                if row == w.client.cursor_row() && text.trim() == needle &&
+                    (caption.is_empty() || w.client.window_caption() == caption) { return }
+            } else if text.contains(needle) { return }
+        }
+        t.wait(w.client, -1, false)
+    }
+    fail std.sys.io(.TimedOut, needle)
+}
+
+priv fn stop_server(move server: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+    let sent = try { server.signal(.Terminate)?; true } catch { std.sys.IoError { .. } => false }
+    let until = std.perf.now_ns() + 2_000_000_000
+    while sent && server.try_wait() is .None && std.perf.now_ns() < until {
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+    let _ = pty.Pty.kill_and_close(move server)
+}
+
+priv fn private_server(home: str, socket: str) -> pty.Pty
+    needs { std.sys.Env, std.sys.Fs, std.sys.SleepSys, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let exe = std.sys.which("rex", .BinaryOnly) ?? fail std.sys.io(.NotFound, "rex")
+    let startup = "PS1='\\[\\e[38;2;255;116;129m\\]blood-os\\[\\e[0m\\] > '\n"
+    std.sys.write_text("$home/.bash_profile", startup)?
+    std.sys.write_text("$home/.bashrc", startup)?
+    let args: [str; 9] = ["server", "run", "--listen", "unix://$socket", "--state-dir", "$home/state",
+        "--restore=false", "--no-fs", "--log-level=error"]
+    let env: Vec<(str, str)> = [("HOME", home.clone()), ("XDG_RUNTIME_DIR", home.clone()), ("LANG", "C.UTF-8"),
+        ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("SHELL", "/bin/bash")]
+    let server = pty.Pty.spawn(exe, args, pty.SpawnOptions { env: .Clear(move env), cwd: home.clone() })?
+    errdefer stop_server(move server)
+    let until = std.perf.now_ns() + 4_000_000_000
+    while !std.sys.Fs.exists(socket)? {
+        if std.perf.now_ns() > until { fail std.sys.io(.TimedOut, socket) }
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+    move server
+}
+
+@derive(Copy, Eq)
+priv enum RexScene { Terminal, Panes, Palette, Launcher, Activity, SessionMenu }
+
+/// Exercise a real server and client, with a disposable login directory and no saved sessions.
+priv fn preview(mut w: Workspace, output: str, scene: RexScene)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys, std.os.Libc, pty.PtySys, Display,
+        linuxvt.Console, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, image.Error }
+{
+    let dir = std.test.TempDir.with_prefix("bo")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let home = dir.path()
+    let socket = "$home/rex.sock"
+    let server = private_server(home, socket)?
+    defer stop_server(move server)
+    let t = blood_rex.Transport.new(socket, home)
+    defer blood_rex.Transport.close(move t)
+    start_workspace(mut w, "", true)
+    desktop_turn(mut w, mut t, std.perf.now_ns())
+    if !t.active() { fail std.sys.io(.Invalid, "Rex startup") }
+    expect(mut w, mut t, "blood-os >")?
+    if scene != .Terminal {
+        preview_panes(mut w, mut t)?
+        if scene == .Activity {
+            w.client.toggle_activity()
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+        } else if scene == .SessionMenu {
+            let b = client_bounds(w)
+            let x = rail_edge(w)+3*w.cell_width
+            let y = b.y+4*w.cell_height
+            pointer_report(mut w, .Motion { x: x.to_f64(), y: y.to_f64(), absolute: true }, 0)
+            pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
+            pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
+            if !w.client.actions_open() { fail std.sys.io(.Invalid, "Rex session menu") }
+        } else if scene == .Palette {
+            w.client.title_command(.Palette)
+            if !w.client.actions_open() { fail std.sys.io(.Invalid, "Rex command palette") }
+        }
+    } else {
+        for command in ["uname -sm", "rex version"] {
+            for cp in command.chars() { handle_key(mut w, cp, 0, terminal.KEY_PRESS, .None) }
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            expect(mut w, mut t, if command == "uname -sm" { "Linux " } else { "api: revision" })?
+            expect(mut w, mut t, "blood-os >")?
+        }
+    }
+    let _ = render_client(mut w.client, std.perf.now_ns())
+    let wall = canvas(w)
+    wallpaper(mut wall)
+    let frame = canvas(w)
+    compose(mut frame, wall, w)
+    if scene == .Launcher { w.way.enabled = true; toggle_launcher(mut w); draw_launcher(mut frame, w) }
+    arrow(mut frame, w.px.to_u64(), w.py.to_u64())
+    save(frame, output)?
+    std.sys.Stdio.eprintln("Verified native Blood Rex through a private Rex server. Wrote $output")
+}
+
+/// A reproducible three-pane scene driven through the same input and Rex
+/// paths as the desktop. OSC reports stand in for Codex on this test server.
+priv fn preview_panes(mut w: Workspace, mut t: blood_rex.Transport)
+    needs { std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, linuxvt.Console, std.sys.Process,
+        std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError }
+{
+    handle_key(mut w, 'r', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    desktop_paste(mut w, "Blood OS / Main")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    desktop_turn(mut w, mut t, std.perf.now_ns())
+    for (i, title, command, output) in [
+        (0u64, "Workspace", "uname -sm", "Linux "),
+        (1u64, "Rex client", "rex version", "api: revision"),
+        (2u64, "Build tools", "git --version", "git version"),
+        (3u64, "System", "uname -sm", "Linux "),
+    ] {
+        if i == 1 { handle_key(mut w, 't', terminal.MOD_SUPER, terminal.KEY_PRESS, .None) }
+        if i == 2 { w.client.title_command(.SplitRight) }
+        if i == 3 { w.client.title_command(.SplitDown) }
+        if i > 0 { expect(mut w, mut t, "blood-os >")? }
+        // The foreground command can briefly own an OSC sent before it
+        // starts. Let Bash report again once it has the terminal back.
+        let report = if i == 1 { "\\[\\e]7501;state=working:app=codex\\a\\]" }
+            else if i == 2 { "\\[\\e]7501;state=done:app=codex\\a\\]" } else { "" }
+        let prefix = "$report\\[\\e]0;$title\\a\\]"
+        desktop_paste(mut w, "unset PROMPT_COMMAND; PS1='$prefix'\"$$PS1\"; printf '\\033[2J\\033[H'")
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        desktop_paste(mut w, command)
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        expect(mut w, mut t, output)?
+        // Titles travel on the control socket and can lag the PTY prompt.
+        // Capture every pane's reported name before moving focus elsewhere.
+        expect(mut w, mut t, "blood-os >", title)?
+    }
+    handle_key(mut w, terminal.KEY_LEFT, terminal.MOD_SUPER | terminal.MOD_ALT, terminal.KEY_PRESS, .None)
+    let deadline = std.perf.now_ns() + 3_000_000_000
+    loop {
+        desktop_turn(mut w, mut t, std.perf.now_ns())
+        if w.client.tab_activity(2) == .Working && w.client.window_caption() == "Rex client" && w.client.codex_active() { break }
+        if std.perf.now_ns() >= deadline {
+            if w.client.window_caption() != "Rex client" { fail std.sys.io(.TimedOut, "Rex preview focus or title") }
+            if w.client.tab_activity(2) != .Working { fail std.sys.io(.TimedOut, "Rex preview activity") }
+            fail std.sys.io(.TimedOut, "Rex preview Codex badge")
+        }
+        let _ = std.sys.SleepSys.usleep(5000)
+    }
+}

@@ -1,0 +1,135 @@
+/// Run the native event loop, VT crash guard, renderer and libpam inside
+/// a disposable build. The only policy directory is this test's temporary
+/// one. It has no account lookup, real console devices or user launcher.
+namespace desktop
+
+priv fn build_greeter_simulator(home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    prepare_simulator(home)?
+    let dest = "$home/compositor/signin"
+    std.sys.Fs.make_dir_all("$home/policy")?
+    let pam = std.sys.Fs.read_text("$dest/pam.blood")?
+    let policy = pam.replace("conv: Conversation, mut handle: u64) -> i32 = \"pam_start\"",
+        "conv: Conversation, config: std.ffi.CStr, mut handle: u64) -> i32 = \"pam_start_confdir\"")
+        .replace("name, conv, mut handle)", "name, conv, c\"$home/policy\", mut handle)")
+    if !policy.contains("pam_start_confdir") || !policy.contains("$home/policy") {
+        fail std.sys.io(.Invalid, "test policy")
+    }
+    std.sys.write_text("$dest/pam.blood", policy)?
+    let source = std.sys.Fs.read_text("$dest/console.blood")?
+    // Simulate a cold panel. Every successful run must have survived a
+    // missing output and a modeset failure with a live keyboard guard first.
+    let fixture = source.replace("foreground_vt(1)", "true")
+        .replace("let waiting = false", "let waiting = false\n    let probes = 0u64")
+        .replace("let flags = ConsoleSys.prepare", "probes += 1\n            let flags = ConsoleSys.prepare")
+        .replace("else if Display.open", "else if probes == 1 || Display.open")
+        .replace("entered && Display.start()", "entered && probes > 2 && Display.start()")
+        .replace("+ 6_000_000_000", "+ 800_000_000")
+        .replace("open_pointer(mut keys.seat)", "false")
+        .replace("open_font(false)", "open_font(true)")
+    if !fixture.contains("probes += 1") || !fixture.contains("probes == 1 ||") || !fixture.contains("probes > 2") {
+        fail std.sys.io(.Invalid, "cold display fixture")
+    }
+    std.sys.write_text("$dest/console.blood", fixture)?
+    let launcher = std.sys.Fs.read_text("$dest/session.blood")?
+    if !launcher.contains("[path.clone(), \"--desktop\"]") { fail std.sys.io(.Invalid, "desktop launcher") }
+    std.sys.write_text("$dest/session.blood", launcher.replace("/usr/local/lib/blood-login/session", "/usr/bin/true"))?
+    let entry = """
+namespace desktop
+
+@export("desktop_simulate")
+pub fn simulate() -> u8 {
+    provide { linuxvt.Native, std.sys.SystemEnv, std.sys.SystemFs, Login, Pam, TerminalMode, PrivateInput, LibInput, SignInInput,
+        WallClock, std.os.Libc, std.mem.Arena, std.Unsafe, AccountSys, std.sys.ProcSys } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver, VirtualScreen } {
+                let t = Transaction {}
+                defer end_transaction(mut t)
+                if show_login("alex", mut t) is .Some(name) {
+                    if !t.authenticated || name != "alex" || !same_account(t, c"alex") { return 3 }
+                    if Pam.credentials(t.handle, 2) != 0 { return 4 }
+                    t.credentials = true
+                    if Pam.open(t.handle, 0) != 0 { return 5 }
+                    t.opened = true
+                    // Keep our own uid and gid. Only run true, never a login shell.
+                    let account = Account { user: name, home: "/", shell: "/usr/bin/true",
+                        uid: AccountSys.uid(), gid: AccountSys.gid() }
+                    let env = session_env(t, account) ?? return 6
+                    if env.get("USER") != .Some("alex") || env.get("HOME") != .Some("/") { return 7 }
+                    if account.uid == 0 { return 0 }
+                    let pid = AccountSys.fork()
+                    if pid == 0 {
+                        let result = launch_user(account, c"/", env) ?? 127
+                        AccountSys.exit(result)
+                    }
+                    if pid > 0 && wait_for_user(pid) { return 0 }
+                    return 8
+                }
+                2u8
+            }
+        }
+    }
+}
+"""
+    std.sys.write_text("$dest/simulate.blood", entry)?
+    let build = std.sys.command("blood")
+    build.args = ["build", "--release", "desktop.simulate", "-o", "simulator"]
+    build.cwd = home.clone()
+    build.timeout_ns = 120_000_000_000
+    checked(build)?
+}
+
+priv fn run_greeter_simulator(home: str, action: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let env: Vec<(str, str)> = [("HOME", home.clone()), ("TERM", "linux"), ("LANG", "C"),
+        ("PATH", "/usr/bin"), ("BLOOD_OS_TEST_DISPLAY_FAILURE", action.clone())]
+    std.sys.Fs.write_atomic("$home/mode", b"\x03\x00\x00\x00")?
+    let account = if action == "deny" { "pam_deny.so" } else { "pam_permit.so" }
+    std.sys.write_text("$home/policy/login",
+        "auth required pam_permit.so\naccount required $account\nsession required pam_permit.so\n")?
+    let frame = "$home/frame.rgb"
+    if std.sys.Fs.exists(frame)? { std.sys.Fs.remove(frame)? }
+    let job = pty.Pty.spawn("$home/simulator", [], pty.SpawnOptions { env: .Clear(move env), cwd: home.clone() })?
+    defer { let _ = pty.Pty.kill_and_close(move job) }
+    if action != "open" && action != "start" {
+        wait_path(frame)?
+        assert std.sys.Fs.read("$home/mode")?[0] == 2
+        let first = std.sys.Fs.read(frame)?
+        std.sys.Fs.remove(frame)?
+        // Tab into the username field.
+        job.write_all(b"\x0f\x8f")?
+        wait_path(frame)?
+        let second = std.sys.Fs.read(frame)?
+        assert second.len() == first.len() && second != first
+        if action == "cancel" { job.write_all(b"\x1d\x38\x01")? }
+        else { job.write_all(b"\x0f\x8f\x2d\xad\x1c\x9c")? } // Tab, X, Enter
+    }
+    let deadline = std.perf.now_ns() + 6_000_000_000
+    while job.try_wait() is .None {
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "greeter $action") }
+        let _ = std.sys.SleepSys.usleep(5000)
+    }
+    let expected = if action == "accept" { 0u32 } else { 2u32 }
+    assert job.try_wait() == .Some(pty.ExitStatus.Exited(expected))
+    assert std.sys.Fs.read("$home/mode")?[0] == 3
+    let tty = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(job.wait_handle().as_raw_fd() ?? -1, 0x5401, mut tty)?
+    assert (tty.load_u32_le(12) & 11) == 11
+}
+
+test "native greeter restores the VT on input, PAM account denial and display failures" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.os.Libc,
+        std.sys.SleepSys, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("signin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        build_greeter_simulator(home)?
+        for action in ["open", "start", "cancel", "deny", "accept"] {
+            std.sys.Stdio.eprintln("Simulating $action")
+            run_greeter_simulator(home, action)?
+        }
+    }
+}

@@ -1,0 +1,39 @@
+namespace desktop
+
+priv fn backdrop(mut c: Canvas) {
+    let w = c.width.to_f64()
+    let h = c.height.to_f64()
+    for y in 0..c.height {
+        let v = (y.to_f64() / h - 0.44) * 1.55
+        for x in 0..c.width {
+            let u = (x.to_f64() / w - 0.50) * 1.8
+            let g = std.num.max(0.0, 1.0 - u*u - v*v)
+            let glow = (256.0 * g*g).to_u32()
+            c.pixels[y * c.width + x] = mix(0xff120f20, 0xff30243f, glow)
+        }
+    }
+}
+
+/// Radius and bounds in physical pixels. Coverage varies over the final
+/// pixel at the edge so small buttons stay round at 1x as well as 2x.
+priv fn rounded(mut c: Canvas, b: Bounds, radius: u64, top: u32, bottom: u32) {
+    let r = std.num.min(radius, std.num.min(b.w, b.h) / 2).to_f64()
+    for y in 0..b.h {
+        if b.y + y >= c.height { break }
+        let color = mix(top, bottom, (y * 256 / b.h).to_u32())
+        let dy = std.num.max(0.0, r - std.num.min(y, b.h - y - 1).to_f64() - 0.5)
+        for x in 0..b.w {
+            if b.x + x >= c.width { break }
+            let dx = std.num.max(0.0, r - std.num.min(x, b.w - x - 1).to_f64() - 0.5)
+            let alpha = r + 0.5 - std.f64.sqrt(dx*dx + dy*dy)
+            let j = (b.y + y)*c.width + b.x + x
+            if alpha >= 1.0 { c.pixels[j] = color }
+            else if alpha > 0.0 { c.pixels[j] = mix(c.pixels[j], color, (alpha * 256.0).to_u32()) }
+        }
+    }
+}
+
+priv fn pill(mut c: Canvas, b: Bounds, r: u64, fill: u32, outline: u32, edge: u64) {
+    if edge > 0 { rounded(mut c, b, r, outline, outline) }
+    rounded(mut c, box(b.x + edge, b.y + edge, b.w - edge*2, b.h - edge*2), r - edge, fill, fill)
+}

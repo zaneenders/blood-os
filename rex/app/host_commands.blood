@@ -1,0 +1,160 @@
+/// Only the local UI may edit the attached local server's host list.
+/// Pending changes belong to the menu so Esc and disconnect both discard them.
+namespace blood_rex
+
+@derive(Copy, Eq)
+priv enum HostOp { Idle, Pick, Add, Remove }
+
+priv struct HostTask {
+    priv op: HostOp = .Idle,
+    priv label: str = "",
+    priv endpoint: str = "",
+    priv id: str = "",
+    priv revision: str = "",
+}
+
+priv fn local_hosts(w: Workspace) -> bool {
+    w.rex && !w.done && !w.session_id.is_empty() && !remote_blocked(w) && !previewing(w) &&
+        w.remote.host.is_empty() && w.remote.address.is_empty() && w.sidebar.live_host.is_empty() &&
+        w.sidebar.host.is_empty() && !selecting_session(w.sidebar) && !w.layout.forwarded.contains(active_block(w))
+}
+
+priv fn add_host_command() -> RexCommand {
+    RexCommand { kind: .File, id: "host.add", title: "Add Saved Host", prompt: "Host label (1 to 64 characters)" }
+}
+
+priv fn host_commands(mut items: Vec<RexCommand>, w: Workspace) {
+    if !local_hosts(w) { return }
+    items.push(add_host_command())
+    items.push(RexCommand { kind: .File, id: "host.remove", title: "Remove Saved Host" })
+}
+
+priv fn host_label_ok(label: str) -> bool {
+    !label.is_empty() && label == label.trim() && std.text.char_count(label) <= 64 && action_label(label) == label
+}
+
+// Parse without resolving, opening a connection or asking SSH for credentials.
+// Do not store passwords, query parameters, fragments or an ambiguous scheme.
+priv fn host_endpoint_ok(address: str) -> bool {
+    if address.len() > 2048 { return false }
+    let ssh = address.starts_with("ssh://")
+    if !ssh && !address.starts_with("https://") && !address.starts_with("http://") { return false }
+    let url = std.url.parse_view(address) ?? { return false }
+    if url.query is .Some(_) || url.fragment is .Some(_) || url.port is .Some(0) { return false }
+    let target = address[url.scheme.len()+3..address.len()]
+    if target.ends_with(":") || target.contains(":/") || target.starts_with("@") { return false }
+    if !ssh && (address.contains("@") || url.path != "/") { return false }
+    if ssh {
+        if url.userinfo.starts_with("-") || url.path.contains("//") || url.path.contains("/..") { return false }
+        for i in 0..url.userinfo.len() {
+            let ch = url.userinfo.byte(i)
+            if !std.text.is_ascii_alnum(ch) && ch != '.' && ch != '_' && ch != '-' { return false }
+        }
+        for i in 0..url.path.len() {
+            let ch = url.path.byte(i)
+            if !std.text.is_ascii_alnum(ch) && ch != '.' && ch != '_' && ch != '-' && ch != '/' { return false }
+        }
+    }
+    (try tls.ServerName.parse(url.host)) is .Ok(_)
+}
+
+priv fn host_action(mut w: Workspace, item: RexCommand, arg: str, first: str) -> bool {
+    if item.id != "host.add" && item.id != "host.remove" { return false }
+    if !local_hosts(w) { close_menu(mut w); action_notice(mut w, "Return to the local session first"); return true }
+    if item.id == "host.remove" {
+        if w.actions.menu.kind == .Commands { w.actions.menu.host.op = .Pick }
+        else if w.actions.menu.host.label != arg { w.actions.menu.error = "Type the host label exactly" }
+        else { w.actions.menu.host.op = .Remove }
+    } else if first.is_empty() {
+        if !host_label_ok(arg) { w.actions.menu.error = "Use 1 to 64 characters without outer spaces"; return true }
+        begin_menu(mut w, ActionMenu { kind: .Argument, title: "Add Saved Host  $arg", items: [item.clone()],
+            hint: "https://host, ssh://user@host or http://host:port", confirm: "Save locally. Rex may test the connection",
+            first_arg: arg.clone(), target: active_block(w) })
+    } else if !host_endpoint_ok(arg) {
+        w.actions.menu.query = ""
+        w.actions.menu.cursor = 0
+        w.actions.menu.error = "Use a network URL without a password or token"
+    } else {
+        w.actions.menu.host = HostTask { op: .Add, label: first.clone(), endpoint: arg.clone() }
+    }
+    true
+}
+
+// hosts.list includes declarations from init.lua. Removing one would hide
+// it on the server without editing the declaration in the config file.
+priv fn removable_hosts(data: std.json.Value) -> ActionMenu {
+    let menu = ActionMenu { kind: .Targets, title: "Remove Saved Host", operation: "host.remove",
+        hint: "Search by name or ID", host: HostTask { revision: text_field(data, "hash") } }
+    let .Some(rows) = data.get_view("hosts") else { return menu }
+    if menu.host.revision.is_empty() { return menu }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        if row.get_view("source") is .Some(_) { continue }
+        let id = text_field(row, "id")
+        let label = text_field(row, "label")
+        if id.starts_with("host:") && host_label_ok(label) { choice(mut menu, id, label, "") }
+    }
+    menu
+}
+
+priv fn confirm_host_removal(mut w: Workspace) {
+    let menu = w.actions.menu
+    let row = menu.items[menu.matches[menu.selected]]
+    let task = HostTask { id: row.id.clone(), label: row.title.clone(), revision: menu.host.revision.clone() }
+    let command = RexCommand { kind: .File, id: "host.remove", title: menu.title.clone() }
+    begin_menu(mut w, ActionMenu { kind: .Argument, title: command.title.clone(), items: [command],
+        hint: "Type ${task.label} exactly", confirm: "Remove ${task.label} from saved hosts",
+        host: task, target: active_block(w) })
+}
+
+priv fn apply_host_task(mut c: RexControl, mut w: Workspace, task: HostTask) -> str
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if task.op == .Add {
+        if !host_label_ok(task.label) || !host_endpoint_ok(task.endpoint) { return "Invalid saved host" }
+        // Leave the ID out so Rex assigns a new one. Duplicate labels are
+        // rejected by the server without updating the original record.
+        let host = "{\"label\":${quoted(task.label)},\"endpoints\":[${quoted(task.endpoint)}]}"
+        let reply = rpc(mut c, "hosts.put", "{\"host\":$host}")?
+        c.hosts_changed = true
+        if !text_field(field(reply, "host"), "id").starts_with("host:") { return "Could not verify saved host" }
+        return "Saved ${task.label}"
+    }
+    let data = rpc(mut c, "hosts.list", "{}")?
+    let menu = removable_hosts(data)
+    if task.op == .Pick {
+        if menu.items.is_empty() { return "No removable saved hosts" }
+        menu.target = active_block(w)
+        begin_menu(mut w, move menu)
+        return ""
+    }
+    c.hosts_changed = true
+    if !task.revision.is_empty() && menu.host.revision == task.revision {
+        for row in menu.items {
+            if row.id != task.id || row.title != task.label { continue }
+            let reply = rpc(mut c, "hosts.remove", "{\"id\":${quoted(task.id)}}")?
+            if field(reply, "removed").as_bool() ?? false { return "Removed ${task.label}" }
+            break
+        }
+    }
+    "Host list changed. Choose again"
+}
+
+priv fn service_hosts(mut c: RexControl, mut w: Workspace) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if w.actions.menu.host.op == .Idle { return false }
+    let task = std.mem.replace(mut w.actions.menu.host, HostTask {})
+    let local = local_hosts(w) && !c.disconnected && !c.ended && c.session == w.session_id &&
+        !c.path.socket.is_empty() && c.path.address is .None && c.tunnel is .None &&
+        w.actions.menu.target == active_block(w) && w.actions.menu.window == selected_window(w)
+    close_menu(mut w)
+    if !local { action_notice(mut w, "Local session changed"); return true }
+    let notice = try { apply_host_task(mut c, mut w, task)? } catch {
+        // The server's error text may contain an existing private endpoint.
+        RexError { rejected: true, .. } => "Rex declined the host change",
+        _ => ?,
+    }
+    if !notice.is_empty() { action_notice(mut w, notice) }
+    true
+}

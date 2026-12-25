@@ -1,0 +1,90 @@
+namespace desktop
+
+test "native clipboard login address is private, isolated and safe to reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "clip-login")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let path = "$home/blood-clipboard"
+        {
+            let native = open_clipboard(home, true)?
+            defer close_hub(move native)
+            assert native.path == path
+            assert (std.sys.stat_mode(std.os.lstat(path)?) & 0o777) == 0o600
+            let nested = open_clipboard(home, false)?
+            defer close_hub(move nested)
+            assert nested.path != path
+        }
+        assert !std.sys.Fs.exists(path)?
+        {
+            let first = open_clipboard(home, true)?
+            defer close_hub(move first)
+            let listener = open_clipboard(home, true)?
+            defer close_hub(move listener)
+            assert first.path == path && listener.path != path
+        }
+        assert !std.sys.Fs.exists(path)?
+        {
+            let again = open_clipboard(home, true)?
+            defer close_hub(move again)
+            assert again.path == path
+            std.sys.Fs.rename(path, "$path.old")?
+            std.sys.write_text(path, "other process")?
+        }
+        assert std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(path)? == "other process"
+    }
+}
+
+test "local clipboard rejects partial, expired, invalid and oversized writes without losing text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "clip-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let hub = open_clipboard(dir.path(), false)?
+        defer close_hub(move hub)
+        let clip = Clipboard { text: "before" }
+        let client = std.os.unix_connect_nonblocking(hub.path)?
+        defer std.os.close_quiet(move client)
+        assert std.os.send(client, b"\x02\x00")? == 2
+        clip_clients(mut hub, mut clip, 1)
+        assert clip.text == "before" && hub.peers.len() == 1
+        assert std.os.send(client, b"\x00\x00ok")? == 4
+        clip_clients(mut hub, mut clip, 2)
+        assert clip.text == "ok" && clip.revision == 1 && hub.peers.is_empty()
+        for bad in ["\x01\x00\x00\x00\x00", "\x00\x00\x40\x00", "\x03\x00\x00\x00x"] {
+            let fd = std.os.unix_connect_nonblocking(hub.path)?
+            defer std.os.close_quiet(move fd)
+            let payload = std.bytes.of_str(bad)
+            let _ = std.os.send(fd, payload.view_of())?
+            clip_clients(mut hub, mut clip, 10)
+            clip_clients(mut hub, mut clip, 2_000_000_011)
+            assert clip.text == "ok" && clip.revision == 1 && hub.peers.is_empty()
+        }
+        let malformed = std.bytes.Bytes.new()
+        malformed.push_u32_le(1)
+        malformed.push_bytes(b"\xff")
+        assert clip_message(malformed).is_none()
+    }
+}
+
+test "physical Command shortcuts translate for the focused Wayland app without leaking to Rex" {
+    provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let w = sample()
+                w.way.enabled = true
+                w.way.shown = true
+                let keys = ConsoleKeys {}
+                keys.layout[46] = 0x0b63
+                keys.layout[47] = 0x0b76
+                keys.layout[45] = 0x0b78
+                desktop_console_input(mut keys, mut w, b"\x7d\x2e\xae\x2f\xaf\x2d\xad\xfd")
+                assert w.way.events.len() == 5 && w.client.take_input().is_empty()
+                assert w.way.events[1] is .Key { evdev: 46, mods: 4 }
+                assert w.way.events[2] is .Key { evdev: 47, mods: 4 }
+                assert w.way.events[3] is .Key { evdev: 45, mods: 4 }
+                assert console_mods(keys) == 0
+            }
+        }
+    }
+}

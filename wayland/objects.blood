@@ -1,0 +1,319 @@
+namespace wayland
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Display, Registry, Callback, Compositor, Surface, Region, Shm, Pool, Buffer,
+    Output, Seat, Pointer, Keyboard, Touch, Shell, Positioner, Xdg, Top, Popup,
+    Subcompositor, Subsurface, Cursor, Fixes, Manager, Device, Source, Offer, DragIcon,
+    Viewporter, Viewport, SinglePixel,
+}
+
+@derive(Copy)
+priv struct Position {
+    priv w: i32 = 0, priv h: i32 = 0, priv x: i32 = 0, priv y: i32 = 0,
+    priv ax: i32 = 0, priv ay: i32 = 0, priv aw: i32 = 0, priv ah: i32 = 0,
+    priv has_rect: bool = false, priv reactive: bool = false,
+    priv anchor: u32 = 0, priv gravity: u32 = 0, priv constraints: u32 = 0,
+}
+
+@derive(Copy)
+priv struct Buffer {
+    priv offset: u64 = 0, priv w: u64 = 0, priv h: u64 = 0,
+    priv stride: u64 = 0, priv opaque: bool = false, priv color: u32 = 0,
+}
+
+@derive(Copy)
+priv struct Object {
+    priv kind: Kind,
+    priv version: u32 = 1,
+    priv surface: u32 = 0,
+    priv fd: i32 = -1, priv size: u64 = 0,
+    priv buffer: Buffer = Buffer {},
+}
+
+priv struct Surface {
+    priv app_id: str = "",
+    priv id: u32, priv xdg: u32 = 0, priv role: u32 = 0,
+    priv kind: Kind = .Surface, priv parent: u32 = 0,
+    priv title: str = "", priv configured: bool = false, priv acked: bool = false,
+    priv configures: Vec<u32> = [], priv wm: u32 = 0, priv version: u32 = 1,
+    priv activated: bool = true, priv transient: u32 = 0,
+    priv min_w: i64 = 0, priv min_h: i64 = 0, priv max_w: i64 = 0, priv max_h: i64 = 0,
+    priv grabbed: bool = false, priv dismissed: bool = false, priv position: Position = Position {},
+    priv desired: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    priv popup_serial: u32 = 0, priv popup_apply: bool = false,
+    priv x: i64 = 0, priv y: i64 = 0,
+    priv geometry: Option<Rect> = .None, priv pending_geometry: Option<Rect> = .None,
+    priv viewport: u32 = 0, priv view: Viewport = Viewport {}, priv pending_view: Viewport = Viewport {},
+    priv transform: u32 = 0, priv pending_transform: u32 = 0,
+    priv input: Region = Region {}, priv pending_input: Option<Region> = .None,
+    priv dx: i64 = 0, priv dy: i64 = 0,
+    priv stack: Vec<Placement> = [Placement { id: 0 }],
+    priv pending_stack: Vec<Placement> = [Placement { id: 0 }],
+    priv sync: bool = true, priv entered: bool = false,
+    priv releases: Vec<u32> = [],
+    priv popup_w: i64 = 0, priv popup_h: i64 = 0,
+    priv scale: u64 = 1, priv pending_scale: u64 = 1,
+    priv pending: Option<u32> = .None,
+    priv damage: Damage = Damage {},
+    priv frames: Vec<u32> = [],
+    priv front: Buffer = Buffer {},
+    priv pixels: Vec<u32> = [],
+    priv order: u64 = 0,
+    priv fullscreen: bool = false, priv maximized: bool = true,
+}
+
+priv struct Peer {
+    priv pid: i32 = 0,
+    priv local_window: bool = false,
+    priv io: Stream, priv data: DataState = DataState {}, priv drag: Drag = Drag {},
+    priv objects: Map<u32, Object> = Map.new<u32, Object>(),
+    priv surfaces: Vec<Surface> = [],
+    priv positions: Map<u32, Position> = Map.new<u32, Position>(),
+    priv updates: Vec<Update> = [], priv regions: Map<u32, Region> = Map.new<u32, Region>(),
+    priv callbacks: Vec<u32> = [],
+    priv width: u32, priv height: u32, priv key_size: u32,
+    priv serial: u32 = 0, priv dirty: bool = false,
+    priv retained: u32 = 0, priv copied: u64 = 0, priv requests: u64 = 0, priv resume: bool = false,
+    priv pointer: u32 = 0, priv focus: u32 = 0, priv mods: u32 = 0,
+    priv keys: Vec<u32> = [], priv locked: u32 = 0,
+    priv click_serial: u32 = 0, priv pointer_x: i64 = 0, priv pointer_y: i64 = 0,
+    priv enter_serial: u32 = 0, priv buttons: u32 = 0,
+    priv hot_x: i64 = 0, priv hot_y: i64 = 0, priv cursor: Option<u32> = .None,
+    priv trace: bool = false,
+}
+
+priv fn peer(fd: i32, width: u32, height: u32, key_size: u32) -> Peer {
+    let c = Peer { io: Stream { fd }, width, height, key_size }
+    c.objects.insert(1, Object { kind: .Display })
+    c
+}
+
+priv fn serial(mut c: Peer) -> u32 {
+    c.serial = std.u32.wrapping_add(c.serial, 1)
+    if c.serial == 0 { c.serial = 1 }
+    c.serial
+}
+
+priv fn object(c: Peer, id: u32, kind: Kind) -> Object fails { Invalid } {
+    let obj = c.objects.get(id) ?? fail bad("unknown object $id")
+    if obj.kind != kind { fail bad("expected $kind at $id") }
+    obj
+}
+
+priv fn index_of(c: Peer, id: u32) -> u64 fails { Invalid } {
+    index_of_surface(c.surfaces, id)?
+}
+priv fn index_of_surface(surfaces: Vec<Surface>, id: u32) -> u64 fails { Invalid } {
+    for i in 0..surfaces.len() { if surfaces[i].id == id { return i } }
+    fail bad("invalid surface $id")
+}
+
+priv fn check_id(c: Peer, id: u32) fails { Invalid } {
+    if id == 0 || id >= 0xff000000 || c.objects.contains(id) || c.objects.len() >= 2048 {
+        fail protocol_error(1, 0, "invalid or duplicate object $id")
+    }
+}
+
+priv fn create(mut c: Peer, id: u32, obj: Object) fails { Invalid } {
+    check_id(c, id)?
+    c.objects.insert(id, obj)
+}
+
+priv fn forget(mut c: Peer, id: u32) {
+    let _ = c.objects.remove(id)
+    if id < 0xff000000 { event(mut c.io, 1, 1, [id]) }
+}
+
+priv fn callback(mut c: Peer, id: u32, value: u32) {
+    event(mut c.io, id, 0, [value])
+    forget(mut c, id)
+}
+
+priv fn remove_object(mut c: Peer, id: u32) needs { std.os.Libc } fails { Invalid } {
+    let obj = c.objects.get(id) ?? fail bad("destroy of unknown object")
+    if obj.kind == .Source {
+        if id == c.data.owner { c.data.owner = 0 }
+        if id == c.drag.source { end_drag(mut c, false) }
+        let offers = Vec.new<u32>()
+        for key in c.data.offers.keys_view() {
+            if (c.data.offers.get(key) ?? continue).source == id { offers.push(key) }
+        }
+        for key in offers {
+            let offer = c.data.offers.get(key) ?? continue
+            offer.stale = true
+            c.data.offers.insert(key, offer)
+        }
+        let _ = c.data.sources.remove(id)
+    } else if obj.kind == .Offer {
+        if id == c.drag.offer { c.drag.offer = 0 }
+        if c.data.offers.remove(id) is .Some(offer) && !offer.stale && offer.dropped && offer.source != 0 && c.data.sources.contains(offer.source) {
+            event(mut c.io, offer.source, 2, [])
+        }
+    } else if obj.kind == .Device && c.drag.device == id {
+        end_drag(mut c, true)
+    } else if obj.kind == .Shell {
+        for s in c.surfaces {
+            if s.wm == id && s.xdg != 0 { fail protocol_error(id, 1, "live xdg surfaces") }
+        }
+    } else if obj.kind == .Positioner {
+        let _ = c.positions.remove(id)
+    } else if obj.kind == .Surface {
+        let i = index_of(c, id)?
+        if c.surfaces[i].role != 0 { fail protocol_error(id, 4, "surface still has a role object") }
+        forget_updates(mut c, id)
+        let frames = std.mem.take(mut c.callbacks)
+        for cb in frames {
+            let callback = c.objects.get(cb) ?? continue
+            if callback.surface == id { forget(mut c, cb) }
+            else { c.callbacks.push(cb) }
+        }
+        let gone = c.surfaces.remove(i) ?? fail bad("lost surface")
+        for frame in gone.frames { forget(mut c, frame) }
+        for cb in gone.releases { forget(mut c, cb) }
+        if c.focus == id { c.focus = 0; c.mods = 0; c.locked = 0; c.keys.clear() }
+        if c.pointer == id { c.pointer = 0; c.buttons = 0; c.cursor = .None }
+        if c.cursor == .Some(id) { c.cursor = .None }
+        if c.drag.icon == id { c.drag.icon = 0 }
+        if c.drag.target == id { end_drag(mut c, true) }
+        for s in mut c.surfaces { if s.parent == id { s.parent = 0; s.pixels = []; s.front = Buffer {}; s.order = 0 } }
+        // A stale role must never refer to a newly allocated surface with the same ID.
+        for child in [gone.xdg, gone.role, gone.viewport] {
+            if child != 0 && c.objects.lookup(child) is .Some(old) {
+                let inert = old
+                inert.surface = 0
+                c.objects.insert(child, inert)
+            }
+        }
+        c.dirty = true
+    } else if obj.kind == .Viewport {
+        if obj.surface != 0 {
+            let i = index_of(c, obj.surface)?
+            c.surfaces[i].viewport = 0
+            c.surfaces[i].pending_view = Viewport {}
+        }
+    } else if obj.kind == .Region {
+        let _ = c.regions.remove(id)
+    } else if obj.kind == .Buffer {
+        for s in mut c.surfaces { if s.pending == .Some(id) { s.pending = .None } }
+    } else if obj.surface != 0 && obj.kind != .Callback {
+        let i = index_of(c, obj.surface)?
+        if obj.kind == .Xdg {
+            if c.surfaces[i].role != 0 { fail protocol_error(id, 6, "xdg role still live") }
+            c.surfaces[i].xdg = 0
+            c.surfaces[i].wm = 0
+            c.surfaces[i].geometry = .None
+            c.surfaces[i].pending_geometry = .None
+        } else {
+            if obj.kind == .Popup {
+                for s in c.surfaces {
+                    if s.kind == .Popup && s.parent == obj.surface && !s.dismissed {
+                        fail protocol_error(s.wm, 2, "popup still has a child")
+                    }
+                }
+                c.surfaces[i].grabbed = false
+                c.surfaces[i].popup_serial = 0
+                c.surfaces[i].popup_apply = false
+                c.surfaces[i].popup_w = 0
+                c.surfaces[i].popup_h = 0
+                c.surfaces[i].x = 0
+                c.surfaces[i].y = 0
+            }
+            if obj.kind == .Top { unmap_toplevel(mut c, i) }
+            forget_updates(mut c, obj.surface)
+            c.surfaces[i].parent = 0
+            c.surfaces[i].role = 0
+            c.surfaces[i].order = 0
+            c.surfaces[i].front = Buffer {}
+            c.surfaces[i].configures.clear()
+            c.surfaces[i].pixels = []
+            c.surfaces[i].configured = false
+            c.surfaces[i].acked = false
+            c.dirty = true
+        }
+    }
+    if obj.fd >= 0 && c.retained > 0 { c.retained -= 1 }
+    drop_fd(obj.fd)
+    forget(mut c, id)
+}
+
+priv fn close_peer(move c: Peer) needs { std.os.Libc } {
+    for id in c.objects.keys_view() {
+        if c.objects.lookup(id) is .Some(obj) { drop_fd(obj.fd) }
+    }
+    for r in c.data.receives { drop_fd(r.fd) }
+    for writer in c.data.writers { drop_fd(writer.fd) }
+    close_stream(move c.io)
+}
+
+priv fn globals() -> [(str, Kind, u32); 10] {
+    [("wl_compositor", .Compositor, 7), ("wl_shm", .Shm, 3), ("wl_output", .Output, 4),
+     ("wl_seat", .Seat, 11), ("xdg_wm_base", .Shell, 7), ("wl_subcompositor", .Subcompositor, 1),
+     ("wl_fixes", .Fixes, 2), ("wl_data_device_manager", .Manager, 4),
+     ("wp_viewporter", .Viewporter, 1), ("wp_single_pixel_buffer_manager_v1", .SinglePixel, 1)]
+}
+
+priv fn display_request(mut c: Peer, op: u32, data: [u8]) fails { Invalid } {
+    exact(data, 1)?
+    let id = word(data, 0)?
+    if op == 0 {
+        create(mut c, id, Object { kind: .Callback })?
+        let token = serial(mut c)
+        callback(mut c, id, token)
+    } else if op == 1 {
+        create(mut c, id, Object { kind: .Registry })?
+        let name = 1u32
+        for (iface, _, version) in globals() {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(name)
+            put_text(mut b, iface)
+            b.push_u32_le(version)
+            packet(mut c.io, id, 0, b)
+            name += 1
+        }
+    } else { fail bad("invalid display request") }
+}
+
+priv fn bind_global(mut c: Peer, op: u32, data: [u8]) fails { Invalid } {
+    let name = word(data, 0)?.to_u64()
+    let (iface, end) = string_at(data, 4)?
+    let all = globals()
+    if op != 0 || end + 8 != data.len || name < 1 || name > all.len() { fail bad("invalid bind") }
+    let (expected, kind, max) = all[name-1]
+    let version = word(data, end/4)?
+    let id = word(data, end/4+1)?
+    if iface != expected || version == 0 || version > max { fail bad("unavailable interface $iface") }
+    create(mut c, id, Object { kind, version })?
+    if kind == .Shm {
+        event(mut c.io, id, 0, [0])
+        event(mut c.io, id, 0, [1])
+    } else if kind == .Seat {
+        event(mut c.io, id, 0, [3])
+        if version >= 2 {
+            let b = std.bytes.Bytes.new()
+            put_text(mut b, "seat0")
+            packet(mut c.io, id, 1, b)
+        }
+    } else if kind == .Output {
+        let b = std.bytes.Bytes.new()
+        put_words(mut b, [0, 0, c.width*254/960, c.height*254/960, 0])
+        put_text(mut b, "Blood")
+        put_text(mut b, "Desktop")
+        b.push_u32_le(0)
+        packet(mut c.io, id, 0, b)
+        event(mut c.io, id, 1, [3, c.width, c.height, 60000])
+        if version >= 2 {
+            event(mut c.io, id, 3, [1])
+            if version >= 4 {
+                let name = std.bytes.Bytes.new()
+                put_text(mut name, "BLOOD-1")
+                packet(mut c.io, id, 4, name)
+                let description = std.bytes.Bytes.new()
+                put_text(mut description, "Blood OS desktop")
+                packet(mut c.io, id, 5, description)
+            }
+            event(mut c.io, id, 2, [])
+        }
+        for s in c.surfaces { if s.entered { event(mut c.io, s.id, 0, [id]) } }
+    }
+}

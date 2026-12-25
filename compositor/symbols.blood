@@ -1,0 +1,5 @@
+namespace desktop
+
+priv fn symbol(mut c: Canvas, x: u64, y: u64, width: u64, cp: u32, fg: u32) {
+    linuxvt.draw_symbol(mut c.pixels.view_of_mut(), c.width, c.ch, x, y, width, cp, fg)
+}

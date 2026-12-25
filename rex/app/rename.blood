@@ -1,0 +1,138 @@
+namespace blood_rex
+
+// Keep the draft independent of the filter and of row positions. A refresh
+// can reorder or remove sessions while the user is typing.
+priv struct Rename {
+    priv id: str = "",
+    priv name: str = "",
+    priv cursor: u64 = 0,
+    priv selected: bool = true,
+    priv submit: bool = false,
+    priv return_to_shell: bool = false,
+    priv error: str = "",
+}
+
+pub fn rename_shortcut(code: u32, mods: u8) -> bool {
+    mods == terminal.MOD_SUPER && (code == 'r' || code == 'R')
+}
+
+priv fn start_rename(mut w: Workspace, id: str, name: str) {
+    if id.is_empty() || selecting_session(w.sidebar) || !w.sidebar.host.is_empty() ||
+        w.cols < 32 || w.rows < 6 { return }
+    let shell = !sidebar_focused(w)
+    focus_search(mut w)
+    w.sidebar.deferred.clear()
+    w.sidebar.rename = Rename { id: id.clone(), name: name.clone(), cursor: name.len(), return_to_shell: shell }
+    directory_focus(mut w.sidebar, id)
+    w.sidebar.first = sidebar_first(w)
+    w.status_dirty = true
+}
+
+priv fn rename_row(mut w: Workspace, index: u64) {
+    if index >= w.sidebar.entries.len() || !(w.sidebar.entries[index].kind is .Session) { return }
+    let id = w.sidebar.entries[index].id.clone()
+    let name = w.sidebar.entries[index].label.clone()
+    start_rename(mut w, id, name)
+}
+
+priv fn cancel_rename(mut w: Workspace) {
+    let shell = w.sidebar.rename.return_to_shell
+    w.sidebar.rename = Rename {}
+    if shell { focus_terminal(mut w) }
+    w.status_dirty = true
+}
+
+priv fn submit_rename(mut w: Workspace) {
+    if w.sidebar.rename.name.trim().is_empty() { w.sidebar.rename.error = "Name required" }
+    else { w.sidebar.rename.submit = true }
+    w.status_dirty = true
+}
+
+// Cursor positions are byte offsets on scalar boundaries. Preserve the suffix
+// when a paste reaches Rex's 128-character label limit.
+priv fn replace_name(mut w: Workspace, start: u64, end: u64, text: str) {
+    if w.sidebar.rename.submit { return }
+    let old = w.sidebar.rename.name
+    let suffix = old[end..old.len()].clone()
+    let name = old[0..start].clone()
+    let room = 128u64 - std.text.char_count(name) - std.text.char_count(suffix)
+    let added = append_query("", text)
+    let n = 0u64
+    for cp in added.chars() {
+        if room == 0 { break }
+        n += std.text.scalar_len(added.byte(n))
+        room -= 1
+    }
+    name.push(added[0..n])
+    w.sidebar.rename.cursor = name.len()
+    name.push(suffix)
+    w.sidebar.rename.name = move name
+    w.sidebar.rename.selected = false
+    w.sidebar.rename.error = ""
+    w.status_dirty = true
+}
+
+priv fn insert_name(mut w: Workspace, text: str) {
+    let edit = w.sidebar.rename
+    let start = if edit.selected { 0u64 } else { edit.cursor }
+    let end = if edit.selected { edit.name.len() } else { edit.cursor }
+    replace_name(mut w, start, end, text)
+}
+
+priv fn rename_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
+    if w.sidebar.rename.submit || kind == terminal.KEY_RELEASE { return }
+    if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS { cancel_rename(mut w); return }
+    if code == terminal.KEY_ENTER && mods == 0 && kind == terminal.KEY_PRESS { submit_rename(mut w); return }
+    if (mods == terminal.MOD_CTRL || mods == terminal.MOD_SUPER) && code == 'a' {
+        w.sidebar.rename.selected = true
+        w.sidebar.rename.cursor = w.sidebar.rename.name.len()
+        w.status_dirty = true
+        return
+    }
+    let edit = w.sidebar.rename
+    let cursor = edit.cursor
+    let end = edit.name.len()
+    let left = if edit.selected || cursor == 0 { 0u64 } else { edit.name.floor_char_boundary(cursor - 1) }
+    let right = if edit.selected || cursor == end { end } else { cursor + std.text.scalar_len(edit.name.byte(cursor)) }
+    if mods == 0 && (code == terminal.KEY_END || code == terminal.KEY_HOME ||
+        code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT) {
+        w.sidebar.rename.cursor = if code == terminal.KEY_END { end } else if code == terminal.KEY_HOME { 0 }
+            else if code == terminal.KEY_LEFT { left } else { right }
+        w.sidebar.rename.selected = false
+        w.status_dirty = true
+        return
+    }
+    if mods == terminal.MOD_CTRL && code == 'u' { replace_name(mut w, 0, end, ""); return }
+    if mods == 0 && (code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE) {
+        let start = if edit.selected || code == terminal.KEY_BACKSPACE { left } else { cursor }
+        let stop = if edit.selected || code == terminal.KEY_DELETE { right } else { cursor }
+        replace_name(mut w, start, stop, "")
+        return
+    }
+    if edit_query("", code, mods, shifted) is .Some(text) {
+        if !text.is_empty() { insert_name(mut w, text) }
+    }
+}
+
+priv fn save_rename(mut c: RexControl, mut w: Workspace)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    w.sidebar.rename.submit = false
+    let id = w.sidebar.rename.id.clone()
+    let name = w.sidebar.rename.name.trim()
+    let sid = quoted(id)
+    let label = quoted(name)
+    w.status_dirty = true
+    w.sidebar.next_update = 0
+    try {
+        let _ = rpc(mut c, "session.set_label", "{\"session_id\":$sid,\"label\":$label}")?
+    } catch {
+        RexError { rejected: true, .. } => { w.sidebar.rename.error = "Rename failed"; return },
+        _ => ?,
+    }
+    if id == c.session { w.session_label = name.clone() }
+    cancel_rename(mut w)
+    // Reveal the renamed row even if the old search would hide it.
+    if !w.sidebar.query.is_empty() { set_query(mut w, "") }
+    directory_focus(mut w.sidebar, id)
+}

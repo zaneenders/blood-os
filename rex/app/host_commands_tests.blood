@@ -1,0 +1,137 @@
+namespace blood_rex
+
+priv fn host_enter(mut w: Workspace, value: str) {
+    handle_paste(mut w, value)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+}
+
+test "saved hosts require an explicit network endpoint without credentials" {
+    for address in ["https://lab", "https://lab.local/", "https://[::1]:7297", "http://127.0.0.1:7297",
+        "ssh://me@lab:22/tmp/rex.sock", "ssh://lab"] {
+        assert host_endpoint_ok(address)
+    }
+    for address in ["", "lab:7297", "/tmp/rex.sock", "unix:///tmp/rex.sock", "ftp://lab", "https://",
+        "https://lab:0", "https://lab:65536", "https://lab:", "https://lab:/", "https://lab/some/path", "https://user@lab",
+        "https://user:password@lab", "ssh://user:password@lab", "ssh://user%3Apassword@lab", "ssh://user@@lab",
+        "ssh://@lab", "ssh://-oCommand@lab", "ssh://lab/../config", "ssh://lab?identity=key", "https://lab#secret",
+        "https://lab?token=secret", "https://one two", "http://a\n"] {
+        assert !host_endpoint_ok(address)
+    }
+    assert host_label_ok("Dev α") && !host_label_ok(" Dev") && !host_label_ok("Dev ")
+    assert !host_label_ok("") && !host_label_ok("line\nbreak")
+    assert !host_label_ok("01234567890123456789012345678901234567890123456789012345678901234")
+}
+
+test "only a local user palette can edit saved hosts" {
+    let w = action_workspace()
+    assert !run_client_action(mut w, "host.add", .Null, false)
+    assert !run_client_action(mut w, "host.remove", .Null, false)
+    assert show_commands(mut w, false)
+    for item in w.actions.menu.items { assert !item.id.starts_with("host.") }
+    close_menu(mut w)
+    w.remote.host = "peer"
+    w.remote.address = "unix:///tmp/peer.sock"
+    assert open_palette(mut w)
+    for item in w.actions.menu.items { assert !item.id.starts_with("host.") }
+    close_menu(mut w)
+    w.remote = RemoteState {}
+    w.sidebar.host = "preview"
+    assert !local_hosts(w)
+    w.sidebar = Sidebar {}
+    assert open_palette(mut w)
+    host_enter(mut w, "Add Saved Host")
+    host_enter(mut w, "Lab")
+    host_enter(mut w, "https://user:password@lab")
+    assert !w.actions.menu.error.is_empty() && w.actions.menu.query.is_empty()
+    assert w.actions.menu.host.op == .Idle
+    host_enter(mut w, "https://lab")
+    assert w.actions.menu.host.op == .Add
+    host_enter(mut w, "must be discarded")
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.host.op == .Idle && !actions_open(w) && !input_pending(w.views[0])
+}
+
+test "private Rex host edits keep config, refuse stale confirmation and refresh without attaching" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Net.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "host-commands")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/local.sock"
+        std.sys.Fs.make_dir_all("$home/.config/rex")?
+        std.sys.write_text("$home/.config/rex/init.lua", "rex.host({label='Fixed', endpoints={'unix://$home/missing'}})\n")?
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        // Rex itself can probe a saved address on hosts.put. Keep that test
+        // inside a disposable listener and verify Blood never auto-attaches.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let endpoint = "https://127.0.0.1:$port"
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(120, 36, 10, 22)
+        t.attach(mut client, "Host commands", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let original = active_block(client.state)
+        toggle_sidebar(mut client.state)
+        remote_step(mut t, mut client)?
+        assert client.state.sidebar.hosts.len() == 1
+        assert open_palette(mut client.state)
+        host_enter(mut client.state, "Remove Saved Host")
+        remote_step(mut t, mut client)?
+        assert !client.actions_open() && client.state.notice == "No removable saved hosts"
+        for name in ["Lab", "lab"] {
+            assert open_palette(mut client.state)
+            host_enter(mut client.state, "Add Saved Host")
+            host_enter(mut client.state, name)
+            assert client.state.actions.menu.confirm.contains("Rex may test the connection")
+            host_enter(mut client.state, endpoint)
+            if name == "Lab" {
+                let batch = std.os.poll_batch(listener.borrow().raw_fd(), std.os.POLLIN)
+                assert std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? == 0
+            }
+            remote_step(mut t, mut client)?
+            assert !client.actions_open() && client.state.sidebar.hosts.len() == 2
+            assert client.state.sidebar.host.is_empty() && !client.previewing_remote() && t.links[0].directory.is_empty()
+            assert original == active_block(client.state)
+        }
+        let peer = connect_control(socket)?
+        defer close_control(move peer)
+        let data = rpc(mut peer, "hosts.list", "{}")?
+        let rows = removable_hosts(data)
+        assert rows.items.len() == 1 && rows.items[0].title == "Lab"
+        let id = rows.items[0].id.clone()
+        assert id.starts_with("host:")
+        for turn in 0..3 {
+            assert open_palette(mut client.state)
+            host_enter(mut client.state, "Remove Saved Host")
+            remote_step(mut t, mut client)?
+            assert client.state.actions.menu.kind == .Targets && client.state.actions.menu.items.len() == 1
+            host_enter(mut client.state, id)
+            assert client.state.actions.menu.kind == .Argument && client.state.actions.menu.host.id == id
+            host_enter(mut client.state, "lab")
+            assert !client.state.actions.menu.error.is_empty()
+            client.key('u', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            host_enter(mut client.state, "Lab")
+            if turn == 0 {
+                // A peer can change a record without changing its ID or label.
+                let change = "{\"id\":${quoted(id)},\"label\":\"Lab\",\"endpoints\":[\"http://127.0.0.1:$port\"]}"
+                let _ = rpc(mut peer, "hosts.put", "{\"host\":$change}")?
+            }
+            if turn == 1 {
+                client.state.remote.address = "unix://$home/other.sock"
+                assert service_hosts(mut t.links[0].control, mut client.state)?
+                client.state.remote.address = ""
+            }
+            remote_step(mut t, mut client)?
+            assert !client.actions_open()
+            if turn == 0 { assert client.state.notice.contains("Host list changed") }
+            if turn < 2 { assert client.state.sidebar.hosts.len() == 2 }
+        }
+        assert client.state.sidebar.hosts.len() == 1
+        let remaining = rpc(mut peer, "hosts.list", "{}")?
+        assert removable_hosts(remaining).items.is_empty()
+        assert field(remaining, "hosts").len() == 1 && original == active_block(client.state)
+    }
+}

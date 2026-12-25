@@ -1,0 +1,146 @@
+namespace desktop
+
+test "the desktop clock uses the selected city's daylight rules and remembers reset" {
+    provide { WallClock, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "clock")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let w = sample()
+        load_zones(mut w.status, path)
+        assert w.status.zone.is_none()
+        if !w.status.zones.contains("America/Denver") { return }
+        w.status.clock = "12:34"
+        click_at(mut w, w.width-4*w.cell_width, w.cell_height)
+        assert w.launcher.zones
+        desktop_paste(mut w, "denver")
+        assert w.launcher.items.len() == 1
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert !w.launcher.open && w.status.requested_zone == .Some("America/Denver")
+        assert save_zone(mut w.status, path, "America/Denver")
+        assert timestamp_at(c"%Y-%m-%d_%H-%M-%S", 1704067200, w.status.zone) == "2023-12-31_17-00-00"
+        zone_search(mut w, "")
+        assert w.launcher.items[0].terms == "America/Denver" && w.launcher.items[1].name == "System default"
+        assert w.launcher.items.len() == w.status.zones.len()+1
+        zone_search(mut w, "Mountain Time")
+        assert w.launcher.items.len() == 1 && w.launcher.items[0].detail == "Current"
+        let saved = DesktopStatus {}
+        load_zones(mut saved, path)
+        assert timestamp_at(c"%H:%M", 1719792000, saved.zone) == "18:00"
+        assert !save_zone(mut saved, path, "../invalid") && saved.zone_name == "America/Denver"
+        assert save_zone(mut saved, path, "")
+        assert saved.zone.is_none() && saved.zone_name.is_empty()
+        let reset = DesktopStatus {}
+        load_zones(mut reset, path)
+        assert reset.zone.is_none()
+    }
+}
+
+test "battery status ignores accessories, absent batteries and invalid readings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("power")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert system_battery("$root/missing") is .None
+        for name in ["mouse", "empty", "ac", "macsmc-battery"] {
+            let path = "$root/$name"
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/type", if name == "ac" { "Mains\n" } else { "Battery\n" })?
+            std.sys.write_text("$path/capacity", "81\n")?
+        }
+        std.sys.write_text("$root/mouse/scope", "Device\n")?
+        std.sys.write_text("$root/empty/present", "0\n")?
+        let pack = "$root/macsmc-battery"
+        for bad in ["", "-1", "101\n", "12x"] {
+            std.sys.write_text("$pack/capacity", bad)?
+            assert system_battery(root) is .None
+        }
+        std.sys.write_text("$pack/capacity", "0\n")?
+        assert system_battery(root) == .Some(Battery { percent: 0, charging: false })
+        std.sys.write_text("$pack/capacity", "98\n")?
+        std.sys.write_text("$pack/status", "Charging\n")?
+        assert system_battery(root) == .Some(Battery { percent: 98, charging: true })
+        std.sys.write_text("$pack/status", "Discharging\n")?
+        assert system_battery(root) == .Some(Battery { percent: 98, charging: false })
+    }
+}
+
+test "clock refreshes on an idle desktop without redrawing on every poll" {
+    provide { WallClock, std.sys.SystemFs } {
+        let w = sample()
+        w.redraw = false
+        w.status.next_battery = 5_000_000_000
+        refresh_status(mut w, 0)
+        assert w.redraw && w.status.clock.len() == 5 && w.status.clock.byte(2) == 58
+        w.redraw = false
+        w.status.clock = "old"
+        refresh_status(mut w, 999_999_999)
+        assert !w.redraw && w.status.clock == "old"
+        refresh_status(mut w, 1_000_000_000)
+        assert w.redraw && w.status.clock.len() == 5
+    }
+}
+
+test "narrow screenshot notices leave the gauge and clock intact" {
+    provide { linuxvt.Native, std.os.Libc, std.Unsafe } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let grid = [0u32; 4]
+                assert Display.open(mut grid, 1) == 1
+                defer Display.close()
+                let cw = grid[2].to_u64()
+                let ch = grid[3].to_u64()
+                let w = layout(40*cw, 20*ch, cw, ch, true)
+                w.status.clock = "23:59"
+                w.capture_notice = "Saved 2026-12-24_18-21-32.png"
+                let normal = canvas(w)
+                let notice = canvas(w)
+                for charging in [false, true] {
+                    w.status.battery = .Some(Battery { percent: if charging { 100 } else { 12 }, charging })
+                    desktop_bar(mut normal, w, false)
+                    desktop_bar(mut notice, w, true)
+                    let ink = if charging { 0xff82e2cau32 } else { 0xffff7481u32 }
+                    assert notice.pixels.contains(ink)
+                    let changed = false
+                    for y in 0..(2*ch) {
+                        for x in 0..w.width {
+                            let at = y*w.width + x
+                            if normal.pixels[at] != notice.pixels[at] {
+                                assert x >= 14*cw && x < 22*cw
+                                changed = true
+                            }
+                        }
+                    }
+                    assert changed
+                }
+            }
+        }
+    }
+}
+
+test "Rex draws Command and warning symbols in their cells without missing glyph boxes" {
+    provide { linuxvt.Native, std.os.Libc, std.Unsafe } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let w = sample()
+                let c = canvas(w)
+                let expected = canvas(w)
+                let text = std.bytes.of_str("\x1b[?25l⌘⚠\u{fe0e}")
+                w.client.feed(text.view_of())
+                assert render_client(mut w.client, 1)
+                w.client.blit(mut c.pixels, c.width, 0, 0)
+                rect(mut expected, 0, 0, 3*c.cw, c.ch, 0xff14101f)
+                symbol(mut expected, 0, 0, c.cw, '⌘', 0xffddd5ef)
+                symbol(mut expected, c.cw, 0, c.cw, '⚠', 0xffddd5ef)
+                let ink = [0u64; 3]
+                for y in 0..c.ch {
+                    for x in 0..(3*c.cw) {
+                        let i = y*c.width + x
+                        assert c.pixels[i] == expected.pixels[i]
+                        if c.pixels[i] != 0xff14101f { ink[x/c.cw] += 1 }
+                    }
+                }
+                assert ink[0] > 20 && ink[1] > 20 && ink[2] == 0
+            }
+        }
+    }
+}

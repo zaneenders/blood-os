@@ -1,0 +1,63 @@
+/// A small read-only registry client for blood-os --wayland-info. Query a
+/// fresh socket, so probing leaves other clients' object IDs untouched.
+namespace wayland
+
+pub struct Global { pub name: u32, pub interface: str, pub version: u32 }
+
+priv fn read_globals(mut io: Stream, mut found: Vec<Global>) -> bool fails { Invalid } {
+    if !io.rights.is_empty() { fail bad("unexpected descriptor in registry reply") }
+    let off = 0u64
+    while off < io.rx.len() {
+        let .Some(req) = header(io.rx.view_of()[off..io.rx.len()])? else { break }
+        let data = io.rx.view_of()[off+8..off+req.size]
+        off += req.size
+        if req.id == 3 && req.op == 0 { exact(data, 1)?; return true }
+        if req.id != 2 { fail bad("unexpected display reply") }
+        let name = word(data, 0)?
+        if req.op == 1 {
+            exact(data, 1)?
+            for i in 0..found.len() {
+                if found[i].name == name { let _ = found.remove(i) ?? fail bad("unknown global"); break }
+            }
+            continue
+        }
+        if req.op != 0 || found.len() >= 1024 { fail bad("invalid global event") }
+        let (label, end) = string_at(data, 4)?
+        if end+4 != data.len || label.is_empty() || label.len() > 256 { fail bad("invalid interface") }
+        for cp in label.chars() {
+            if cp < 33 || cp > 126 { fail bad("non-printable interface") }
+        }
+        found.push(Global { name, interface: move label, version: word(data, end/4)? })
+    }
+    io.rx.consume(off)
+    false
+}
+
+pub fn discover(path: str) -> Vec<Global> needs { Linux, std.os.Libc } fails { std.sys.IoError } {
+    try {
+        let fd = std.os.unix_connect_nonblocking(path)?
+        let io = Stream { fd: std.os.into_raw(move fd) }
+        defer close_stream(move io)
+        let p = scratch()?
+        defer Linux.release(p)
+        event(mut io, 1, 1, [2])
+        event(mut io, 1, 0, [3])
+        let found = Vec.new<Global>()
+        let until = std.perf.now_ns() + 2_000_000_000
+        while std.perf.now_ns() < until {
+            send_pending(mut io, p, -1)?
+            if receive(mut io, p)? {
+                if read_globals(mut io, mut found)? { return move found }
+                continue
+            }
+            let mask = if io.tx.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT }
+            let fds = std.os.poll_batch(io.fd, mask)
+            let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 50)?
+        }
+        fail std.sys.io(.TimedOut, path)
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+        Invalid { reason, .. } => fail std.sys.io(.Invalid, reason),
+        _ => ?,
+    }
+}

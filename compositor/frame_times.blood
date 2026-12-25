@@ -1,0 +1,70 @@
+/// A stream of moderately expensive redraws can tie up the desktop even
+/// when none reaches the slow frame threshold. Count time in the existing
+/// processing stages. No polling, formatting or journal writes per frame.
+namespace desktop
+
+priv struct WorkPeriod {
+    priv start: u64 = 0, priv end: u64 = 0, priv updates: u64 = 0,
+    priv spaces: u64 = 0, priv rex: u64 = 0, priv wayland_ns: u64 = 0, priv display: u64 = 0,
+    priv peak: u64 = 0, priv over16: u64 = 0, priv slow: u64 = 0,
+}
+
+priv struct FrameTimes {
+    priv previous: WorkPeriod = WorkPeriod {},
+    priv current: WorkPeriod = WorkPeriod {},
+    priv next_report: u64 = 0,
+}
+
+priv fn work_ns(p: WorkPeriod) -> u64 { p.spaces + p.rex + p.wayland_ns + p.display }
+
+// Keep the last completed half-minute so a marker placed immediately
+// after a boundary can still explain the preceding slowdown.
+priv fn recent_work(t: FrameTimes) -> WorkPeriod {
+    let a = t.previous
+    let b = t.current
+    WorkPeriod {
+        start: if a.end == 0 { b.start } else { a.start },
+        end: if b.end == 0 { a.end } else { b.end },
+        updates: a.updates + b.updates, spaces: a.spaces + b.spaces, rex: a.rex + b.rex,
+        wayland_ns: a.wayland_ns + b.wayland_ns, display: a.display + b.display,
+        peak: std.num.max(a.peak, b.peak), over16: a.over16 + b.over16, slow: a.slow + b.slow,
+    }
+}
+
+priv fn work_summary(p: WorkPeriod) -> str {
+    let ms = 1_000_000u64
+    let text = "window_ms=${(p.end-p.start)/ms} updates=${p.updates} work_ms=${work_ns(p)/ms} peak_ms=${p.peak/ms}"
+    text.push(" over16=${p.over16} slow=${p.slow} spaces_ms=${p.spaces/ms} rex_ms=${p.rex/ms}")
+    text.push(" wayland_ms=${p.wayland_ns/ms} display_ms=${p.display/ms}")
+    text
+}
+
+priv fn account_frame(mut t: FrameTimes, start: u64, active: u64, rendered: u64, composed: u64,
+    end: u64, presented: bool) -> Option<WorkPeriod>
+{
+    let half = 30_000_000_000u64
+    if t.current.end == 0 {
+        t.current.start = if t.previous.end == 0 { start } else { t.previous.end }
+        if t.next_report == 0 { t.next_report = start+2*half }
+    }
+    t.current.end = end
+    if presented { t.current.updates += 1 }
+    t.current.spaces += active-start
+    t.current.rex += rendered-active
+    t.current.wayland_ns += composed-rendered
+    t.current.display += end-composed
+    t.current.peak = std.num.max(t.current.peak, end-start)
+    if end-start > 16_000_000 { t.current.over16 += 1 }
+    if end-start >= 50_000_000 { t.current.slow += 1 }
+    if end-t.current.start < half { return .None }
+    let report = Option<WorkPeriod>.None
+    if end >= t.next_report {
+        let p = recent_work(t)
+        if work_ns(p) >= (p.end-p.start)/5 || p.over16 >= 12 || p.slow >= 3 {
+            report = .Some(move p)
+            t.next_report = end+2*half
+        }
+    }
+    t.previous = std.mem.replace(mut t.current, WorkPeriod {})
+    move report
+}

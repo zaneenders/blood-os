@@ -1,0 +1,541 @@
+namespace blood_rex
+
+priv fn action_workspace() -> Workspace {
+    let w = Workspace { rex: true, session_id: "session:one" }
+    add_view(mut w, 1)
+    w.views[0].block_id = "block:one"
+    w.views[0].creator = "com.superlogical.terminal"
+    w
+}
+
+test "keymap preserves priorities, prefixes, physical keys and one-shot exclusive modes" {
+    let w = action_workspace()
+    let map = std.json.Value.parse(r#"{
+        "actions":[{"name":"configured","kind":"lua","title":"Configured"}],
+        "bindings":[
+            {"keys":["ctrl+b","g"],"action":"configured","args":{"name":"test"}},
+            {"keys":["ctrl+b"],"action":"client.palette"},
+            {"keys":["ctrl+[KeyK]"],"action":"client.mode.enter","args":{"name":"nav","once":true}},
+            {"mode":"nav","keys":["j"],"action":"client.palette"},
+            {"keys":["ctrl+alt+shift+cmd+h"],"action":"configured"}
+        ],
+        "modes":[{"name":"nav","exclusive":true,"blocked":[["z"]]}]
+    }"#)?
+    w.actions.keys = parse_keymap(map)
+    handle_key(mut w, 'k', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    assert w.actions.modes.len() == 1
+    handle_key(mut w, 'i', 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'z', 0, terminal.KEY_PRESS, .None)
+    assert w.views[0].tx.is_empty()
+    handle_key(mut w, 'j', 0, terminal.KEY_PRESS, .None)
+    assert actions_open(w) && w.actions.modes.is_empty()
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_REPEAT, .None)
+    assert w.views[w.active].tx.is_empty()
+    handle_key(mut w, 'b', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_REPEAT, .None)
+    assert w.actions.prefix.is_empty() && !actions_open(w)
+    handle_key(mut w, 'b', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'g', 0, terminal.KEY_PRESS, .None)
+    assert w.views[0].tx.is_empty() && w.actions.waiting
+    assert w.actions.outgoing.contains(r#""args":{"name":"test"}"#)
+    assert w.actions.outgoing.contains(r#""origin":"key""#)
+    assert w.actions.outgoing.contains(r#""block_id":"block:one""#)
+    assert action_shortcut(w, 'h', terminal.MOD_SUPER | terminal.MOD_SHIFT | terminal.MOD_CTRL | terminal.MOD_ALT)
+}
+
+test "VT positions survive a non-US layout, modifier release and deferred Lua keys" {
+    provide { vtinput.Tty, std.os.Libc } {
+        provide { KeyboardDriver } {
+            let k = test_console()
+            // The Q and A positions produce a and q on this layout.
+            k.layout[16] = 0x0b61
+            k.layout[144] = 'A'
+            k.layout[30] = 0x0b71
+            k.layout[158] = 'Q'
+            let w = action_workspace()
+            w.actions.keys = parse_keymap(std.json.Value.parse(r#"{"bindings":[
+                {"keys":["cmd+[KeyQ]"],"action":"client.palette"},
+                {"keys":["ctrl+[KeyA]"],"action":"client.key.forward"}]}"#)?)
+            console_input(mut k, mut w, b"\x7d\x10\xfd\x10\x90")
+            assert actions_open(w) && w.actions.menu.query.is_empty()
+            console_input(mut k, mut w, b"\x01\x81")
+            server_action(mut w, "test", .Null, "key")
+            console_input(mut k, mut w, b"\x1d\x1e\x9e\x9d")
+            assert has_deferred(w.actions.deferred)
+            w.actions.waiting = false
+            replay_action_input(mut w)
+            assert w.actions.outgoing.contains(r#""key":"key_a""#)
+            assert w.actions.outgoing.contains(r#""unshifted_codepoint":113"#)
+            assert w.views[0].tx.is_empty()
+        }
+    }
+}
+
+test "Kitty base layout and shifted punctuation keep independent logical and physical bindings" {
+    let k = Keyboard {}
+    let w = action_workspace()
+    w.actions.keys = parse_keymap(std.json.Value.parse(r#"{"bindings":[
+        {"keys":["cmd+[KeyQ]"],"action":"client.palette"},
+        {"keys":["shift+cmd+/"],"action":"session.rename"},
+        {"keys":["shift+[Digit1]"],"action":"client.key.forward"}]}"#)?)
+    input_bytes(mut k, mut w, b"\x1b[97::113;9u", false, 100)
+    assert w.actions.menu.kind == .Commands
+    close_menu(mut w)
+    input_bytes(mut k, mut w, b"\x1b[47:63:49;10u", false, 101)
+    assert w.actions.menu.kind == .Argument
+    close_menu(mut w)
+    input_bytes(mut k, mut w, b"\x1b[47:63:49;2u", false, 102)
+    assert w.actions.outgoing.contains(r#""key":"digit_1""#)
+    assert w.actions.outgoing.contains(r#""text":"?""#)
+    assert w.actions.outgoing.contains(r#""unshifted_codepoint":47"#)
+    assert w.actions.outgoing.contains(r#""consumed_mods":"shift""#)
+    assert w.views[0].tx.is_empty()
+}
+
+test "unbound Rex keys remain local to the PTY and only Lua bindings use client.key" {
+    let w = action_workspace()
+    w.actions.keys = parse_keymap(std.json.Value.parse(r#"{
+        "bindings":[{"keys":["x"],"action":"unknown"},{"keys":["ctrl+a","j"],"action":"client.key.forward"}]
+    }"#)?)
+    handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+    assert (w.views[0].tx.to_str() ?? "") == "x"
+    assert !action_shortcut(w, 'p', terminal.MOD_SUPER)
+    handle_key(mut w, 'a', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'j', 0, terminal.KEY_PRESS, .None)
+    assert w.actions.outgoing.contains(r#""method":"client.key""#)
+    assert w.actions.outgoing.contains(r#""prefix":["ctrl+a"]"#)
+    assert w.actions.outgoing.contains(r#""key":"key_j""#)
+    assert w.actions.outgoing.contains(r#""text":"j""#)
+    handle_key(mut w, 'n', 0, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, "ext")
+    assert w.actions.deferred.events.len() == 2 && (w.views[0].tx.to_str() ?? "") == "x"
+    w.actions.waiting = false
+    replay_action_input(mut w)
+    assert (w.views[0].tx.to_str() ?? "") == "xnext"
+}
+
+test "queued input cannot follow a focus change during a server action" {
+    let w = action_workspace()
+    add_view(mut w, 2)
+    w.views[1].block_id = "block:two"
+    server_action(mut w, "test", .Null, "key")
+    handle_paste(mut w, "private")
+    assert w.actions.deferred.events.len() == 1
+    w.active = 1
+    w.actions.waiting = false
+    replay_action_input(mut w)
+    assert !has_deferred(w.actions.deferred) && w.actions.deferred.bytes == 0
+    assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+    assert w.notice.contains("discarded")
+}
+
+test "queued rename and close dialogs absorb their own input and stop replay on dismissal" {
+    let keys: [u32; 2] = ['r', 'w']
+    for key in keys {
+        let w = action_workspace()
+        w.embedded = true
+        w.session_label = "existing"
+        server_action(mut w, "test", .Null, "key")
+        handle_key(mut w, key, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        handle_paste(mut w, "private")
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert w.actions.deferred.events.len() == 4 && w.sidebar.rename.id.is_empty()
+        w.actions.waiting = false
+        replay_action_input(mut w)
+        assert w.sidebar.rename.id.is_empty() && w.panes.confirm.is_empty() && !pane_pending(w)
+        assert w.views[0].tx.is_empty() && !has_deferred(w.panes.deferred)
+    }
+}
+
+test "extra Return after a queued palette selection cannot confirm a close" {
+    let w = action_workspace()
+    server_action(mut w, "test", .Null, "key")
+    handle_key(mut w, 'p', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, "pane.close")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    w.actions.waiting = false
+    replay_action_input(mut w)
+    assert !actions_open(w) && w.panes.confirm == "pane.close" && !pane_pending(w)
+}
+
+test "a rejected action discards a queued answer and Return without sending either to the shell" {
+    let w = action_workspace()
+    server_action(mut w, "test", .Null, "key")
+    handle_paste(mut w, "private")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    let state = RexCommands { response: std.json.Value.parse(r#"{"error":{"code":"failed","message":"Action failed"}}"#)? }
+    complete_action(mut state, mut w)
+    assert !w.actions.waiting && !has_deferred(w.actions.deferred)
+    assert w.views[0].tx.is_empty() && w.notice == "Action failed"
+    handle_key(mut w, 'y', 0, terminal.KEY_PRESS, .None)
+    assert (w.views[0].tx.to_str() ?? "") == "y"
+}
+
+test "an overflowing action drops the whole batch including later Return" {
+    let w = action_workspace()
+    server_action(mut w, "test", .Null, "key")
+    handle_paste(mut w, "truncated")
+    for i in 0..4096u64 { handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None) }
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.deferred.overflow && w.actions.deferred.events.is_empty()
+    w.actions.waiting = false
+    replay_action_input(mut w)
+    assert !has_deferred(w.actions.deferred) && w.views[0].tx.is_empty() && w.notice.contains("dropped")
+    handle_key(mut w, 'y', 0, terminal.KEY_PRESS, .None)
+    assert (w.views[0].tx.to_str() ?? "") == "y"
+}
+
+test "peer cancellation before prompt replay cannot leak an answer or act on another block" {
+    let w = action_workspace()
+    server_action(mut w, "test", .Null, "key")
+    handle_paste(mut w, "sensitive")
+    let prompt = std.json.Value.parse(r#"{"prompt":{"kind":"input"}}"#)?
+    assert show_prompt(mut w, "1", prompt)
+    end_prompt(mut w, "other")
+    assert actions_open(w) && has_deferred(w.actions.deferred)
+    end_prompt(mut w, "1")
+    assert !actions_open(w) && !has_deferred(w.actions.deferred)
+    add_view(mut w, 2)
+    w.views[1].block_id = "block:two"
+    w.active = 1
+    let state = RexCommands { response: std.json.Value.parse(r#"{"payload":{"client_actions":[{"action":"pane.zoom"}]}}"#)? }
+    complete_action(mut state, mut w)
+    assert !w.actions.waiting && state.queued.is_empty() && w.notice == "Action target changed"
+    assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+}
+
+test "an open prompt blocks pane shortcuts, title tools and external focus commands" {
+    let w = action_workspace()
+    add_view(mut w, 2)
+    w.views[1].block_id = "block:two"
+    let prompt = std.json.Value.parse(r#"{"prompt":{"kind":"input","title":"Name"}}"#)?
+    assert show_prompt(mut w, "ask", prompt)
+    handle_key(mut w, 'e', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    handle_key(mut w, ']', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    title_command(mut w, .SplitRight)
+    let tab = std.json.Value.parse(r#"{"action":"client.tab.next"}"#)?
+    assert perform_action(mut w, tab).contains("refused")
+    handle_paste(mut w, "answer")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 't', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, "after")
+    assert w.actions.menu.reply == r#"{"text":"answer"}"#
+    assert w.active == 0 && !pane_pending(w) && w.views.len() == 2
+    assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+}
+
+test "typeahead for a queued palette stops when it opens a split or switches windows" {
+    for (command, shortcut) in [("pane.split.right", false), ("client.tab.next", false), ("client.tab.next", true)] {
+        let w = action_workspace()
+        add_view(mut w, 2)
+        w.views[1].block_id = "block:two"
+        server_action(mut w, "commands", .Null, "key")
+        if shortcut { handle_key(mut w, 'p', terminal.MOD_SUPER, terminal.KEY_PRESS, .None) }
+        handle_paste(mut w, command)
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        handle_paste(mut w, "private")
+        w.actions.waiting = false
+        if !shortcut { assert run_client_action(mut w, "client.palette", .Null, false) }
+        replay_action_input(mut w)
+        assert !actions_open(w)
+        if command == "pane.split.right" { assert w.panes.command == command }
+        else { assert w.active == 1 }
+        assert !has_deferred(w.actions.deferred) && !has_deferred(w.panes.deferred)
+        assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+    }
+}
+
+test "close prompt accepts only its buttons, cancels stale targets and offers undo with a hidden bar" {
+    let w = pane_fixture()?
+    w.bar = false
+    let out = std.bytes.Bytes.new()
+    assert local_command(mut w, "client.tab.close", "")
+    let box = menu_geometry(w)
+    w.notice = "Background update"
+    paint_actions(mut out, w)
+    let text = out.to_str() ?? ""
+    assert text.contains("Close tab and all its panes?") && text.contains("Cancel") && text.contains("Enter")
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x+2, box.y+box.step, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, box.x+2, box.y+box.step, 0, 0, 0)
+    assert !pane_dialog(w) && !pane_pending(w) && w.views[w.active].tx.is_empty()
+    assert local_command(mut w, "pane.close", "")
+    focus_view(mut w, 0)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    assert !pane_pending(w) && w.notice.contains("cancelled")
+    assert local_command(mut w, "pane.close", "")
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    assert w.panes.command == "pane.close" && w.panes.target == "editor"
+    w.panes = PaneState { empty: true }
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 0, 0, 0, 0, 0)
+    assert !w.done && !pane_pending(w)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    assert w.panes.command == "client.undo_close"
+}
+
+test "editing pane and window labels starts with the current label selected" {
+    let w = pane_fixture()?
+    for (query, current) in [("rename pane", "Docs"), ("rename window", "Code")] {
+        assert open_palette(mut w)
+        handle_paste(mut w, query)
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert w.actions.menu.query == current && w.actions.menu.select_all
+        handle_paste(mut w, "東京")
+        assert w.actions.menu.query == "東京"
+        handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert !pane_pending(w) && !actions_open(w)
+    }
+}
+
+test "palette filters commands, asks for JSON arguments and restores the shell on Escape" {
+    let w = action_workspace()
+    let map = std.json.Value.parse(r#"{
+        "actions":[{"kind":"lua","name":"test_action","title":"Fixture action","keywords":"exercise","args":{"required":["name"]}},
+            {"kind":"block","name":"com.superlogical.terminal.write","args":{"required":["data"]}},
+            {"kind":"block","name":"com.superlogical.fs.remove","title":"Inapplicable"}]
+    }"#)?
+    w.actions.keys = parse_keymap(map)
+    assert open_palette(mut w)
+    handle_paste(mut w, "inapplicable")
+    assert w.actions.menu.matches.is_empty()
+    handle_key(mut w, 'u', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, "fixture exercise")
+    assert w.actions.menu.matches.len() == 1
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.kind == .Argument
+    handle_paste(mut w, "[1]")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert actions_open(w) && !w.actions.menu.error.is_empty()
+    handle_key(mut w, 'a', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, r#"{"name":"a\"b"}"#)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !actions_open(w) && w.actions.waiting
+    assert w.actions.outgoing.contains(r#""origin":"palette""#)
+    assert w.views[0].tx.is_empty()
+}
+
+test "Rex prompts preserve text and opaque ids while all keys, clicks and paste stay modal" {
+    let w = action_workspace()
+    let data = std.json.Value.parse(r#"{"action":"ask","prompt":{"kind":"input","title":"Input\u001b[2J","value":"old"}}"#)?
+    assert show_prompt(mut w, "1", data)
+    assert !w.actions.menu.title.contains("\x1b")
+    handle_paste(mut w, " A界 ")
+    handle_key(mut w, terminal.KEY_LEFT, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'Z', 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.reply == r#"{"text":" AZ "}"#
+    close_menu(mut w)
+    let picker = std.json.Value.parse(r#"{"action":"pick","prompt":{"kind":"pick","multiple":true,"items":[
+        {"id":"upload","title":"One"},{"id":"2","title":"Two","selected":true}]}}"#)?
+    assert show_prompt(mut w, "2", picker)
+    let box = menu_geometry(w)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x + 2, box.y + 2*box.step, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, box.x + 2, box.y + 2*box.step, 0, 0, 0)
+    handle_key(mut w, terminal.KEY_ENTER, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.reply == r#"{"ids":["upload","2"]}"#
+    close_menu(mut w)
+    assert show_prompt(mut w, "3", picker)
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.reply == r#"{"cancelled":true}"#
+    assert w.views[0].tx.is_empty() && w.views[0].rex_mouse.is_empty()
+}
+
+test "client perform refuses cross-session requests and local clipboard, transfer or close actions" {
+    let w = action_workspace()
+    for name in ["upload", "drop", "copy", "paste", "download", "pane.close", "client.tab.close"] {
+        let payload = std.json.Value.parse("{\"action\":${quoted(name)}}")?
+        assert perform_action(mut w, payload).contains("refused")
+    }
+    let other = std.json.Value.parse(r#"{"session_id":"session:other","action":"client.palette"}"#)?
+    assert perform_action(mut w, other).contains("refused")
+    let valid = std.json.Value.parse(r#"{"block_id":"block:one","action":"client.palette"}"#)?
+    assert perform_action(mut w, valid) == "\"result\":null"
+    assert actions_open(w)
+    let request = std.json.Value.parse(action_keymap_request(false))?
+    assert field(request, "actions").len() >= 5 && !action_keymap_request(false).contains("\"upload\"")
+    assert action_keymap_request(false).contains("\"super+r\"") && !action_keymap_request(true).contains("\"super+r\"")
+}
+
+test "single and empty multiple selections preserve custom confirmation and opaque IDs" {
+    let w = action_workspace()
+    let single = std.json.Value.parse(r#"{"prompt":{"kind":"pick","confirm":"Choose project",
+        "items":[{"id":"a\"b","title":"First"}]}}"#)?
+    assert show_prompt(mut w, "1", single)
+    let box = menu_geometry(w)
+    assert menu_line(w.actions.menu, box, box.visible + 2).text == "Choose project"
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.reply == r#"{"ids":["a\"b"]}"#
+    close_menu(mut w)
+    let multiple = std.json.Value.parse(r#"{"prompt":{"kind":"pick","multiple":true,"items":[]}}"#)?
+    assert show_prompt(mut w, "2", multiple)
+    handle_key(mut w, 's', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.reply == r#"{"ids":[]}"#
+    assert w.views[0].tx.is_empty()
+}
+
+test "Rex action response multiplexing leaves other RPCs and unrelated events untouched" {
+    let state = RexCommands { request: "7" }
+    assert !action_response(mut state, std.json.Value.parse(r#"{"type":"response","id":"8","payload":{}}"#)?)
+    assert action_event(mut state, std.json.Value.parse(r#"{"type":"event","payload":{"type":"keymap_changed","payload":{"hash":"abc"}}}"#)?, 96)?
+    assert state.changed == "abc"
+    assert action_response(mut state, std.json.Value.parse(r#"{"type":"response","id":"7","payload":{"result":"ok"}}"#)?)
+    assert state.request.is_empty() && text_field(field(state.response, "payload"), "result") == "ok"
+    assert !action_event(mut state, std.json.Value.parse(r#"{"type":"event","payload":{"type":"session_event"}}"#)?, 96)?
+}
+
+test "file prompts stay on their original pane and cannot be opened by client perform" {
+    let w = action_workspace()
+    let payload = std.json.Value.parse(r#"{"action":"client.palette"}"#)?
+    assert perform_action(mut w, payload) == "\"result\":null"
+    for item in w.actions.menu.items { assert item.kind != .File }
+    close_menu(mut w)
+    add_view(mut w, 2)
+    w.views[1].block_id = "block:two"
+    assert open_palette(mut w)
+    handle_paste(mut w, "download file")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, "/remote/project")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.first_arg == "/remote/project"
+    w.active = 1
+    handle_paste(mut w, "/local/new")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !actions_open(w) && !w.files.busy && w.notice == "Action target changed"
+    assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+    w.panes.confirm = "pane.close"
+    assert !open_palette(mut w)
+    assert !show_prompt(mut w, "1", std.json.Value.parse(r#"{"prompt":{"kind":"input"}}"#)?)
+}
+
+test "a held Return after a modal command does not type into the shell" {
+    let w = action_workspace()
+    assert open_palette(mut w)
+    handle_paste(mut w, "rename session")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    handle_paste(mut w, "new name")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_REPEAT, .None)
+    assert w.actions.rename == "new name" && !actions_open(w) && w.views[0].tx.is_empty()
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.views[0].tx.is_empty()
+}
+
+test "a pane moving to another window while editing cancels the stale window rename" {
+    let w = pane_fixture()?
+    assert open_palette(mut w)
+    handle_paste(mut w, "rename window")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.kind == .Argument
+    w.views[w.active].slot = 2
+    handle_paste(mut w, "a label")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.notice == "Action target changed" && !pane_pending(w)
+}
+
+test "private Rex defaults honor unbind, split aliases, resize arguments and sidebar tab navigation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, pty.PtySys } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-keys")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        std.sys.Fs.make_dir_all("$home/.config/rex")?
+        std.sys.write_text("$home/.config/rex/init.lua", r#"
+            rex.unbind("cmd+e")
+            rex.unbind("cmd+w")
+            rex.bind("cmd+j", "client.tab.next")
+            rex.bind("cmd+g", "pane.split", { direction = "down" })
+            rex.bind("ctrl+alt+h", "pane.resize", { direction = "left", amount = 4 })
+        "#)?
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let w = action_workspace()
+        load_actions(mut c, mut w)?
+        assert w.actions.keys.loaded && !action_shortcut(w, 'e', terminal.MOD_SUPER)
+        assert open_palette(mut w)
+        let found = false
+        for item in w.actions.menu.items {
+            if item.id == "pane.split.right" { assert item.shortcut == "Super+Alt+Shift+Right"; found = true }
+            if item.id == "pane.split.down" { assert item.shortcut == "cmd+g" }
+        }
+        assert found
+        close_menu(mut w)
+        w.session_label = "original"
+        handle_key(mut w, 'r', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert w.actions.menu.kind == .Argument && w.actions.menu.query == "original"
+        handle_paste(mut w, "my project")
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert w.actions.rename == "my project"
+        w.actions.rename = ""
+        handle_key(mut w, 'g', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert w.panes.command == "pane.split.down"
+        w.panes = PaneState {}
+        handle_key(mut w, terminal.KEY_RIGHT, terminal.MOD_SUPER | terminal.MOD_ALT | terminal.MOD_SHIFT,
+            terminal.KEY_PRESS, .None)
+        assert w.panes.command == "pane.split.right"
+        w.panes = PaneState {}
+        handle_key(mut w, 'h', terminal.MOD_CTRL | terminal.MOD_ALT, terminal.KEY_PRESS, .None)
+        assert w.panes.command == "pane.resize.left" && w.panes.argument == "4"
+        w.panes = PaneState {}
+        add_view(mut w, 2)
+        w.views[1].block_id = "block:two"
+        for open in [false, true] {
+            w.sidebar.open = open
+            if open {
+                handle_key(mut w, 'w', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                handle_key(mut w, 'e', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                assert w.panes.confirm.is_empty() && !pane_pending(w)
+            }
+            handle_key(mut w, 'j', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            assert w.active == 1
+            handle_key(mut w, '[', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            assert w.active == 0
+            handle_key(mut w, ']', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            assert w.active == 1
+            handle_key(mut w, '[', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            assert w.active == 0
+        }
+        w.embedded = true
+        w.sidebar = Sidebar { open: true, embedded: true }
+        handle_key(mut w, 'w', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        handle_key(mut w, 'e', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        handle_key(mut w, 'j', 0, terminal.KEY_PRESS, .None)
+        assert w.sidebar.query == "j" && w.active == 0 && !pane_pending(w) && w.panes.confirm.is_empty()
+        assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+    }
+}
+
+test "palette geometry fits compact terminals and native graphics share hit rows" {
+    let w = action_workspace()
+    assert open_palette(mut w)
+    let out = std.bytes.Bytes.new()
+    for i in 1..40u64 {
+        w.cols = i
+        w.rows = i
+        let box = menu_geometry(w)
+        assert box.x + box.width <= i && box.y + box.height <= i
+        paint_actions(mut out, w)
+        out.clear()
+    }
+    provide { TestGlyphs } {
+        w.cols = 80
+        w.rows = 24
+        w.embedded = true
+        w.bar = false
+        let box = menu_geometry(w)
+        paint(mut w, mut out, 1)
+        render_embedded(mut w, mut out)
+        let c = w.graphics.canvas
+        let offset = (box.y*c.ch + 3)*c.width + (box.x + box.width/2)*c.cw
+        assert c.pixels[offset] == 0xff201b2du32
+    }
+}
+

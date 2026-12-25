@@ -1,0 +1,58 @@
+namespace blood_rex
+
+// The same six curved strokes form the small monochrome tab mark and the
+// dark mark on the white sidebar tile. Rotate in a high resolution grid.
+pub fn draw_codex_mark(mut pixels: [u32], stride: u64, cx: u64, cy: u64, side: u64, ink: u32) {
+    if side < 2 || cx < side/2 || cy < side/2 { return }
+    let arm: [u8; 24] = [89,138, 89,74, 138,46, 151,41, 165,39, 179,41, 193,46,
+        204,55, 213,67, 218,80, 220,94, 214,120]
+    let path = [0u8; 24]
+    let cosine = 1.0f64
+    let sine = 0.0f64
+    for turn in 0..6u64 {
+        for i in 0..12u64 {
+            let x = arm[2*i].to_f64() - 120.0
+            let y = arm[2*i+1].to_f64() - 120.0
+            path[2*i] = (120.5 + cosine*x - sine*y).to_u8()
+            path[2*i+1] = (120.5 + sine*x + cosine*y).to_u8()
+        }
+        scaled_stroke(mut pixels, stride, cx-side/2, cy-side/2, side, path, ink, 240)
+        let next = cosine*0.5 - sine*0.866025404
+        sine = sine*0.5 + cosine*0.866025404
+        cosine = next
+    }
+}
+
+priv fn program_badge(mut c: Canvas, cx: u64, cy: u64, codex: bool) {
+    let h = std.num.min(c.ch, c.cw*2)*7/8
+    let w = h*5/4
+    let x = cx-w/2
+    let y = cy-h/2
+    let radius = h/4
+    let edge = std.num.max(1u64, h/18)
+    let border = if codex { 0xfffafafcu32 } else { 0xff524d5du32 }
+    let base = if codex { 0xfff8f8f9u32 } else { 0xff27282eu32 }
+    for row in 0..h {
+        let dy = std.num.max(0.0, radius.to_f64()-std.num.min(row,h-1-row).to_f64()-0.5)
+        let inset = (radius.to_f64()-std.f64.sqrt(radius.to_f64()*radius.to_f64()-dy*dy)).to_u64()
+        fill_rect(mut c, x+inset, y+row, w-2*inset, 1, border)
+        if row >= edge && row+edge < h && w > 2*(inset+edge) {
+            fill_rect(mut c, x+inset+edge, y+row, w-2*(inset+edge), 1, base)
+        }
+    }
+    if codex {
+        draw_codex_mark(mut c.pixels.view_of_mut(), c.width, cx, cy, h*4/5, 0xff17161a)
+    } else {
+        rail_stroke(mut c, cx-h/2, y, h, [6,7, 11,12, 6,17], 0xff89ed9b)
+        rail_stroke(mut c, cx-h/2, y, h, [12,17, 19,17], 0xff89ed9b)
+    }
+}
+
+priv fn work_dots(mut c: Canvas, x: u64, mid: u64, phase: u64, ink: u32) {
+    let d = std.num.max(2u64, c.cw*2/5)
+    for i in 0..3u64 {
+        let t = (phase + 8 - i*2) % 8
+        let color = composite(ink, RAIL_BG, 255 - 38*std.num.min(t,8-t).to_u32())
+        pill(mut c, x+i*c.cw*3/4, mid-d/2, d, d, color)
+    }
+}

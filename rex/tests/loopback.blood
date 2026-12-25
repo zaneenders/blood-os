@@ -1,0 +1,118 @@
+/// Optional Linux integration check. Run with blood run rex/tests/loopback.blood.
+namespace rex_loopback
+
+priv fn command(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(args)
+    cmd.timeout_ns = 15_000_000_000
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(out.stderr)
+        fail std.sys.io(.Invalid, args[0])
+    }
+}
+
+priv fn certificates(root: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    command(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-noenc", "-keyout", "$root/ca.key", "-out", "$root/ca.crt", "-days", "1", "-subj", "/CN=Rex test root",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"])?
+    command(["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-noenc", "-keyout", "$root/server.key", "-out", "$root/server.csr", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-addext", "basicConstraints=CA:FALSE",
+        "-addext", "keyUsage=digitalSignature", "-addext", "extendedKeyUsage=serverAuth"])?
+    command(["openssl", "x509", "-req", "-CA", "$root/ca.crt", "-CAkey", "$root/ca.key",
+        "-in", "$root/server.csr", "-out", "$root/server.crt", "-days", "1", "-copy_extensions", "copy"])?
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn ssh_config(root: str, relay: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let ssh = std.sys.which("ssh", .BinaryOnly) ?? fail std.sys.io(.NotFound, "ssh")
+    let user = std.sys.Env.var("USER") ?? ""
+    if (std.os.current_euid() ?? 0) == 0 || user == "root" || user.is_empty() {
+        fail std.sys.io(.Denied, "Run this test as an unprivileged user")
+    }
+    if !ssh.starts_with("/") || ssh.contains("'") { fail std.sys.io(.Invalid, "ssh executable path") }
+    for c in user.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+            fail std.sys.io(.Invalid, "USER")
+        }
+    }
+    for role in ["host", "client"] {
+        command(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "rex-test-$role", "-f", "$root/$role"])?
+    }
+    let port = free_port()?
+    std.sys.write_text("$root/ssh.port", "$port")?
+    let pubkey = std.sys.Fs.read_text("$root/host.pub") ?? fail std.sys.io(.Invalid, "host key")
+    std.sys.write_text("$root/known_hosts", "[127.0.0.1]:$port $pubkey")?
+    let server = "ListenAddress 127.0.0.1\nPort $port\nHostKey $root/host\n"
+    server.push("AuthorizedKeysFile $root/client.pub\nPidFile $root/sshd.pid\nAllowUsers $user\nStrictModes no\n")
+    server.push("UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey\n")
+    server.push("PermitTTY no\nPermitUserRC no\nMaxSessions 0\nX11Forwarding no\nAllowTcpForwarding local\n")
+    server.push("PermitOpen 127.0.0.1:$relay\nAllowStreamLocalForwarding no\nAllowAgentForwarding no\nLogLevel ERROR\n")
+    std.sys.write_text("$root/sshd_config", server)?
+    let client = "Host *\n    HostName 127.0.0.1\n    User $user\n    Port $port\n"
+    client.push("    UserKnownHostsFile $root/known_hosts\n    GlobalKnownHostsFile /dev/null\n    StrictHostKeyChecking yes\n")
+    client.push("    UpdateHostKeys no\n    BatchMode yes\n    IdentityAgent none\n    IdentitiesOnly yes\n")
+    client.push("    IdentityFile $root/client\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n")
+    std.sys.write_text("$root/ssh_config", client)?
+    // OpenSSH reads the login account's config even under a temporary HOME.
+    // Limit the Rex helper to this config and key. Redirect only the remote
+    // socket of its -L to the single loopback relay permitted by sshd.
+    let wrapper = "#!/bin/sh\npeer=$$(cat '$root/ssh.peer') || exit 1\n"
+    wrapper.push("for arg do\n    shift\n    case \"$$arg\" in *:\"$$peer\") arg=\"$${arg%:*}:127.0.0.1:$relay\" ;; esac\n")
+    wrapper.push("    set -- \"$$@\" \"$$arg\"\ndone\nexec '$ssh' -F '$root/ssh_config' \"$$@\"\n")
+    std.sys.write_text("$root/ssh", wrapper)?
+    command(["chmod", "700", "$root/ssh"])?
+}
+
+priv fn run() -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net } fails { std.sys.IoError }
+{
+    let temp = std.test.TempDir.new_in("/tmp", "rxloop")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    command(["chmod", "700", root.clone()])?
+    let daemon = std.sys.which("sshd", .BinaryOnly) ?? fail std.sys.io(.NotFound, "sshd")
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin"
+    certificates(root)?
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let proxy = std.sys.spawn_io(std.sys.argv_command(["node", "rex/tests/loopback_tls.mjs", root.clone()]), options)?
+    defer std.sys.IoChild.abort(move proxy)
+    let ready = std.bytes.Bytes.new()
+    let _ = proxy.read_stdout_within(mut ready, 5_000_000_000)?
+    let relay = std.num.parse_u64((ready.to_str() ?? "").trim()) ?? 0
+    if relay <= 1024 || relay > 65535 { fail std.sys.io(.Invalid, "loopback relay") }
+    ssh_config(root, relay)?
+    let sshd = std.sys.spawn_io(std.sys.argv_command([daemon, "-D", "-E", "$root/sshd.log", "-f", "$root/sshd_config"]), options)?
+    defer std.sys.IoChild.abort(move sshd)
+    let check = std.sys.argv_command(["env", "-u", "SSH_AUTH_SOCK", "-u", "REX_BLOCK", "-u", "REX_SERVER", "-u", "REX_CONFIG",
+        "PATH=$root:$path", "XDG_RUNTIME_DIR=$root", "SSL_CERT_FILE=$root/ca.crt", "NO_PROXY=*", "no_proxy=*",
+        "BLOOD_REX_LOOPBACK=$root", "BLOOD_NO_VERDICT_CACHE=1", "blood", "test", "--release", "rex/app/remote_tests.blood",
+        "-k", "saved host preview", "--timeout", "180", "--show-output"])
+    check.timeout_ns = 360_000_000_000
+    let out = std.sys.Process.run_status(check)?
+    std.sys.Stdio.write_out(out.stdout)?
+    std.sys.Stdio.eprintln(out.stderr)
+    if !(out.status is .Code { code: 0 }) {
+        if !std.sys.Fs.exists("$root/tls.ok")? { std.sys.Stdio.eprintln("Unix or TLS test failed") }
+        else { std.sys.Stdio.eprintln(std.sys.Fs.read_text("$root/sshd.log") ?? "No sshd log") }
+        return 1
+    }
+    for protocol in ["tls", "ssh"] {
+        if !std.sys.Fs.exists("$root/$protocol.ok")? { fail std.sys.io(.Invalid, "Missing $protocol verdict") }
+    }
+    std.sys.Stdio.eprintln("Rex loopback passed over Unix, TLS and SSH")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path ($kind)"); 1u8 }, }
+    }
+}

@@ -1,0 +1,396 @@
+/// Layout edits are Rex operations. The subsequent view is authoritative
+/// for focus, order and bounds, including changes made by another client.
+namespace blood_rex
+
+priv fn pane_error(message: str) -> RexError { RexError { message: message.clone(), rejected: true } }
+
+priv fn move_target(w: Workspace, query: str) -> str fails { RexError } {
+    let value = query.trim()
+    if value.is_empty() { fail pane_error("Choose a destination pane") }
+    if block_index(w, value) is .Some(_) { return value }
+    if value.starts_with("block:") { fail pane_error("Pane is no longer available") }
+    for slot in 1..=last_tab(w) {
+        if value == "$slot" {
+            if lookup(w, slot) is .Some(i) { return w.views[i].block_id.clone() }
+        }
+    }
+    let found = ""
+    for p in w.views {
+        if p.block_label != value { continue }
+        if !found.is_empty() { fail pane_error("Ambiguous pane label. Use a block ID.") }
+        found = p.block_id.clone()
+    }
+    if found.is_empty() { fail pane_error("No matching pane or window") }
+    found
+}
+
+priv fn float_id(window: RexWindow, block: str, minimized: bool) -> str fails { RexError } {
+    for j in 0..window.layers.len() {
+        let layer = window.layers[window.layers.len() - 1 - j]
+        if !layer.floating || layer.minimized != minimized { continue }
+        if minimized { return layer.id.clone() }
+        for node in layer.nodes { if node.block == block { return layer.id.clone() } }
+    }
+    fail pane_error(if minimized { "No minimized layers" } else { "Focus a floating terminal first" })
+}
+
+priv fn window_move(w: Workspace, index: u64, right: bool) -> str fails { RexError } {
+    let n = w.layout.windows.len()
+    if (right && index + 1 == n) || (!right && index == 0) { fail pane_error("Already at the edge") }
+    let before = if right { index + 2 } else { index - 1 }
+    if before == n { return "" }
+    let next = quoted(w.layout.windows[before].id)
+    ",\"before_window_id\":$next"
+}
+
+priv fn divider_args(border: PaneDivider, col: u64, row: u64) -> str {
+    let r = border.parent
+    let dir = if border.vertical { "vertical" } else { "horizontal" }
+    let span = if border.vertical { r.rows } else { r.cols }
+    let at = if border.vertical { std.num.max(row, r.y) - r.y } else { std.num.max(col, r.x) - r.x }
+    let cells = std.num.clamp(at, 1u64, span - 2)
+    let ratio = std.json.encode(cells.to_f64() / (span-1).to_f64())
+    let before = quoted(border.before)
+    let after = quoted(border.after)
+    "\"direction\":\"$dir\",\"before_block_id\":$before,\"after_block_id\":$after,\"ratio\":$ratio"
+}
+
+priv fn resize_args(w: Workspace, cmd: str, block: str, amount: u64) -> str fails { RexError } {
+    let layers = pane_grid(w, selected_slot(w))
+    let .Some(r) = pane_area(layers, block) else { fail pane_error("Pane is hidden") }
+    let vertical = cmd.ends_with(".up") || cmd.ends_with(".down")
+    for layer in layers {
+        if !layer_has(layer, block) { continue }
+        for i in 0..layer.borders.len() {
+            let b = layer.borders[layer.borders.len() - 1 - i]
+            if b.vertical != vertical || !covers(b.parent, r.x, r.y) { continue }
+            let x = b.area.x
+            let y = b.area.y
+            if cmd.ends_with(".up") { y -= std.num.min(y, amount) }
+            if cmd.ends_with(".down") { y += amount }
+            if cmd.ends_with(".left") { x -= std.num.min(x, amount) }
+            if cmd.ends_with(".right") { x += amount }
+            return divider_args(b, x, y)
+        }
+    }
+    fail pane_error("No divider in this direction")
+}
+
+priv fn layer_has(layer: PaneLayer, block: str) -> bool {
+    for p in layer.panes { if p.block == block { return true } }
+    false
+}
+
+priv fn layout_rpc(mut c: RexControl, method: str, fields: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let sid = quoted(c.session)
+    rpc(mut c, method, "{\"session_id\":$sid,$fields}")?
+}
+
+priv fn edit_layout(mut c: RexControl, w: Workspace, cmd: str, arg: str, cwd: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if cmd == "client.undo_close" { return rpc(mut c, "client.undo_close", "{}")? }
+    let slot = selected_slot(w)
+    if slot == 0 || slot > w.layout.windows.len() { fail pane_error("Waiting for window") }
+    let window = w.layout.windows[slot - 1]
+    let current = active_block(w)
+    let id = quoted(current)
+    let wid = quoted(window.id)
+    if cmd == "session.close" || cmd == "layer.close" {
+        if arg.is_empty() || arg != close_scope(w, cmd) || c.session != w.session_id || w.files.busy {
+            fail pane_error("Close target changed")
+        }
+        if cmd == "session.close" {
+            return layout_rpc(mut c, "session.destroy", "\"undoable_for_secs\":30")?
+        }
+        let layer = quoted(float_id(window, current, false)?)
+        return layout_rpc(mut c, "session.close_layer", "\"layer_id\":$layer")?
+    }
+    if cmd.starts_with("pane.split.") {
+        let direction = if cmd.ends_with(".down") || cmd.ends_with(".up") { "vertical" } else { "horizontal" }
+        let side = if cmd.ends_with(".up") || cmd.ends_with(".left") { "before" } else { "after" }
+        let layout = split_shell(mut c, w, cwd)?
+        return layout_rpc(mut c, "session.new_split",
+            "\"anchor_id\":$id,\"direction\":\"$direction\",\"side\":\"$side\",\"layout\":$layout,\"focus\":true")?
+    }
+    if cmd == "pane.select" {
+        if block_index(w, arg) is .None { fail pane_error("Pane is no longer available") }
+        let dest = quoted(arg)
+        return layout_rpc(mut c, "session.focus_block", "\"block_id\":$dest")?
+    }
+    if cmd == "client.tab.select" {
+        let dest = quoted(arg)
+        return layout_rpc(mut c, "session.focus_window", "\"window_id\":$dest")?
+    }
+    if cmd == "pane.back" {
+        let sid = quoted(c.session)
+        let reply = rpc(mut c, "server.focus_history.reverse", "{\"session_id\":$sid}")?
+        if !(field(reply, "reversed").as_bool() ?? false) { fail pane_error("No earlier pane in this session") }
+        return reply
+    }
+    if cmd == "pane.detach" {
+        if w.views.len() < 2 { fail pane_error("Open another pane to restore into first") }
+        return layout_rpc(mut c, "session.detach_block", "\"block_id\":$id")?
+    }
+    if cmd == "pane.restore" { return restore_detached(mut c, id, arg)? }
+    if cmd == "pane.next" { return layout_rpc(mut c, "session.focus_next_pane", "\"wrap\":true")? }
+    if cmd == "pane.previous" { return layout_rpc(mut c, "session.focus_previous_pane", "\"wrap\":true")? }
+    if cmd == "pane.size.release" { return layout_rpc(mut c, "session.disown_block", "\"block_ids\":[$id]")? }
+    if cmd == "pane.size.take" { return layout_rpc(mut c, "session.own_block", "\"block_ids\":[$id],\"mode\":\"take\"")? }
+    if cmd == "pane.open.file" || cmd == "pane.open.directory" {
+        if !arg.starts_with("/") || arg.contains("\x00") { fail pane_error("Enter an absolute path on the server") }
+        // Rex's catch-all file viewer accepts directories too. Request
+        // the browser explicitly so the new pane is navigable.
+        if cmd == "pane.open.directory" {
+            let browser = block_layout("com.superlogical.fs.browser", arg)
+            return layout_rpc(mut c, "session.new_split",
+                "\"anchor_id\":$id,\"direction\":\"horizontal\",\"side\":\"after\",\"layout\":$browser,\"focus\":true")?
+        }
+        let path = quoted(arg)
+        return layout_rpc(mut c, "session.open_items",
+            "\"opener\":$id,\"items\":[{\"kind\":\"file\",\"path\":$path}]")?
+    }
+    if cmd.starts_with("pane.focus.") {
+        let dir = quoted(cmd[11..cmd.len()])
+        return layout_rpc(mut c, "session.focus_direction", "\"direction\":$dir,\"wrap\":true")?
+    }
+    if cmd.starts_with("pane.resize.") {
+        let step = std.num.clamp(std.num.parse_u64(arg) ?? 1, 1u64, 1024u64)
+        let fields = resize_args(w, cmd, current, step)?
+        return layout_rpc(mut c, "session.resize_pane", fields)?
+    }
+    if cmd == "pane.drag" { return layout_rpc(mut c, "session.resize_pane", arg)? }
+    if cmd == "pane.zoom" { return layout_rpc(mut c, "session.zoom_block", "\"block_id\":$id")? }
+    if cmd == "pane.rename" || cmd == "client.tab.rename" {
+        let value = arg.trim()
+        if value.is_empty() || std.text.char_count(value) > 128 { fail pane_error("Enter a label of 1 to 128 characters") }
+        let label = quoted(value)
+        if cmd == "pane.rename" { return layout_rpc(mut c, "session.set_block_label", "\"block_id\":$id,\"label\":$label")? }
+        return layout_rpc(mut c, "session.set_window_label", "\"window_id\":$wid,\"label\":$label")?
+    }
+    if cmd == "pane.close" { return layout_rpc(mut c, "block.close", "\"block_id\":$id,\"undoable_for_secs\":30")? }
+    if cmd == "client.tab.close" { return layout_rpc(mut c, "session.close_window", "\"window_id\":$wid,\"undoable_for_secs\":30")? }
+    if cmd == "client.tab.left" || cmd == "client.tab.right" {
+        let extra = window_move(w, slot - 1, cmd == "client.tab.right")?
+        return layout_rpc(mut c, "session.move_window", "\"window_id\":$wid$extra")?
+    }
+    if cmd == "client.tab.transfer" {
+        let sessions = rex_sessions(mut c)?
+        let target = try { select_session(sessions, arg.trim())? } catch {
+            RexError { .. } => fail pane_error("Choose a unique session name or ID"),
+        }
+        if arg.starts_with("session:") && target != arg { fail pane_error("Destination session closed") }
+        if target.is_empty() || target == c.session { fail pane_error("Choose another session") }
+        let dest = quoted(target)
+        return layout_rpc(mut c, "session.transfer_window", "\"window_id\":$wid,\"to_session_id\":$dest")?
+    }
+    if cmd == "pane.swap" || cmd == "pane.move" {
+        let target = move_target(w, arg)?
+        if current == target { fail pane_error("Choose a different pane") }
+        let other = quoted(target)
+        if cmd == "pane.swap" { return layout_rpc(mut c, "session.swap_blocks", "\"block_id\":$id,\"other_block_id\":$other")? }
+        return layout_rpc(mut c, "session.move_block",
+            "\"block_id\":$id,\"anchor_block_id\":$other,\"direction\":\"horizontal\",\"side\":\"after\"")?
+    }
+    if cmd == "layer.new" {
+        let layout = split_shell(mut c, w, cwd)?
+        return layout_rpc(mut c, "session.new_layer",
+            "\"window_id\":$wid,\"layout\":$layout,\"bounds\":[0.16,0.12,0.68,0.76],\"focus\":true")?
+    }
+    if cmd == "layer.float" {
+        return layout_rpc(mut c, "session.float_block", "\"block_id\":$id,\"bounds\":[0.16,0.12,0.68,0.76]")?
+    }
+    if cmd == "layer.drag" { return layout_rpc(mut c, "session.resize_layer", arg)? }
+    if cmd == "layer.restore" && !arg.is_empty() {
+        let valid = for layer in window.layers { if layer.id == arg && layer.floating && layer.minimized { break true } } else { false }
+        if !valid { fail pane_error("Layer is no longer minimized") }
+        let dest = quoted(arg)
+        return layout_rpc(mut c, "session.set_layer_state", "\"layer_id\":$dest,\"state\":\"normal\",\"focus\":true")?
+    }
+    let layer = quoted(float_id(window, current, cmd == "layer.restore")?)
+    if cmd == "layer.raise" { return layout_rpc(mut c, "session.raise_layer", "\"layer_id\":$layer")? }
+    if cmd == "layer.lower" { return layout_rpc(mut c, "session.lower_layer", "\"layer_id\":$layer")? }
+    if cmd == "layer.minimize" { return layout_rpc(mut c, "session.set_layer_state", "\"layer_id\":$layer,\"state\":\"minimized\"")? }
+    if cmd == "layer.restore" {
+        return layout_rpc(mut c, "session.set_layer_state", "\"layer_id\":$layer,\"state\":\"normal\",\"focus\":true")?
+    }
+    fail pane_error("Unknown window command")
+}
+
+priv fn empty_for_undo(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>) needs { std.os.Libc, std.sys.Random } {
+    cancel_transfer(mut c)
+    w.files = RexFiles {}
+    w.panes.reopen_sidebar = w.sidebar.open
+    close_streams(std.mem.replace(mut streams, Vec.new_linear<RexStream>()))
+    w.views.clear()
+    w.layout = RexLayout {}
+    add_view(mut w, 1)
+    w.active = 0
+    w.done = false
+    w.panes.empty = true
+    w.sidebar = Sidebar { embedded: w.embedded }
+    let which = if w.panes.closed_session { "session" } else { "last pane" }
+    w.notice = "Closed $which. Super+Shift+T to undo or Esc to detach"
+    w.redraw = true
+}
+
+/// Keep the same control connection for undo, even when closing the last
+/// pane removed the session. A blank placeholder must never create a shell.
+priv fn undo_close(mut c: RexControl, mut w: Workspace, reply: std.json.Value)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if w.panes.empty {
+        let session = text_field(reply, "session_id")
+        if session.is_empty() || session != w.session_id { fail pane_error("No closed session to restore") }
+        let layout = attach_rex(mut c, mut w, RexOptions { exact: true, selection: session })?
+        if layout.blocks.is_empty() { fail pane_error("Restored session is empty") }
+        w.views.clear()
+        discover_blocks(mut w, layout)
+        w.active = block_index(w, layout.focused) ?? 0
+        c.focused = layout.focused.clone()
+        c.ended = false
+        w.panes.empty = false
+        w.panes.closed_session = false
+        if w.panes.reopen_sidebar {
+            w.sidebar = local_sidebar(w.embedded)
+            w.sidebar.live_host = w.remote.host.clone()
+            w.sidebar.typing = docked(w)
+            w.panes.reopen_sidebar = false
+        }
+    }
+    w.panes.undo_until = 0
+    w.notice = "Reopened"
+}
+
+// A peer can change focus between the command reply and session.view.
+// Prefer the precise destination returned by Rex. Focus navigation returns
+// just a revision, so only the view for that operation is safe to type into.
+priv fn input_destination(w: Workspace, cmd: str, reply: std.json.Value, revision: u64) -> bool {
+    let selected = active_block(w)
+    if selected.is_empty() || remote_blocked(w) || w.panes.empty { return false }
+    let destination = text_field(reply, "block_id")
+    if !destination.is_empty() { return destination == selected }
+    if reply.get_view("block_ids") is .Some(created) {
+        let .Some(first) = created.at_view(0) else { return false }
+        return (first.as_str() ?? "") == selected
+    }
+    if cmd.starts_with("pane.split.") || cmd.starts_with("pane.open.") || cmd == "layer.new" { return false }
+    if cmd == "client.undo_close" {
+        return !selected_window(w).is_empty() && text_field(reply, "window_id") == selected_window(w) &&
+            text_field(reply, "session_id") == w.session_id
+    }
+    if cmd.starts_with("pane.focus.") || cmd == "pane.next" || cmd == "pane.previous" ||
+        cmd == "layer.restore" || cmd == "layer.minimize" {
+        return revision != 0 && number_field(reply, "revision") == revision && w.layout.focused == selected &&
+            selected_window(w) == w.panes.window
+    }
+    selected == w.panes.target
+}
+
+// Input arriving after a split or focus shortcut must wait for the server's
+// resulting view. On a rejected request, discard those keys rather than
+// applying a command intended for the new pane to an unrelated shell.
+priv fn service_panes(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>, cwd: str, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !pane_pending(w) {
+        if w.panes.empty && now >= w.panes.undo_until { w.done = true }
+        return false
+    }
+    let cmd = std.mem.take(mut w.panes.command)
+    let arg = std.mem.take(mut w.panes.argument)
+    let keys = std.mem.replace(mut w.panes.deferred, DeferredInput {})
+    let closing = cmd == "pane.close" || cmd == "client.tab.close" || cmd == "session.close"
+    let released = std.mem.replace(mut w.panes.released, .None)
+    if remote_blocked(w) { return false }
+    if released is .Some(drag) && !drag_available(w, drag) {
+        w.notice = "Layout changed. Drag cancelled."
+        w.redraw = true
+        return false
+    }
+    if cmd != "client.undo_close" && ((!w.panes.target.is_empty() && active_block(w) != w.panes.target) ||
+        (!w.panes.window.is_empty() && selected_window(w) != w.panes.window)) {
+        w.notice = "Target changed. Command cancelled."
+        w.redraw = true
+        return false
+    }
+    // The deferred batch now lives on this stack. A failed layout RPC may
+    // already have changed the focused pane before the connection dropped.
+    errdefer { w.remote.paused = true }
+    if !w.panes.empty { drain_rex(mut c, mut w, streams.len())? }
+    let picker = arg.is_empty() && !picker_title(cmd).is_empty() &&
+        (cmd != "layer.restore" || minimized_choices(w).len() > 1)
+    let details = cmd == "session.connections" || cmd == "pane.ports" || cmd == "pane.info"
+    let moving = cmd == "session.move.up" || cmd == "session.move.down"
+    if picker || details || moving || cmd == "pane.send_key" || cmd == "client.label" {
+        try {
+            if moving {
+                move_session(mut c, cmd == "session.move.up")?
+                w.notice = "Session moved"
+            } else if picker { show_targets(mut c, mut w, cmd)? }
+            else if details { show_details(mut c, mut w, cmd)? }
+            else if cmd == "pane.send_key" { send_key_name(mut c, w, arg)? }
+            else {
+                let label = quoted(arg.trim())
+                let _ = rpc(mut c, "client.set_label", "{\"label\":$label}")?
+                w.notice = if arg.trim().is_empty() { "Client label removed" } else { "Client label saved" }
+            }
+        } catch {
+            RexError { rejected: true, message, .. } => {
+                w.notice = session_label(message, w.embedded)
+                w.redraw = true
+                return false
+            },
+            _ => ?,
+        }
+        if has_deferred(keys) { replay_deferred(mut w, move keys) }
+        return true
+    }
+    let reply = try { edit_layout(mut c, w, cmd, arg, cwd)? } catch {
+        RexError { rejected: true, message, .. } => {
+            w.notice = if cmd == "client.undo_close" { "Nothing to reopen" } else { session_label(message, w.embedded) }
+            w.redraw = true
+            return false
+        },
+        _ => ?,
+    }
+    w.notice = ""
+    if cmd == "pane.size.take" || cmd == "pane.size.release" {
+        w.views[w.active].follow_size = cmd == "pane.size.release"
+        w.views[w.active].requested = ""
+        w.notice = if cmd == "pane.size.release" { "Following shared size" } else { "Using local pane size" }
+    }
+    if closing {
+        w.panes.undo_until = now + 30_000_000_000
+        if cmd == "session.close" {
+            w.panes.closed_session = true
+            empty_for_undo(mut c, mut w, mut streams)
+            return false
+        }
+    }
+    if cmd == "client.undo_close" { undo_close(mut c, mut w, reply)? }
+    c.changed = true
+    refresh_rex(mut c, mut w, mut streams)?
+    if w.done {
+        if closing { empty_for_undo(mut c, mut w, mut streams) }
+        return false
+    }
+    sync_rex(mut c, mut w, mut streams, cwd)?
+    if closing && !remote_blocked(w) { w.notice = "Closed. Super+Shift+T to undo for 30 seconds" }
+    w.redraw = true
+    if cmd == "pane.detach" && !remote_blocked(w) { w.notice = "Detached. Use Restore Detached Pane to bring it back" }
+    if has_deferred(keys) && !closing && cmd != "client.tab.transfer" && cmd != "pane.detach" && cmd != "layer.close" {
+        let intended = if cmd == "pane.restore" || cmd == "pane.select" { active_block(w) == arg }
+            else if cmd == "client.tab.select" { selected_window(w) == arg && w.layout.focused == active_block(w) &&
+                c.revision != 0 && number_field(reply, "revision") == c.revision }
+            else { input_destination(w, cmd, reply, c.revision) }
+        if !intended || remote_blocked(w) {
+            w.notice = "Focus changed. Input cancelled."
+            return false
+        }
+        replay_deferred(mut w, move keys)
+    }
+    true
+}

@@ -1,0 +1,114 @@
+namespace linuxvt
+
+priv extern service TestSignals {
+    fn send(number: i32) -> i32 = "raise";
+}
+
+test "LP64 layouts cover the DRM and FreeType fields we read" {
+    assert std.mem.size_of<Resources>() == 48
+    assert std.mem.size_of<Connector>() == 20
+    assert std.mem.size_of<Encoder>() == 12
+    assert std.mem.size_of<Crtc>() == 96
+    assert std.mem.size_of<Face>() == 168
+    assert std.mem.size_of<Size>() == 64
+    assert std.mem.size_of<Slot>() == 200
+    assert std.mem.size_of<std.sys.SigSet>() == 128
+}
+
+test "the console thread consumes blocked VT notifications without touching a physical VT" {
+    provide { vtinput.Tty, TestSignals } {
+        let old = std.sys.SigSet { words: [0u64; 16] }
+        assert vtinput.Tty.block(std.sys.SIG_BLOCK, switches(), mut old) == 0
+        defer { let _ = vtinput.Tty.restore(std.sys.SIG_SETMASK, old, 0) }
+        for signal in [std.os.SIGUSR1, std.os.SIGUSR2] {
+            assert TestSignals.send(signal) == 0
+            assert pending_switch() == signal
+        }
+        assert pending_switch() < 0
+    }
+}
+
+test "offscreen FreeType uses cell bounds and releases the face on every close" {
+    provide { Native, std.os.Libc, std.Unsafe } {
+        provide { Driver } {
+            let grid = [0u32; 4]
+            assert !Console.offscreen(mut grid, 1, 1, 16)
+            for size in [16u32, 20u32, 24u32] {
+                assert Console.offscreen(mut grid, 1280, 800, size)
+                assert grid[0] == 1280 && grid[1] == 800 && grid[2] > 3 && grid[3] > 7
+                let width = grid[2] * 4
+                let height = grid[3] * 2
+                let pixels = Vec.filled<u32>(width.to_u64() * height.to_u64(), 0xff000000)
+                for style in 0..4u32 {
+                    Console.glyph(mut pixels.view_of_mut(), width, style * grid[2], 0, 'M', 0xffffffff, style)
+                }
+                Console.glyph(mut pixels.view_of_mut(), width, width - 1, grid[3], 'A', 0xffffffff, 4)
+                Console.glyph(mut pixels.view_of_mut(), 0, 0, 0, 'A', 0xffffffff, 0)
+                let ink = [0u32; 4]
+                for i in 0..pixels.len() {
+                    if pixels[i] == 0xff000000 { continue }
+                    assert i < pixels.len() / 2
+                    ink[(i % width.to_u64()) / grid[2].to_u64()] += 1
+                }
+                for count in ink { assert count > 8 }
+                Console.close()
+                Console.close()
+            }
+        }
+    }
+}
+
+test "cached masks survive other loads, separate styles and reset on close" {
+    provide { Fonts, std.Unsafe } {
+        let f = Font {}
+        defer close_font(mut f)
+        for size in [16u32, 24u32] {
+            assert open_font(mut f, size)
+            for entry in f.cache { assert entry is .None }
+            for style in 0..4u32 {
+                let at = style.to_u64() * PRINTABLE_ASCII + 45
+                let .Some(first) = cell_glyph(mut f, 'M', style) else { assert false; return }
+                assert f.cache[at] is .Some(_)
+                assert first.alpha(first.width.to_u64(), 0) == 0
+                assert first.alpha(0, first.rows.to_u64()) == 0
+                let _ = cell_glyph(mut f, 'Ω', style)
+                let .Some(hit) = cell_glyph(mut f, 'M', style | 4) else { assert false; return }
+                assert first.pixels == hit.pixels && first.left == hit.left && first.top == hit.top
+                f.cache[at] = .None
+                let .Some(fresh) = cell_glyph(mut f, 'M', style) else { assert false; return }
+                assert first.pixels == fresh.pixels
+            }
+            close_font(mut f)
+            assert f.cache.is_empty()
+        }
+    }
+}
+
+test "scanout honors the pitch and ignores invalid or inactive frames" {
+    provide { Drm, std.Unsafe } {
+        let addr = Drm.map(0, 4096, 3, 0x22, -1, 0)
+        assert addr != 0 && addr != 0xffffffffffffffff
+        defer { let _ = Drm.unmap(addr, 4096) }
+        let p = std.ffi.Ptr.from_raw<u32>(addr)
+        let output = Output { width: 2, height: 2, pitch: 16, map: addr }
+        let pixels = [1u32, 2, 3, 4]
+        present_pixels(output, pixels, 2)
+        assert p.read() == 0
+        output.active = true
+        present_pixels(output, pixels, 3)
+        present_pixels(output, pixels[0..3], 2)
+        assert p.read() == 0
+        present_pixels(output, pixels, 2)
+        assert p.read() == 1 && p.read_at(1) == 2 && p.read_at(2) == 0
+        assert p.read_at(4) == 3 && p.read_at(5) == 4 && p.read_at(6) == 0
+        let changed = [5u32, 6, 7, 8]
+        present_region(output, changed, 2, 1, 1, std.u64.MAX, std.u64.MAX)
+        assert p.read_at(1) == 2 && p.read_at(4) == 3 && p.read_at(5) == 8 && p.read_at(6) == 0
+        present_region(output, changed, 2, 0, 0, 1, 2)
+        assert p.read() == 5 && p.read_at(1) == 2 && p.read_at(4) == 7 && p.read_at(5) == 8
+        present_region(output, pixels, 2, std.u64.MAX, 0, 2, 2)
+        present_region(output, pixels, 2, 0, std.u64.MAX, 2, 2)
+        present_region(output, pixels, 2, 0, 0, 0, 2)
+        assert p.read() == 5 && p.read_at(4) == 7
+    }
+}

@@ -1,0 +1,366 @@
+namespace blood_rex
+
+@derive(Copy, Eq)
+pub enum Activity { None, Idle, Working, Done, Error, Blocked, Permission, Question, Auth }
+
+priv fn priority(state: Activity) -> u64 {
+    match state {
+        .None => 0, .Idle => 1, .Done => 2, .Working => 3, .Error => 4,
+        .Blocked | .Permission | .Question | .Auth => 5,
+    }
+}
+
+// Compact hosts can lack the icon font. Keep the same tab width, spell
+// out the state on the active terminal and avoid redrawing an idle TTY.
+priv fn activity_mark(state: Activity) -> str {
+    match state {
+        .None => " ", .Idle => ".", .Working => "~", .Done => "+", .Error => "!",
+        .Blocked | .Permission | .Question | .Auth => "?",
+    }
+}
+
+priv fn activity_text(state: Activity, codex: bool) -> str {
+    let status = match state {
+        .None => return "", .Idle => "idle", .Working => "working", .Done => "done",
+        .Error => "error", .Blocked => "waiting", .Permission => "approval", .Question => "question", .Auth => "sign in",
+    }
+    if codex { "Codex $status" } else { status.clone() }
+}
+
+priv fn program_activity(data: std.json.Value) -> Activity {
+    let (state, _) = activity_report(data)
+    state
+}
+
+priv fn activity_report(data: std.json.Value) -> (Activity, i64) {
+    let .Some(records) = data.get_view("records") else { return (.None, 0) }
+    let result = Activity.None
+    let updated = 0i64
+    for i in 0..records.len() {
+        let .Some(record) = records.at_view(i) else { continue }
+        let state = text_field(record, "state")
+        let next: Activity = if state == "working" { .Working }
+            else if state == "done" { .Done }
+            else if state == "error" { .Error }
+            else if state == "blocked" {
+                let kind = text_field(record, "kind")
+                if kind == "permission" { .Permission } else if kind == "auth" { .Auth }
+                else if kind == "question" { .Question } else { .Blocked }
+            } else { .Idle }
+        if priority(next) < priority(result) { continue }
+        let time = if (try std.time.parse_rfc3339(text_field(record, "updated_at"))) is .Ok(at) { at.ns } else { 0i64 }
+        if priority(next) > priority(result) || time > updated { result = next; updated = time }
+    }
+    (result, updated)
+}
+
+// Keep block IDs, display titles and aggregate states. The control socket already
+// receives events for the attached session, even when the sidebar is hidden.
+priv struct ActivityCache {
+    priv dirty: bool = true,
+    priv updated: Map<str, i64> = Map.new<str, i64>(),
+    priv watching: bool = false,
+    priv unsupported: bool = false,
+    priv retry_at: u64 = 0,
+    priv reading_status: str = "",
+    priv process_clock: Option<u64> = .None,
+    priv process_due: Map<str, u64> = Map.new<str, u64>(),
+    priv sessions: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+    // The overview uses focus order, the sidebar stays in layout order.
+    priv order: Map<str, Vec<ProgramKey>> = Map.new<str, Vec<ProgramKey>>(),
+    priv stale: Set<str> = Set.new<str>(),
+    priv blocks: Map<str, Activity> = Map.new<str, Activity>(),
+    priv captions: Map<str, Caption> = Map.new<str, Caption>(),
+    priv codex: Set<str> = Set.new<str>(),
+}
+
+priv fn forget_block(mut cache: ActivityCache, id: str) {
+    if cache.reading_status == id { cache.reading_status = "" }
+    cache.dirty = true
+    let _ = cache.updated.remove(id)
+    let _ = cache.process_due.remove(id)
+    let _ = cache.blocks.remove(id)
+    let _ = cache.captions.remove(id)
+    let _ = cache.codex.remove(id)
+}
+
+priv fn cache_caption(mut cache: ActivityCache, id: str, caption: Caption) {
+    if !caption.codex && (caption.title == "Terminal" || shell_program(caption.title)) {
+        cache.process_due.insert(id.clone(), 0)
+    } else { let _ = cache.process_due.remove(id) }
+    if cache.captions.get_cloned(id) != .Some(caption.clone()) { cache.dirty = true }
+    cache.captions.insert(id.clone(), caption.clone())
+}
+
+priv fn activity_event(mut cache: ActivityCache, kind: str, session: str, payload: std.json.Value) {
+    if kind == "session_event" {
+        let .Some(event) = payload.get_view("event") else { return }
+        let topic = text_field(event, "type")
+        if topic == "block_event" {
+            let .Some(block) = event.get_view("payload") else { return }
+            let name = text_field(block, "name")
+            if name == "program_status_changed" || name == "program_status_removed" {
+                // A clear can affect an entire subtree of records. Read the
+                // authoritative snapshot once after draining the event burst.
+                forget_block(mut cache, text_field(block, "block_id"))
+            } else if name == "title_changed" {
+                let id = text_field(block, "block_id")
+                if cache.blocks.contains(id) {
+                    let caption = terminal_caption(field(block, "payload"), cache.codex.contains(id))
+                    cache_caption(mut cache, id, caption)
+                }
+            }
+            return
+        }
+        if topic != "session_view_changed" && topic != "block_availability_changed" { return }
+        // A focus, resize or reorder changes the list, not the programs.
+        // Keep reports for surviving blocks while fetching the new order.
+        if cache.sessions.contains(session) { cache.dirty = true; let _ = cache.stale.insert(session.clone()) }
+        return
+    } else if kind != "session_removed" && kind != "session_destroyed" { return }
+    let _ = cache.stale.remove(session)
+    let _ = cache.order.remove(session)
+    if cache.sessions.remove(session) is .Some(ids) {
+        for id in ids { forget_block(mut cache, id) }
+    }
+}
+
+priv fn watch_activity(mut c: RexControl, visible: bool, now: u64)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !c.activity.unsupported && visible != c.activity.watching {
+        let scope = if visible { "all" } else { "session" }
+        try {
+            let _ = rpc(mut c, "session.attach_all", "{\"event_scope\":\"$scope\"}")?
+            c.activity.watching = visible
+        } catch {
+            RexError { rejected: true, .. } => c.activity.unsupported = true,
+            _ => ?,
+        }
+        c.activity.dirty = true
+        c.activity.process_due.clear()
+        c.activity.updated.clear()
+        c.activity.sessions.clear()
+        c.activity.order.clear()
+        c.activity.stale.clear()
+        c.activity.blocks.clear()
+        c.activity.captions.clear()
+        c.activity.codex.clear()
+    }
+    if c.activity.unsupported && now >= c.activity.retry_at {
+        c.activity.retry_at = now + 3_000_000_000
+        c.activity.process_due.clear()
+        c.activity.dirty = true
+        c.activity.updated.clear()
+        c.activity.sessions.clear()
+        c.activity.order.clear()
+        c.activity.stale.clear()
+        c.activity.blocks.clear()
+        c.activity.captions.clear()
+        c.activity.codex.clear()
+    }
+}
+
+priv fn activity_order(ids: Vec<str>, focus: str) -> Vec<str> {
+    let ordered = ids.clone()
+    for i in 1..ordered.len() {
+        if ordered[i] == focus {
+            ordered[i] = ordered[0].clone()
+            ordered[0] = focus.clone()
+            break
+        }
+    }
+    ordered
+}
+
+priv fn split_terminal(layout: RexLayout, id: str) -> bool {
+    let slot = layout.slots.get_cloned(id) ?? 0
+    if slot == 0 || slot > layout.windows.len() { return true }
+    let layers = layout.windows[slot-1].layers
+    layers.len() != 1 || layers[0].nodes.len() != 1
+}
+
+priv fn cache_layout(mut cache: ActivityCache, session: str, layout: RexLayout) {
+    let _ = cache.stale.remove(session)
+    if cache.sessions.remove(session) is .Some(ids) {
+        for id in ids {
+            if !layout.creators.contains(id) { forget_block(mut cache, id) }
+        }
+    }
+    cache.dirty = true
+    let order = Vec.new<ProgramKey>()
+    for id in layout.blocks {
+        order.push(ProgramKey { block: id.clone(), split: split_terminal(layout, id) })
+    }
+    cache.order.insert(session.clone(), move order)
+    cache.sessions.insert(session.clone(), activity_order(layout.blocks, layout.focused))
+}
+
+// Limit initial discovery per turn so a long session list cannot monopolize
+// input. Background sessions are inspected without joining or claiming them.
+priv fn session_activity(mut c: RexControl, session: str, mut budget: u64) -> Option<(Activity, Caption)>
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !c.activity.sessions.contains(session) || c.activity.stale.contains(session) {
+        if budget == 0 { return .None }
+        budget -= 1
+        let sid = quoted(session)
+        let data = try { rpc(mut c, "session.view", "{\"session_id\":$sid}")? } catch {
+            RexError { rejected: true, .. } => std.json.Value.Null,
+            _ => ?,
+        }
+        let layout = rex_layout(data)
+        cache_layout(mut c.activity, session, layout)
+    }
+    let ids = c.activity.sessions.get_cloned(session) ?? []
+    let result = Activity.None
+    let caption = Caption {}
+    for id in ids {
+        if !c.activity.blocks.contains(id) {
+            if budget == 0 { return .None }
+            budget -= 1
+            // RPC dispatches events before returning its reply. A same-block
+            // status notification can invalidate even the first lookup, when
+            // there is no cached value for forget_block to remove yet.
+            c.activity.reading_status = id.clone()
+            let data = try { session_terminal_rpc(mut c, (session.clone(), id.clone()), "program_status", "{}")? } catch {
+                RexError { rejected: true, .. } => std.json.Value.Null,
+                _ => ?,
+            }
+            if std.mem.take(mut c.activity.reading_status).is_empty() { return .None }
+            let (state, updated) = activity_report(data)
+            c.activity.updated.insert(id.clone(), updated)
+            c.activity.blocks.insert(id.clone(), state)
+            if reports_codex(data) { let _ = c.activity.codex.insert(id.clone()) }
+        }
+        if !c.activity.captions.contains(id) {
+            if budget == 0 { return .None }
+            budget -= 1
+            let data = try { session_terminal_rpc(mut c, (session.clone(), id.clone()), "title", "{}")? } catch {
+                RexError { rejected: true, .. } => std.json.Value.Null,
+                _ => ?,
+            }
+            // Preserve a title event received during the call. If program
+            // status changed, recompute the badge and caption together.
+            if !c.activity.blocks.contains(id) { return .None }
+            if !c.activity.captions.contains(id) {
+                let value = terminal_caption(data, c.activity.codex.contains(id))
+                cache_caption(mut c.activity, id, value)
+            }
+        }
+        if c.activity.process_clock is .Some(now) && c.activity.process_due.get_cloned(id) is .Some(due) && now >= due {
+            if budget == 0 { return .None }
+            budget -= 1
+            let data = try { session_terminal_rpc(mut c, (session.clone(), id.clone()), "process", "{}")? } catch {
+                RexError { rejected: true, .. } => std.json.Value.Null,
+                _ => ?,
+            }
+            if !c.activity.blocks.contains(id) { return .None }
+            // A title event received during the RPC takes precedence.
+            if c.activity.process_due.contains(id) {
+                c.activity.process_due.insert(id.clone(), now + 3_000_000_000)
+                let value = process_caption(data)
+                if value.title != "Terminal" && c.activity.captions.get_cloned(id) != .Some(value.clone()) {
+                    c.activity.captions.insert(id.clone(), value)
+                    c.activity.dirty = true
+                }
+            }
+        }
+        let next = c.activity.blocks.get_cloned(id) ?? .None
+        if caption.title.is_empty() || priority(next) > priority(result) {
+            result = next
+            caption = c.activity.captions.get_cloned(id) ?? Caption {}
+        }
+    }
+    .Some((result, caption))
+}
+
+priv fn update_activity(mut c: RexControl, mut w: Workspace, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let visible = w.sidebar.open && w.sidebar.host.is_empty()
+    watch_activity(mut c, visible, now)?
+    c.activity.process_clock = if visible && w.embedded { .Some(now) } else { .None }
+    if !w.sidebar.host.is_empty() {
+        if w.sidebar.open && (w.status_dirty || w.redraw) { update_tabs(mut c, mut w, now) }
+        return false
+    }
+    let budget = 8u64
+    let current = c.session.clone()
+    // The current layout already came from attach or session.view. Avoid
+    // another round trip for each focus or divider change.
+    if (!c.activity.sessions.contains(current) || c.activity.stale.contains(current)) &&
+        !w.layout.blocks.is_empty() && !c.changed {
+        cache_layout(mut c.activity, current, w.layout)
+    }
+    // A retained terminal has no running program. Its final status wins
+    // over cached activity until the server removes this block.
+    for v in w.views {
+        if v.exit_code is .Some(code) {
+            let state = if code == 0 { Activity.Done } else { Activity.Error }
+            if c.activity.blocks.get_cloned(v.block_id) != .Some(state) {
+                c.activity.dirty = true
+                c.activity.blocks.insert(v.block_id.clone(), state)
+            }
+        }
+    }
+    let attached = session_activity(mut c, current, mut budget)?
+    let pending = attached is .None
+    let working = false
+    for v in mut w.views {
+        let state = c.activity.blocks.get_cloned(v.block_id) ?? .None
+        let caption = c.activity.captions.get_cloned(v.block_id) ?? Caption {}
+        if v.caption != caption { v.caption = move caption; w.status_dirty = true }
+        if v.activity != state { v.activity = state; w.status_dirty = true }
+        if state == .Working { working = true }
+    }
+    if visible && w.embedded && !w.sidebar.sessions.is_null() {
+        if sync_programs(mut c, mut w, attached is .Some(_), mut budget, mut working)? { pending = true }
+    } else if visible {
+        // Window names can depend on a fresh caption. Rebuild the rows
+        // before decorating them so no activity or title is one frame late.
+        if w.status_dirty || w.redraw || now >= w.sidebar.next_titles { update_tabs(mut c, mut w, now) }
+        let first = sidebar_first(w)
+        let end = std.num.min(w.sidebar.entries.len(), first + sidebar_rows(w))
+        for i in first..end {
+            let item = w.sidebar.entries[i]
+            let state = Activity.None
+            let caption = Caption {}
+            if item.kind is .Session {
+                let report = if item.current { attached.clone() } else { session_activity(mut c, item.id, mut budget)? }
+                let .Some((value, name)) = report else { pending = true; continue }
+                state = value
+                caption = name.clone()
+            } else if item.kind is .Tab {
+                if lookup(w, item.slot) is .Some(index) {
+                    state = window_activity(w, item.slot)
+                    caption = w.views[index].caption.clone()
+                }
+            } else { continue }
+            if state == .Working { working = true }
+            if item.activity != state || item.caption != caption {
+                w.sidebar.entries[i].activity = state
+                w.sidebar.entries[i].caption = move caption
+                w.status_dirty = true
+            }
+        }
+    }
+    let phase = (now / 125_000_000) % 8
+    if w.embedded && working && phase != w.sidebar.phase { w.sidebar.phase = phase; w.status_dirty = true }
+    pending
+}
+
+priv fn window_activity(w: Workspace, slot: u64) -> Activity {
+    let result = Activity.None
+    for v in w.views {
+        if v.slot == slot && priority(v.activity) > priority(result) { result = v.activity }
+    }
+    result
+}
+
+pub fn Client.tab_activity(c: Client, slot: u64) -> Activity {
+    if !c.state.sidebar.host.is_empty() { return .None }
+    window_activity(c.state, slot)
+}
+
+pub fn Client.activity_phase(c: Client) -> u64 { c.state.sidebar.phase }

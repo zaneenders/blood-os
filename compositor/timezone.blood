@@ -1,0 +1,45 @@
+namespace desktop
+
+// The display owns this preference. Keep the system clock, login screen
+// and applications' environments independent of an individual desktop.
+priv fn zone_directory() -> str needs { std.sys.Env } {
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config.starts_with("/") { return "$config/blood-os" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { "$home/.config/blood-os" } else { "" }
+}
+
+priv fn load_zones(mut status: DesktopStatus, dir: str) needs { std.sys.Fs } {
+    status.zones = ["UTC"]
+    let table = std.sys.Fs.read_text("/usr/share/zoneinfo/zone.tab") ?? ""
+    for line in table.lines() {
+        if line.starts_with("#") { continue }
+        let parts = line.split("\t")
+        if parts.len() >= 3 && time.is_valid_zone_name(parts[2]) { status.zones.push(parts[2].clone()) }
+    }
+    status.zones.sort()
+    if dir.is_empty() { return }
+    let name = (std.sys.Fs.read_text("$dir/timezone") ?? "").trim()
+    if name.is_empty() { return }
+    let zone = time.load_system(name) ?? return
+    status.zone_name = name.clone()
+    status.zone = .Some(move zone)
+}
+
+priv fn save_zone(mut status: DesktopStatus, dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let zone: Option<time.TimeZone> = if name.is_empty() { .None }
+        else { .Some(time.load_system(name) ?? return false) }
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    std.sys.Fs.write_atomic("$dir/timezone", "$name\n") ?? return false
+    status.zone = move zone
+    status.zone_name = name.clone()
+    status.next_clock = 0
+    true
+}
+
+priv fn update_zone(mut w: Workspace) needs { std.sys.Fs, std.sys.Env } {
+    if w.status.zones.is_empty() { load_zones(mut w.status, zone_directory()) }
+    let .Some(name) = std.mem.replace(mut w.status.requested_zone, .None) else { return }
+    if !save_zone(mut w.status, zone_directory(), name) { capture_notice(mut w, "Could not save time zone") }
+}

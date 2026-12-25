@@ -1,0 +1,152 @@
+/// Resolve once for a connection. All stream tickets issued on that
+/// connection go to the same address, even if DNS changes during attach.
+namespace blood_rex
+
+priv struct RexEndpoint {
+    priv socket: str = "",
+    priv address: Option<std.sys.SocketAddr> = .None,
+    priv authority: str = "localhost",
+    priv server_name: str = "",
+    priv roots: Option<tls.TrustStore> = .None,
+    priv wall: i64 = 0,
+    priv measured: u64 = 0,
+}
+
+// Blood's TLS state machine leaves the existing nonblocking socket, decoder
+// and poll set in charge of scheduling the control and data channels.
+priv fn start_tls(mut s: RexSocket, endpoint: RexEndpoint, deadline: u64)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let .Some(roots) = endpoint.roots else { fail rex_error("Missing TLS trust roots.") }
+    let name = tls.ServerName.parse(endpoint.server_name) ?? fail rex_error("Invalid TLS hostname.")
+    let config = tls.ClientConfig { server_name: move name, roots: roots.clone(), alpn: ["http/1.1"] }
+    let random = std.bytes.Bytes.from_vec(std.sys.Random.bytes(32) ?? fail rex_error("No randomness for TLS."))
+    if random.len() != 32 { fail rex_error("Insufficient randomness for TLS.") }
+    let seed = tls.array32(random.view_of())
+    random.zeroize()
+    let now = std.perf.now_ns()
+    let when = std.time.Timestamp { ns: endpoint.wall + (now - endpoint.measured).to_i64() }
+    let initial = tls.TlsHandshake.client(move config, seed, when)
+    std.mem.volatile_zero(mut seed)
+    let tx = std.bytes.Bytes.new()
+    let fd = rex_fd(s)
+    loop (hs: tls.TlsHandshake = initial) {
+        let step = hs.step(mut s.ciphertext, mut tx) ?? fail rex_error("Could not verify the Rex TLS connection.")
+        match move step {
+            .NeedMore { hs: next } => {
+                try {
+                    if !tx.is_empty() { let _ = write_socket(s.fd, tx.view_of(), deadline)?; tx.clear() }
+                    let _ = read_wire(fd, mut s.ciphertext, deadline)?
+                } catch {
+                    err => { let _ = next.abort(); fail err },
+                }
+                continue(next)
+            },
+            .Established { session, peer } => {
+                s.secure.push_linear(move session)
+                if peer.alpn is .Some(protocol) {
+                    if protocol != "http/1.1" { fail rex_error("Unexpected TLS application protocol.") }
+                }
+                if !tx.is_empty() { let _ = write_socket(s.fd, tx.view_of(), deadline)? }
+                break
+            },
+        }
+    }
+}
+
+// Pin CLI previews and the interactive client to the same protocol and port.
+// Rex serves HTTPS on either port. Plaintext requires an explicit http:// URL.
+priv fn endpoint_choices(address: str) -> Vec<str> {
+    if address.is_empty() || address.len() > 2048 || address.contains("\x00") { return [] }
+    if address.starts_with("/") || address.contains("://") { return [address.clone()] }
+    if address.contains("/") || address.contains("#") || address.contains("?") { return [] }
+    let secure = "https://$address"
+    let url = http.parse_url(secure) ?? { return [] }
+    if std.text.eq_ignore_ascii_case(url.host, address) { return [secure.clone(), "$secure:7297"] }
+    [secure.clone()]
+}
+
+priv fn network_control(address: str) -> RexControl
+    needs { std.os.Libc, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } fails { RexError }
+{
+    let target = http.parse_url(address) ?? fail rex_error("Invalid Rex network endpoint.")
+    if target.target != "/" || address.contains("#") { fail rex_error("Unexpected Rex endpoint path.") }
+    let host = target.host
+    let port = target.port
+    let authority = if port == http.default_port(target.scheme) { host.clone() } else { "$host:$port" }
+    let name = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let addrs = std.sys.Dns.resolve(name) ?? fail rex_error("Rex hostname unavailable.")
+    let roots: Option<tls.TrustStore> = if target.scheme is .Https {
+        Option.Some(tls.TrustStore.system() ?? fail rex_error("Rex TLS roots unavailable."))
+    } else { .None }
+    // Avoid serially waiting for every answer from a multi-address resolver
+    // after the connection budget has already passed.
+    let deadline = std.perf.now_ns() + REX_WAIT_NS
+    for ip in addrs {
+        if std.perf.now_ns() >= deadline { break }
+        let addr = std.sys.SocketAddr.parse_ip(ip, port) ?? { continue }
+        let endpoint = RexEndpoint { address: .Some(addr), server_name: name.clone(), authority: authority.clone(),
+            roots: roots.clone(), wall: std.sys.Clock.wall().ns, measured: std.perf.now_ns() }
+        let c = connect_kind(move endpoint, "app") ?? { continue }
+        return move c
+    }
+    fail rex_error("Rex host unavailable.")
+}
+
+// The Rex app helper owns ssh configuration, host verification, remote
+// socket discovery and tunnel cleanup. Its stdin must stay open for the
+// lifetime of the control connection, including while data sockets open.
+priv fn close_tunnel(move lease: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let .Some(child) = move lease else { return }
+    child.close_stdin()
+    let _ = child.wait_within(80_000_000) ?? .None
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn tunnel_socket(mut child: std.sys.IoChild) -> str fails { RexError } {
+    let output = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + REX_WAIT_NS
+    while output.len() <= 8192 {
+        let now = std.perf.now_ns()
+        if now >= deadline { break }
+        let n = child.read_stdout_within(mut output, deadline - now) ?? { break }
+        if n == 0 { break }
+        let end = std.bytes.find_byte(output.view_of(), 0, output.len(), '\n')
+        if end > 8192 { break }
+        if end >= output.len() { continue }
+        let data = std.json.Value.parse_bytes(output.view_of()[0..end]) ?? { break }
+        let socket = text_field(data, "socket")
+        if text_field(data, "type") == "ready" && number_field(data, "version") == 1 &&
+            text_field(data, "network") == "unix" && socket.starts_with("/") && !socket.contains("\x00") {
+            return socket
+        }
+        break
+    }
+    fail rex_error("Rex SSH tunnel unavailable.")
+}
+
+priv fn ssh_control(address: str, token: str = "") -> RexControl
+    needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
+{
+    let cmd = std.sys.command("rex")
+    cmd.args = ["--autostart=false", "--timeout=3s", "__internal", "ssh-tunnel", "--no-prompt", "--", address.clone()]
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let tunnel = std.sys.spawn_io(cmd, options) ?? fail rex_error("Rex CLI unavailable.")
+    errdefer close_tunnel(.Some(move tunnel))
+    let path = tunnel_socket(mut tunnel)?
+    let c = connect_app(path, token)?
+    close_tunnel(std.mem.replace(mut c.tunnel, .Some(move tunnel)))
+    move c
+}
+
+priv fn endpoint_control(address: str) -> RexControl
+    needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } fails { RexError }
+{
+    if address.is_empty() || address.contains("\x00") { fail rex_error("No Rex host selected.") }
+    if address.starts_with("unix:///") { return connect_app(address[7..address.len()].clone())? }
+    if address.starts_with("/") { return connect_app(address)? }
+    if address.starts_with("ssh://") { return ssh_control(address)? }
+    if address.starts_with("https://") || address.starts_with("http://") { return network_control(address)? }
+    if address.contains("/") { fail rex_error("Unsupported Rex host type.") }
+    network_control("https://$address")?
+}

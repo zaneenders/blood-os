@@ -1,0 +1,131 @@
+namespace desktop
+
+test "desktop previews and connects to a saved host and creates sessions on the active host with the sidebar hidden" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let temp = std.test.TempDir.new_in("/tmp", "remote")?
+                defer std.test.TempDir.close_quiet(move temp)
+                let home = temp.path()
+                let socket = "$home/rex.sock"
+                let peer = "$home/peer/rex.sock"
+                std.sys.Fs.make_dir_all("$home/peer")?
+                let server = private_server(home, socket)?
+                defer stop_server(move server)
+                let remote = private_server("$home/peer", peer)?
+                defer stop_server(move remote)
+                let put = std.sys.command("rex")
+                put.args = ["--autostart=false", "--server=unix://$socket", "api", "call", "hosts.put",
+                    "{\"host\":{\"label\":\"tower\",\"endpoints\":[\"unix://$peer\"]}}"]
+                assert std.sys.Process.run_status(put)?.status is .Code { code: 0 }
+                let owner = blood_rex.Transport.new(peer, "$home/peer")
+                defer blood_rex.Transport.close(move owner)
+                let shell = layout(1280, 800, 10, 19, true)
+                owner.attach(mut shell.client, "cosmic-willow", .Create)?
+                expect(mut shell, mut owner, "blood-os >")?
+                // This color reaches the compositor only through the peer's VT output.
+                std.sys.write_text("$home/peer/report", "\x1b[38;2;81;201;176mCompositor\x1b[0m\n")?
+                desktop_paste(mut shell, "cat report")
+                handle_key(mut shell, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                expect(mut shell, mut owner, "Compositor")?
+                let grid = [0u32; 4]
+                assert linuxvt.Console.offscreen(mut grid, 1440, 900, 16)
+                defer linuxvt.Console.close()
+                let w = layout(1440, 900, grid[2].to_u64(), grid[3].to_u64(), true)
+                load_interface_font(mut w.client)
+                w.status.clock = "20:12"
+                w.status.radios.wifi = demo_wifi()
+                w.status.radios.blue = demo_blue()
+                w.status.battery = .Some(Battery { percent: 81, charging: false })
+                let t = blood_rex.Transport.new(socket, home)
+                defer blood_rex.Transport.close(move t)
+                start_workspace(mut w, "", true)
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                let local = w.client.session()
+                assert !local.is_empty() && w.client.sidebar_open()
+                let x = w.frame.x + w.frame.w - 12*w.cell_width
+                let y = w.frame.y + 2*w.cell_height
+                let pitch = 2*w.cell_height
+                let wall = canvas(w)
+                wallpaper(mut wall)
+                let frame = canvas(w)
+                for connect in [false, true] {
+                    desktop_turn(mut w, mut t, std.perf.now_ns())
+                    // The first click expands the host in place. Going back
+                    // from a preview keeps that group expanded.
+                    if !connect { click_at(mut w, x, y + 7*w.cell_height + pitch/2) }
+                    assert w.client.session() == local && !w.client.previewing_remote() && w.client.can_add_tab()
+                    let deadline = std.perf.now_ns() + 5_000_000_000
+                    loop {
+                        assert std.perf.now_ns() < deadline
+                        desktop_turn(mut w, mut t, std.perf.now_ns())
+                        if !w.client.previewing_remote() {
+                            if connect && std.sys.Env.var("BLOOD_TEST_HOST_PREVIEW") is .Some(path) {
+                                pointer_report(mut w, .Motion { x: (x+6*w.cell_width).to_f64(), y: (y+8*w.cell_height).to_f64(), absolute: true }, 0)
+                                desktop_turn(mut w, mut t, std.perf.now_ns())
+                                compose(mut frame, wall, w)
+                                if !std.sys.Fs.exists(path)? { save(frame, path)? }
+                            }
+                            click_at(mut w, x, y + 9*w.cell_height + pitch/2)
+                        }
+                        else {
+                            compose(mut frame, wall, w)
+                            if frame.pixels.contains(0xff51c9b0) { break }
+                        }
+                        t.wait(w.client, -1, false)
+                    }
+                    assert w.client.label() == "tower / cosmic-willow" && w.client.session() == local
+                    assert w.client.sidebar_open() && !w.client.can_add_tab()
+                    if connect { break }
+                    click_at(mut w, w.frame.x + w.frame.w - 4*w.cell_width, y + pitch/2)
+                    desktop_turn(mut w, mut t, std.perf.now_ns())
+                    assert w.client.sidebar_open() && !w.client.previewing_remote() && w.client.session() == local
+                    expect(mut w, mut t, "blood-os >")?
+                }
+                handle_key(mut w, 'i', 0, terminal.KEY_PRESS, .None)
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                assert w.client.session() == shell.client.session() && w.client.label().contains("Live tower")
+                handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                // Submit the entire command before the next frame. Both the
+                // new session and its queued input must stay on the active host.
+                for (live, directory) in [(true, "$home/peer"), (false, home.clone())] {
+                    assert !w.client.sidebar_open()
+                    let previous = w.client.session()
+                    handle_key(mut w, 'n', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                    desktop_paste(mut w, "printf '%s\\n' \"$$HOME\" > where.tmp && mv where.tmp where")
+                    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                    desktop_turn(mut w, mut t, std.perf.now_ns())
+                    assert !w.client.sidebar_open() && w.client.session() != previous
+                    assert w.client.label().contains("Live tower") == live
+                    assert owner.sessions()?.len() == 2 && t.sessions()?.len() == (if live { 1u64 } else { 2u64 })
+                    expect(mut w, mut t, "blood-os >")?
+                    wait_path("$directory/where")?
+                    assert std.sys.Fs.read_text("$directory/where")?.trim() == directory
+                    if live {
+                        assert !std.sys.Fs.exists("$home/where")?
+                        // Hide only the listener. The existing control and data
+                        // connections survive, but creating another must fail.
+                        let before = w.client.session()
+                        std.sys.Fs.rename(peer, "$peer.off")?
+                        handle_key(mut w, 'n', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                        desktop_paste(mut w, "touch cancelled")
+                        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                        desktop_turn(mut w, mut t, std.perf.now_ns())
+                        std.sys.Fs.rename("$peer.off", peer)?
+                        assert w.client.session() == before && w.client.label().contains("Live tower")
+                        assert w.client.search_focused() && w.client.search_query().is_empty()
+                        desktop_paste(mut w, "safe")
+                        assert w.client.search_query() == "safe"
+                        handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                        handle_key(mut w, 'l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+                        desktop_turn(mut w, mut t, std.perf.now_ns())
+                        assert w.client.session() == local
+                    }
+                }
+                assert !std.sys.Fs.exists("$home/peer/cancelled")? && !std.sys.Fs.exists("$home/cancelled")?
+            }
+        }
+    }
+}

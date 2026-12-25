@@ -1,0 +1,49 @@
+/// VT reports have an evdev key number. A Kitty key can carry both its
+/// unshifted logical code and its position on a US keyboard. Keep these
+/// separate from the typed character, including when input is queued.
+namespace blood_rex
+
+@derive(Copy)
+pub struct KeyOrigin {
+    pub evdev: u8 = 0,
+    pub key: u32 = 0,
+    pub us_key: Option<u32> = .None,
+    pub events: bool = true,
+}
+
+/// Legacy text carries no key-up. Before the keyboard probe completes,
+/// only an explicit CSI-u key can supply a matching release.
+pub fn KeyOrigin.decoded(key: u32, us_key: Option<u32>, events: Option<bool>, data: [u8], start: u64, end: u64) -> KeyOrigin {
+    let paired = events ?? (end >= start+4 && end <= data.len && data[start] == 27 && data[start+1] == '[' && data[end-1] == 'u')
+    KeyOrigin { key, us_key, events: paired && key != 0 }
+}
+
+priv fn console_origin(evdev: u8) -> KeyOrigin { KeyOrigin { evdev } }
+
+priv fn action_base(code: u32, origin: KeyOrigin) -> u32 {
+    if action_printable(origin.key) { unshifted_code(origin.key) } else { unshifted_code(code) }
+}
+
+priv fn action_position(basic: u32, origin: KeyOrigin) -> str {
+    let key = origin.evdev.to_u64()
+    if key == 0 { return key_position(unshifted_code(origin.us_key ?? basic)) }
+    // The physical rows are independent of the console's KDGKBENT tables.
+    if key >= 2 && key <= 13 { return key_position("1234567890-=".byte(key-2).to_u32()) }
+    if key >= 16 && key <= 27 { return key_position("qwertyuiop[]".byte(key-16).to_u32()) }
+    if key >= 30 && key <= 41 { return key_position("asdfghjkl;'`".byte(key-30).to_u32()) }
+    if key >= 43 && key <= 53 { return key_position("\\zxcvbnm,./".byte(key-43).to_u32()) }
+    match key {
+        55 => "NumpadMultiply", 71 => "Numpad7", 72 => "Numpad8", 73 => "Numpad9",
+        74 => "NumpadSubtract", 75 => "Numpad4", 76 => "Numpad5", 77 => "Numpad6",
+        78 => "NumpadAdd", 79 => "Numpad1", 80 => "Numpad2", 81 => "Numpad3",
+        82 => "Numpad0", 83 => "NumpadDecimal", 86 => "IntlBackslash", 89 => "IntlRo",
+        96 => "NumpadEnter", 98 => "NumpadDivide", 117 => "NumpadEqual",
+        121 => "NumpadComma", 124 => "IntlYen", _ => key_position(basic),
+    }
+}
+
+priv fn action_typed(code: u32, mods: u8, shifted: Option<u32>) -> str {
+    if (mods & terminal.MOD_SHIFT) == 0 { return action_scalar(code) }
+    if shifted is .Some(cp) { return action_scalar(cp) }
+    std.text.upper(action_scalar(code))
+}

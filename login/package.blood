@@ -1,0 +1,7 @@
+Package {
+    name: "blood_login"
+    src: "."
+    entry: "blood_login.main"
+    ffi: Ffi {}
+    test_deps: [Dep { name: "pty", caps: [.Env], allow_ffi: true }, Dep { name: "vt" }]
+}

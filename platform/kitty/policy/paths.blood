@@ -1,0 +1,32 @@
+/// Validate the requested medium, path and temporary directory without
+/// opening any files. Both command policy and protocol limits are enforced
+/// before the Linux loader receives a path.
+namespace ui.terminal
+
+pub fn kitty_transfer_path(req: vt.KittyTransferRequest, limits: KittyTransferLimits)
+    -> Result<str, vt.KittyTransferError>
+{
+    let path = req.path
+    match req.medium {
+        .Direct => return .Err(.Unsupported),
+        .SharedMem => {
+            if !limits.allow_shared_mem { return .Err(.Unsupported) }
+            if !kt_valid_shm_name(path) { return .Err(.InvalidPath) }
+            // POSIX shared memory on Linux lives on the /dev/shm tmpfs.
+            return .Ok(if path.starts_with("/") { "/dev/shm$path" } else { "/dev/shm/$path" })
+        },
+        .File => if !limits.allow_file { return .Err(.Unsupported) },
+        .TempFile => if !limits.allow_temp_file { return .Err(.Unsupported) },
+    }
+    if !path.starts_with("/") || path.len() > kt_MAX_PATH || path.contains("\0") || kt_has_dot_segment(path) {
+        return .Err(.InvalidPath)
+    }
+    if req.medium == .File {
+        if kt_is_blocked_file_path(path) { return .Err(.AccessDenied) }
+    } else {
+        if !path.contains(kt_TEMP_MARKER) { return .Err(.InvalidPath) }
+        let .Some((_, n)) = kt_match_temp_dir(path, limits.temp_dirs) else { return .Err(.AccessDenied) }
+        if !kt_valid_temp_suffix(path[n+1..path.len()]) { return .Err(.InvalidPath) }
+    }
+    .Ok(path.clone())
+}

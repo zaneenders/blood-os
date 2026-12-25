@@ -1,0 +1,201 @@
+/// State that becomes current on wl_surface.commit. A synchronized child's
+/// commit waits for its parent. Each parent commit takes only the child
+/// updates that were queued at that point, even for nested sub-surfaces.
+namespace wayland
+
+@derive(Copy)
+priv struct Rect {
+    priv x: i64, priv y: i64, priv w: i64, priv h: i64,
+    priv add: bool = true,
+}
+
+priv struct Region {
+    priv infinite: bool = true,
+    priv rects: Vec<Rect> = [],
+}
+
+priv fn includes(area: Region, x: i64, y: i64) -> bool {
+    if area.infinite { return true }
+    for n in 0..area.rects.len() {
+        let r = area.rects[area.rects.len()-n-1]
+        if x >= r.x && y >= r.y && x < r.x+r.w && y < r.y+r.h { return r.add }
+    }
+    false
+}
+
+priv fn region_request(mut c: Peer, req: Request, data: [u8]) fails { Invalid } {
+    if req.op != 1 && req.op != 2 { fail bad("invalid region request") }
+    exact(data, 4)?
+    let r = Rect { x: signed(data, 0)?, y: signed(data, 1)?, w: signed(data, 2)?, h: signed(data, 3)?, add: req.op == 1 }
+    if r.w <= 0 || r.h <= 0 { return }
+    let box = c.regions.remove(req.id) ?? fail bad("unknown region")
+    if box.rects.len() >= 512 { fail bad("region size limit") }
+    box.rects.push(r)
+    c.regions.insert(req.id, move box)
+}
+
+priv fn input_region(c: Peer, id: u32) -> Region fails { Invalid } {
+    if id == 0 { return Region {} }
+    let .Some(r) = c.regions.get_view(id) else { fail bad("unknown input region") }
+    Region { infinite: false, rects: r.rects.clone() }
+}
+
+// A zero entry represents the parent. Pending and current stacks are distinct.
+@derive(Copy)
+priv struct Placement { priv id: u32, priv x: i64 = 0, priv y: i64 = 0 }
+
+priv fn unstack(mut stack: Vec<Placement>, id: u32) {
+    for i in 0..stack.len() {
+        if stack[i].id == id { let _ = stack.remove(i) ?? return; return }
+    }
+}
+
+priv fn restack(mut parent: Surface, id: u32, reference: u32, above: bool) fails { Invalid } {
+    let other = if reference == parent.id { 0u32 } else { reference }
+    if reference == 0 || reference == id { fail bad("invalid sibling") }
+    let item = Placement { id }
+    let found = false
+    for p in parent.pending_stack {
+        if p.id == id { item = p }
+        if p.id == other { found = true }
+    }
+    if !found { fail bad("invalid sibling") }
+    let next = Vec.new<Placement>()
+    for p in parent.pending_stack {
+        if p.id == id { continue }
+        if p.id == other && !above { next.push(item) }
+        next.push(p)
+        if p.id == other && above { next.push(item) }
+    }
+    parent.pending_stack = move next
+}
+
+priv struct Content {
+    priv buffer: Buffer = Buffer {},
+    priv pixels: Vec<u32> = [],
+}
+
+priv struct Update {
+    priv id: u32, priv root: u32,
+    priv content: Option<Content> = .None, priv frames: Vec<u32> = [],
+    priv geometry: Option<Rect> = .None, priv input: Option<Region> = .None,
+    priv scale: u64, priv transform: u32, priv view: Viewport, priv stack: Vec<Placement>,
+    priv dx: i64 = 0, priv dy: i64 = 0,
+}
+
+priv fn synchronized(c: Peer, index: u64) -> bool {
+    let i = index
+    for depth in 0..c.surfaces.len() {
+        let s = c.surfaces[i]
+        if s.kind != .Subsurface || s.parent == 0 { return false }
+        if s.sync { return true }
+        i = index_of(c, s.parent) ?? return false
+    }
+    false
+}
+
+priv fn update_state(mut s: Surface) -> Update {
+    let u = Update { id: s.id, root: s.id,
+        frames: std.mem.take(mut s.frames), input: std.mem.replace(mut s.pending_input, .None),
+        geometry: std.mem.replace(mut s.pending_geometry, .None),
+        view: s.pending_view, scale: s.pending_scale, transform: s.pending_transform, stack: s.pending_stack.clone(),
+        dx: s.dx, dy: s.dy }
+    s.dx = 0
+    s.dy = 0
+    u
+}
+
+priv fn apply_state(mut c: Peer, i: u64, move u: Update, mut sequence: u64) fails { Invalid } {
+    let Update { content, frames, input, geometry, scale, transform, view, stack, dx, dy, .. } = move u
+    for id in frames { c.callbacks.push(id) }
+    if input is .Some(r) { c.surfaces[i].input = move r }
+    c.surfaces[i].stack = move stack
+    let kind = c.surfaces[i].kind
+    if kind != .Subsurface {
+        c.surfaces[i].x = std.num.clamp(c.surfaces[i].x + dx, -2147483648i64, 2147483647i64)
+        c.surfaces[i].y = std.num.clamp(c.surfaces[i].y + dy, -2147483648i64, 2147483647i64)
+    }
+    c.surfaces[i].scale = scale
+    c.surfaces[i].transform = transform
+    c.surfaces[i].view = view
+    let sid = c.surfaces[i].id
+    if content is .Some(snapshot) {
+        let Content { buffer, pixels } = move snapshot
+        let first = c.surfaces[i].front.w == 0
+        c.surfaces[i].pixels = move pixels
+        c.surfaces[i].front = buffer
+        if buffer.w == 0 {
+            if kind == .Top && !first { unmap_toplevel(mut c, i) }
+            if kind == .Popup && !first { dismiss_children(mut c, sid) }
+            c.surfaces[i].configured = false
+            c.surfaces[i].acked = false
+            c.surfaces[i].configures.clear()
+            c.surfaces[i].order = 0
+        } else if first {
+            sequence += 1
+            c.surfaces[i].order = sequence
+        }
+    }
+    let b = c.surfaces[i].front
+    if b.w % scale != 0 || b.h % scale != 0 { fail protocol_error(sid, 2, "invalid scaled buffer") }
+    check_viewport(c.surfaces[i])?
+    // A requested geometry is clamped once at commit, after the synchronized
+    // children and the new content are current. Wait for the first buffer if
+    // it was set as part of the initial configure handshake.
+    if geometry is .Some(g) {
+        if b.w == 0 { c.surfaces[i].pending_geometry = .Some(g) }
+        else {
+            let r = bounds(c, c.surfaces[i], 0)
+            let x = std.num.max(g.x, r.x)
+            let y = std.num.max(g.y, r.y)
+            let w = std.num.min(g.x+g.w, r.x+r.w)-x
+            let h = std.num.min(g.y+g.h, r.y+r.h)-y
+            if w <= 0 || h <= 0 { fail protocol_error(c.surfaces[i].xdg, 5, "empty window geometry") }
+            c.surfaces[i].geometry = .Some(Rect { x, y, w, h })
+        }
+    }
+    c.dirty = true
+}
+
+priv fn flush_updates(mut c: Peer, root: u32, mut sequence: u64) fails { Invalid } {
+    if c.updates.is_empty() { return }
+    let pending = std.mem.take(mut c.updates)
+    for update in move pending {
+        if update.root == root {
+            let i = index_of(c, update.id)?
+            apply_state(mut c, i, move update, mut sequence)?
+        } else { c.updates.push(move update) }
+    }
+}
+
+priv fn forget_updates(mut c: Peer, sid: u32) {
+    let pending = std.mem.take(mut c.updates)
+    for u in move pending {
+        if u.id == sid || u.root == sid {
+            for cb in u.frames { forget(mut c, cb) }
+        } else {
+            unstack(mut u.stack, sid)
+            c.updates.push(move u)
+        }
+    }
+    for s in mut c.surfaces {
+        unstack(mut s.stack, sid)
+        unstack(mut s.pending_stack, sid)
+    }
+}
+
+priv fn commit_state(mut c: Peer, i: u64, move u: Update, mut sequence: u64) fails { Invalid } {
+    for update in mut c.updates {
+        let child = index_of_surface(c.surfaces, update.root) ?? continue
+        if c.surfaces[child].parent == u.id && c.surfaces[child].kind == .Subsurface {
+            update.root = u.id
+        }
+    }
+    if synchronized(c, i) {
+        if c.updates.len() >= 512 { fail bad("too many pending surface commits") }
+        c.updates.push(move u)
+    } else {
+        flush_updates(mut c, u.id, mut sequence)?
+        apply_state(mut c, i, move u, mut sequence)?
+    }
+}

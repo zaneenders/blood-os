@@ -1,0 +1,121 @@
+namespace wayland
+
+priv fn test_surface(mut c: Peer, id: u32) fails { Invalid } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(id)
+    compositor_request(mut c, Request { id: 2, op: 0, size: 12 }, Object { kind: .Compositor, version: 7 }, b.view_of())?
+}
+
+priv fn test_request(mut c: Peer, id: u32, op: u32, data: [u32], mut sequence: u64)
+    needs { Linux, std.os.Libc } fails { Invalid }
+{
+    let b = std.bytes.Bytes.new()
+    put_words(mut b, data)
+    let obj = c.objects.get(id) ?? fail bad("missing test object")
+    dispatch(mut c, Request { id, op, size: 8+b.len() }, obj, b.view_of(), mut sequence)?
+}
+
+priv fn sample(mut c: Peer, sid: u32, color: u32, mut sequence: u64) fails { Invalid } {
+    let i = index_of(c, sid)?
+    let update = update_state(mut c.surfaces[i])
+    update.content = .Some(Content { buffer: Buffer { w: 2, h: 2 }, pixels: Vec.filled<u32>(4, color) })
+    commit_state(mut c, i, move update, mut sequence)?
+}
+
+test "input region is copied on set, handles subtraction and takes effect on commit" {
+    provide { std.os.Libc, Linux } {
+        let c = peer(-1, 2, 2, 1)
+        let seq = 0u64
+        create(mut c, 2, Object { kind: .Compositor, version: 7 })?
+        test_request(mut c, 2, 0, [3], mut seq)?
+        c.surfaces[0].kind = .Top
+        sample(mut c, 3, 0xffffffff, mut seq)?
+        test_request(mut c, 2, 1, [4], mut seq)?
+        test_request(mut c, 4, 1, [bits(-1), bits(-1), 3, 3], mut seq)?
+        test_request(mut c, 4, 2, [0, 0, 1, 2], mut seq)?
+        test_request(mut c, 3, 5, [4], mut seq)?
+        test_request(mut c, 4, 1, [0, 0, 1, 2], mut seq)?
+        test_request(mut c, 4, 0, [], mut seq)?
+        assert hit(c, seq, 0, 1) == (3u32,0i64,1i64)
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert hit(c, seq, 0, 1) == (0u32,0i64,0i64)
+        assert hit(c, seq, 1, 1) == (3u32,1i64,1i64)
+        test_request(mut c, 3, 5, [0], mut seq)?
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert hit(c, seq, 0, 1) == (3u32,0i64,1i64)
+    }
+}
+
+test "a synchronized sub-surface caches state, position, frame and stacking until parent commit" {
+    provide { std.os.Libc, Linux } {
+        let c = peer(-1, 4, 4, 1)
+        let seq = 0u64
+        create(mut c, 2, Object { kind: .Subcompositor })?
+        test_surface(mut c, 3)?
+        test_surface(mut c, 4)?
+        c.surfaces[0].kind = .Top
+        sample(mut c, 3, 0xff001122, mut seq)?
+        test_request(mut c, 2, 1, [5,4,3], mut seq)?
+        test_request(mut c, 5, 1, [1,1], mut seq)?
+        test_request(mut c, 4, 3, [6], mut seq)?
+        sample(mut c, 4, 0xff998877, mut seq)?
+        assert c.updates.len() == 1 && c.callbacks.is_empty() && layers(c, 1).len() == 1
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert c.updates.is_empty() && c.callbacks == [6u32] && layers(c, 1).len() == 2
+        assert hit(c, 1, 1, 1) == (4u32,0i64,0i64)
+        assert hit(c, 1, 2, 2) == (4u32,1i64,1i64)
+        test_request(mut c, 5, 3, [3], mut seq)?
+        assert hit(c, 1, 1, 1) == (4u32,0i64,0i64)
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert hit(c, 1, 1, 1) == (3u32,1i64,1i64)
+        assert (try test_request(mut c, 5, 2, [4], mut seq)) is .Err(_)
+        sample(mut c, 4, 0xff112233, mut seq)?
+        assert c.surfaces[1].pixels[0] == 0xff998877
+        test_request(mut c, 5, 5, [], mut seq)?
+        assert c.surfaces[1].pixels[0] == 0xff112233
+        test_request(mut c, 5, 0, [], mut seq)?
+        assert layers(c, 1).len() == 1 && c.surfaces[1].pixels.is_empty()
+        test_request(mut c, 2, 1, [5,4,3], mut seq)?
+        assert c.surfaces[1].sync
+    }
+}
+
+test "nested synchronized updates are captured by the correct parent commit" {
+    provide { std.os.Libc, Linux } {
+        let c = peer(-1, 4, 4, 1)
+        let seq = 0u64
+        create(mut c, 2, Object { kind: .Subcompositor })?
+        for sid in 3..6u32 { test_surface(mut c, sid)? }
+        test_request(mut c, 2, 1, [6,5,4], mut seq)?
+        test_request(mut c, 2, 1, [7,4,3], mut seq)?
+        assert (try test_request(mut c, 2, 1, [8,3,5], mut seq)) is .Err(_)
+        c.surfaces[0].kind = .Top
+        test_request(mut c, 6, 5, [], mut seq)?
+        sample(mut c, 5, 0xff000011, mut seq)?
+        sample(mut c, 4, 0xff000022, mut seq)?
+        sample(mut c, 5, 0xff000033, mut seq)?
+        sample(mut c, 3, 0xff000044, mut seq)?
+        assert c.surfaces[2].pixels[0] == 0xff000011
+        assert c.updates.len() == 1 && layers(c, c.surfaces[0].order).len() == 3
+        test_request(mut c, 7, 5, [], mut seq)?
+        assert c.surfaces[2].pixels[0] == 0xff000033 && c.updates.is_empty()
+    }
+}
+
+test "all eight buffer transforms use the correct dimensions and source coordinates" {
+    let src = Surface { id: 3, front: Buffer { w: 3, h: 2 }, pixels: [1,2,3,4,5,6] }
+    let expected = [
+        [1u32,2,3,4,5,6], [4u32,1,5,2,6,3], [6u32,5,4,3,2,1], [3u32,6,2,5,1,4],
+        [3u32,2,1,6,5,4], [1u32,4,2,5,3,6], [4u32,5,6,1,2,3], [6u32,3,5,2,4,1],
+    ]
+    for t in 0..8u32 {
+        src.transform = t
+        let (w,h) = logical_size(src)
+        assert w*h == 6
+        for row in 0..h {
+            for col in 0..w {
+                assert src.pixels[pixel_at(src, col, row)] == expected[t.to_u64()][row*w+col]
+            }
+        }
+    }
+}

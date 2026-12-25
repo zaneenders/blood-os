@@ -1,0 +1,8 @@
+Workspace {
+    members: [
+        "compositor", "graphics", "login", "linuxvt", "linuxvt/input", "rex/app", "rex/tests", "shell", "wayland",
+        "pkg/pty", "pkg/vt", "pkg/ui/tokens", "pkg/ansi", "pkg/terminal", "pkg/image", "pkg/verify",
+        "pkg/ui/terminal", "pkg/http", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/tar",
+        "pkg/tui", "pkg/ui/doc", "pkg/fuzzy", "pkg/kitty", "pkg/time"
+    ]
+}

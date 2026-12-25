@@ -1,0 +1,99 @@
+/// Wayland core protocol, little-endian Linux. Integers, object IDs, fixed
+/// point and array lengths all take one word. FDs are a separate FIFO.
+namespace wayland
+
+priv struct Invalid { priv reason: str, priv id: u32 = 1, priv code: u32 = 1 }
+
+priv fn protocol_error(id: u32, code: u32, reason: str) -> Invalid {
+    Invalid { id, code, reason: reason.clone() }
+}
+priv fn lost(reason: str) -> Invalid { protocol_error(0, 0, reason) }
+priv fn bad(why: str) -> Invalid { Invalid { reason: why.clone() } }
+
+@derive(Copy)
+priv struct Request { priv id: u32, priv op: u32, priv size: u64 }
+
+priv fn header(data: [u8]) -> Option<Request> fails { Invalid } {
+    if data.len < 8 { return .None }
+    let size = std.bytes.load_u16_le(data, 6).to_u64()
+    if size < 8 || size % 4 != 0 { fail bad("invalid message length") }
+    if size > data.len { return .None }
+    .Some(Request { id: std.bytes.load_u32_le(data, 0), op: std.bytes.load_u16_le(data, 4).to_u32(), size })
+}
+
+priv fn exact(data: [u8], words: u64) fails { Invalid } {
+    if data.len != words * 4 { fail bad("wrong argument count") }
+}
+
+priv fn word(data: [u8], n: u64) -> u32 fails { Invalid } {
+    if n >= data.len / 4 { fail bad("missing argument") }
+    std.bytes.load_u32_le(data, 4*n)
+}
+
+priv fn signed(data: [u8], n: u64) -> i64 fails { Invalid } {
+    let v = word(data, n)?.to_i64()
+    if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+priv fn bits(n: i64) -> u32 { (n & 0xffffffff).to_u32() }
+
+priv fn string_at(data: [u8], offset: u64) -> (str, u64) fails { Invalid } {
+    let count = word(data, offset/4)?.to_u64()
+    let start = offset + 4
+    let end = start + count
+    let padded = start + (count+3)/4*4
+    if count == 0 || padded > data.len || data[end-1] != 0 { fail bad("invalid string length") }
+    let bytes = data[start..end-1]
+    if std.bytes.find_byte_opt(bytes, 0) is .Some(_) { fail bad("embedded NUL") }
+    let value = std.text.from_utf8_slice(bytes) ?? fail bad("invalid UTF-8")
+    (value, padded)
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, text: str) {
+    b.push_u32_le((text.len()+1).to_u32())
+    b.push_str(text)
+    b.push_byte(0)
+    while b.len()%4 != 0 { b.push_byte(0) }
+}
+
+priv fn put_words(mut b: std.bytes.Bytes, words: [u32]) {
+    for w in words { b.push_u32_le(w) }
+}
+
+// A negative fd denotes the server-owned immutable keymap. Other descriptors
+// transfer ownership to the stream and are closed even on a short write.
+@derive(Copy)
+priv struct Transfer { priv start: u64, priv fd: i32 }
+
+priv struct Stream {
+    priv fd: i32,
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv rights: Vec<i32> = [],
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv transfers: Vec<Transfer> = [],
+    priv sent: u64 = 0, priv head: u64 = 0,
+    priv overflow: bool = false,
+}
+
+priv fn enqueue_fd(mut s: Stream, fd: i32) {
+    s.transfers.push(Transfer { start: s.sent+s.tx.len(), fd })
+    if s.transfers.len()-s.head > 256 { s.overflow = true }
+}
+
+priv fn begin(mut s: Stream, id: u32, op: u32, size: u64) -> bool {
+    if s.overflow || size > 65535 || s.tx.len() + size > 1048576 {
+        s.overflow = true
+        return false
+    }
+    s.tx.push_u32_le(id)
+    s.tx.push_u32_le((size.to_u32() << 16) | op)
+    true
+}
+
+priv fn event(mut s: Stream, id: u32, op: u32, words: [u32]) {
+    if begin(mut s, id, op, 8 + 4*words.len) { put_words(mut s.tx, words) }
+}
+
+priv fn packet(mut s: Stream, id: u32, op: u32, data: std.bytes.Bytes) {
+    if begin(mut s, id, op, 8 + data.len()) { s.tx.push_bytes(data.view_of()) }
+}

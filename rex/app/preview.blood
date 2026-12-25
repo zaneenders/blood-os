@@ -1,0 +1,171 @@
+/// Poll the remote screen without claiming its size or sending it input.
+/// The preview grid has no path to the local or remote terminal's input queue.
+namespace blood_rex
+
+priv struct Preview {
+    priv session: str = "",
+    priv label: str = "",
+    priv blocks: Vec<str> = [],
+    priv labels: Map<str, str> = Map.new<str, str>(),
+    priv check_layout: bool = true,
+    priv active: u64 = 0,
+    priv screen: vt.Terminal = vt.Terminal.new(1, 1),
+    priv loaded: bool = false,
+    priv last_frame: Option<str> = .None,
+    priv suspended: bool = false,
+    priv next_frame: u64 = 0,
+    priv next_layout: u64 = 0,
+    priv pending_scroll: u64 = 0,
+}
+
+priv fn previewing(w: Workspace) -> bool {
+    w.sidebar.open && !w.sidebar.preview.session.is_empty()
+}
+
+priv fn preview_title(panel: Sidebar) -> str {
+    let host = panel.host
+    let label = panel.preview.label
+    "$host / $label"
+}
+
+priv fn preview_size(w: Workspace) -> vt.GridSize {
+    if docked(w) { return vt.GridSize.new(content_rows(w), content_cols(w)) }
+    let rows = content_rows(w)
+    vt.GridSize.new(if rows > 1 { rows - 1 } else { 1 }, std.num.max(1u64, w.cols - sidebar_cols(w)))
+}
+
+priv fn clear_preview_screen(mut p: Preview) {
+    p.loaded = false
+    p.last_frame = .None
+    p.pending_scroll = 0
+    p.screen = vt.Terminal.new(1, 1)
+}
+
+priv fn preview_layout(mut p: Preview, data: std.json.Value) -> bool {
+    if text_field(data, "session_id") != p.session { return false }
+    let layout = rex_layout(data)
+    let focus = if p.active < p.blocks.len() { p.blocks[p.active].clone() } else { layout.focused.clone() }
+    p.blocks.clear()
+    p.labels = std.mem.take(mut layout.labels)
+    p.active = 0
+    for id in layout.blocks {
+        p.blocks.push(id.clone())
+        if id == focus { p.active = p.blocks.len() - 1 }
+    }
+    // A capture can outlive its block. Keep it across reordering only when
+    // the refreshed selection still identifies the same terminal.
+    if p.blocks.is_empty() || p.blocks[p.active] != focus { clear_preview_screen(mut p) }
+    if p.blocks.is_empty() { return false }
+    true
+}
+
+// Rex's VT formatter uses SGR for styles and cursor-forward for blank cells.
+// Do not replay arbitrary remote controls, hyperlinks, images or mode changes.
+priv fn preview_control(seq: [u8]) -> bool {
+    if seq.len < 3 || seq.len > 128 || seq[0] != 27 || seq[1] != '[' { return false }
+    let op = seq[seq.len - 1]
+    if op != 'm' && op != 'C' { return false }
+    for i in 2..(seq.len - 1) {
+        let b = seq[i]
+        if op == 'm' && (b == ';' || b == ':') { continue }
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn preview_load(mut p: Preview, raw: [u8], size: vt.GridSize) {
+    let text = std.text.from_utf8_lossy(raw)
+    let bytes: [u8] = text
+    let body = std.bytes.Bytes.with_capacity(bytes.len)
+    let i = 0u64
+    while i < bytes.len {
+        if ansi.is_control(bytes, i) {
+            let end = ansi.sequence_end(bytes, i)
+            if preview_control(bytes[i..end]) { body.push_bytes(bytes[i..end]) }
+            i = end
+            continue
+        }
+        let b = bytes[i]
+        if b == '\n' { body.push_str("\r\n") }
+        else if b >= 32 && b != 127 { body.push_byte(b) }
+        i += 1
+    }
+    // The CLI terminates every capture with a newline, even at a prompt.
+    let len = body.len()
+    if len >= 2 && body.view_of()[len - 1] == '\n' { len -= 2 }
+    let screen = vt.Terminal.with_config(vt.Config { size, scrollback: .Lines(5000) })
+    screen.set_palette(graphical_palette())
+    screen.feed(body.view_of()[0..len])
+    p.screen = move screen
+    p.loaded = true
+}
+
+priv fn preview_scroll(mut panel: Sidebar, up: bool, lines: u64) {
+    if !panel.preview.loaded { return }
+    let offset = panel.preview.screen.viewport_offset()
+    if up && panel.preview.pending_scroll != 0 {
+        panel.preview.pending_scroll = std.num.min(5000u64, panel.preview.pending_scroll + lines)
+        return
+    }
+    if up && offset + lines > panel.preview.screen.scrollback_len() && panel.preview.last_frame is .Some(_) {
+        // Fetch older lines only on demand. Leave the last frame in place
+        // until the capture has arrived, even on a slow connection.
+        panel.preview.pending_scroll = offset + lines
+        panel.refresh = true
+        return
+    }
+    if !up && panel.preview.pending_scroll != 0 {
+        panel.preview.pending_scroll = 0
+        panel.refresh = true
+    }
+    panel.preview.screen.scroll(.Delta(if up { lines.to_i64() } else { -lines.to_i64() }))
+    if panel.preview.screen.viewport_offset() == 0 { panel.preview.next_frame = 0 }
+}
+
+priv fn preview_tab(mut w: Workspace, index: u64) {
+    if index >= w.sidebar.preview.blocks.len() { return }
+    if index == w.sidebar.preview.active && w.sidebar.preview.loaded { return }
+    w.sidebar.preview.active = index
+    clear_preview_screen(mut w.sidebar.preview)
+    w.sidebar.refresh = true
+    w.status_dirty = true
+}
+
+priv fn preview_header(mut out: std.bytes.Bytes, w: Workspace) {
+    let title = preview_title(w.sidebar)
+    let width = w.cols - sidebar_cols(w)
+    position(mut out, 0, 0)
+    status_style(mut out, w, false)
+    panel_line(mut out, width, " $title", "Read only")
+    out.push_str("\x1b[0m")
+}
+
+priv fn paint_preview(mut out: std.bytes.Bytes, w: Workspace) {
+    preview_header(mut out, w)
+    let p = w.sidebar.preview
+    for row in 1..content_rows(w) {
+        if p.loaded { paint_row_at(mut out, p.screen, row - 1, row, false, w.console) }
+        else {
+            position(mut out, row, 0)
+            out.push_str("\x1b[0m\x1b[K")
+            if row == 1 { clipped(mut out, w.sidebar.message, w.cols - sidebar_cols(w)) }
+        }
+    }
+}
+
+priv fn display_preview(mut c: Canvas, p: Preview, header: [u8], message: str, width: u64, height: u64)
+    needs { Glyphs }
+{
+    let bar = vt.Terminal.new(1, width)
+    bar.feed(header)
+    draw_background(mut c, bar, 0, 0, true)
+    draw_text(mut c, bar, 0, 0)
+    if height <= 1 { return }
+    if p.loaded {
+        draw_background(mut c, p.screen, 0, 1, true)
+        draw_text(mut c, p.screen, 0, 1)
+    } else {
+        fill_rect(mut c, 0, c.ch, width * c.cw, (height - 1) * c.ch, RAIL_BG)
+        rail_line(mut c, 0, c.ch, width, message, "", RAIL_MUTED, false)
+    }
+}

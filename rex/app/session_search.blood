@@ -1,0 +1,125 @@
+/// The desktop launcher and the live sidebar search the same labels and IDs.
+namespace blood_rex
+
+pub fn session_matches(items: Vec<Session>, query: str) -> Vec<u64> {
+    let needle = std.text.lower(query.trim())
+    let groups: Vec<Vec<u64>> = [[], [], [], []]
+    for i in 0..items.len() {
+        let item = items[i]
+        if needle.is_empty() { groups[0].push(i); continue }
+        let name = std.text.lower(item.label)
+        let id = std.text.lower(item.id)
+        if name == needle || id == needle { groups[0].push(i) }
+        else if name.starts_with(needle) { groups[1].push(i) }
+        else if name.contains(needle) { groups[2].push(i) }
+        else if needle.len() >= 4 {
+            let start = if id.starts_with("session:") { 8u64 } else { 0u64 }
+            if id[start..id.len()].contains(needle) { groups[3].push(i) }
+        }
+    }
+    let result = Vec.new<u64>()
+    for group in groups { for index in group { result.push(index) } }
+    result
+}
+
+pub fn append_query(query: str, text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(query)
+    let count = std.text.char_count(query)
+    for cp in text.chars() {
+        if cp < 32 || (cp >= 127 && cp < 160) || count >= 128 { break }
+        let _ = bytes.push_scalar(cp)
+        count += 1
+    }
+    bytes.to_str() ?? ""
+}
+
+pub fn edit_query(query: str, code: u32, mods: u8, shifted: Option<u32>) -> Option<str> {
+    if mods == terminal.MOD_CTRL && code == 'u' { return .Some("") }
+    if mods != 0 && mods != terminal.MOD_SHIFT { return .None }
+    if code == terminal.KEY_BACKSPACE {
+        if query.is_empty() { return .Some("") }
+        let end = std.text.floor_char_boundary(query, query.len() - 1)
+        return .Some(query[0..end].clone())
+    }
+    // Kitty reserves the private-use range for navigation and function keys.
+    if code >= 32 && (code < 0xe000 || code > 0xf8ff) {
+        let bytes = std.bytes.Bytes.new()
+        let _ = bytes.push_scalar(if mods == terminal.MOD_SHIFT { shifted ?? code } else { code })
+        return .Some(append_query(query, bytes.to_str() ?? ""))
+    }
+    .None
+}
+
+priv fn focus_search(mut w: Workspace) {
+    w.sidebar.rename = Rename {}
+    if !w.sidebar.open { toggle_sidebar(mut w) }
+    if !w.sidebar.host.is_empty() {
+        // Leave a remote preview without giving the local shell a focus pulse.
+        w.sidebar = Sidebar { open: true, embedded: true }
+    } else if w.sidebar.typing {
+        focus_event(mut w.views[w.active], false)
+        w.sidebar.typing = false
+    }
+    w.sidebar.scrolled = false
+    w.sidebar.hover = .None
+    w.redraw = true
+}
+
+// Reuse the directory so host selection works with the merged CLI list,
+// endpoint fallback and the same explicit confirmation as the mouse.
+priv fn search_directory(mut w: Workspace, hosts: bool) -> bool {
+    if !w.embedded || (hosts && !local_hosts(w)) { return false }
+    focus_search(mut w)
+    w.sidebar.host_picker = hosts
+    w.sidebar.activity_view = false
+    set_query(mut w, "")
+    true
+}
+
+priv fn set_query(mut w: Workspace, query: str) {
+    w.sidebar.query = query.clone()
+    // Edits select the best match. A background refresh can still preserve a
+    // deliberate selection by ID, even if the server reorders the sessions.
+    clear_directory(mut w.sidebar)
+    w.sidebar.deferred.clear()
+    w.sidebar.host_id = ""
+    w.status_dirty = true
+    if w.sidebar.sessions.is_null() { return }
+    w.sidebar.message = ""
+    let current = w.sidebar.current.clone()
+    build_directory(mut w.sidebar, current)
+}
+
+priv fn search_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
+    if window_modifier(mods) && code >= '1' && code <= '9' {
+        if kind == terminal.KEY_PRESS {
+            choose(mut w, code.to_u64() - 48)
+            focus_terminal(mut w)
+        }
+        return
+    }
+    if code == terminal.KEY_ESCAPE {
+        if kind == terminal.KEY_PRESS {
+            set_query(mut w, "")
+            focus_terminal(mut w)
+        }
+        return
+    }
+    if edit_query(w.sidebar.query, code, mods, shifted) is .Some(query) {
+        set_query(mut w, query)
+        return
+    }
+    if mods != 0 { return }
+    if code == terminal.KEY_ENTER {
+        if kind != terminal.KEY_PRESS { return }
+        let panel = w.sidebar
+        if !panel.activity_view && !panel.host_picker && !panel.query.trim().is_empty() && !panel.sessions.is_null() &&
+            panel.selected < panel.entries.len() && !selectable(panel.entries[panel.selected]) {
+            new_sidebar_session(mut w, false)
+            return
+        }
+    } else if code != terminal.KEY_UP && code != terminal.KEY_DOWN && code != terminal.KEY_HOME &&
+        code != terminal.KEY_END && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN { return }
+    sidebar_key(mut w, code, mods, kind)
+}

@@ -1,0 +1,65 @@
+namespace blood_rex
+
+priv fn block_menu(mut w: Workspace) {
+    let menu = ActionMenu { kind: .Commands, title: "New block", hint: "Choose a terminal layout or block",
+        target: active_block(w) }
+    menu.items.push(RexCommand { id: "pane.split.right", title: "Split terminal right", shortcut: "Super+E" })
+    menu.items.push(RexCommand { id: "pane.split.down", title: "Split terminal below", shortcut: "Super+Shift+E" })
+    menu.items.push(RexCommand { id: "client.tab.new", title: "New terminal tab", shortcut: "Super+T" })
+    menu.items.push(RexCommand { id: "layer.new", title: "Floating terminal" })
+    for item in w.sidebar.launchers {
+        menu.items.push(RexCommand { id: "block.add.${item.flavor}", title: item.title.clone(), detail: "New tab" })
+    }
+    begin_menu(mut w, move menu)
+}
+
+priv struct Launcher {
+    priv flavor: str,
+    priv title: str,
+}
+
+/// Only offer blocks with a terminal UI and usable defaults. The existing
+/// plus button already creates shells. Other flavors can be created by CLI
+/// with explicit options and discovered from the session view.
+priv fn launchers(catalog: std.json.Value) -> Vec<Launcher> {
+    let result = Vec.new<Launcher>()
+    let .Some(creators) = catalog.get_view("creators") else { return result }
+    for i in 0..creators.len() {
+        let .Some(creator) = creators.at_view(i) else { continue }
+        if !field(creator, "availability").is_null() { continue }
+        let .Some(flavors) = creator.get_view("flavors") else { continue }
+        for j in 0..flavors.len() {
+            let .Some(item) = flavors.at_view(j) else { continue }
+            let flavor = text_field(item, "flavor")
+            if flavor.is_empty() || flavor == "com.superlogical.terminal.shell" || !terminal_ui(item) { continue }
+            if field(field(item, "options_schema"), "required").len() > 0 { continue }
+            let title = action_label(text_field(item, "title"))
+            if title.is_empty() { title = action_label(flavor) }
+            result.push(Launcher { flavor, title })
+        }
+    }
+    result
+}
+
+priv fn block_layout(flavor: str, cwd: str) -> str {
+    let name = quoted(flavor)
+    let path = quoted(cwd)
+    let opts = if cwd.is_empty() { "{}" }
+        else if flavor == "com.superlogical.fs.browser" { "{\"working_dir\":$path}" }
+        else if flavor == "com.superlogical.viewer.file" { "{\"path\":$path}" }
+        else { "{}" }
+    "{\"block\":{\"flavor\":$name,\"options\":$opts}}"
+}
+
+priv fn launch_block(mut c: RexControl, mut w: Workspace, flavor: str, cwd: str)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let slot = new_slot(w)
+    let id = new_block_window(mut c, block_layout(flavor, cwd))?
+    choose(mut w, slot)
+    w.views[w.active].block_id = id
+    c.changed = true
+    w.sidebar.message = ""
+    if w.sidebar.keep_open && docked(w) { focus_terminal(mut w) }
+    else { toggle_sidebar(mut w) }
+}

@@ -1,0 +1,130 @@
+/// From the root, run blood run rex/tools/coverage.blood -- /path/to/api.json.
+/// Reads a saved "rex api list --json" and emits CSV on stdout. No server access.
+/// Review dynamic method selection in audit_line when adding another RPC wrapper.
+namespace rex_coverage
+
+priv struct Calls {
+    priv direct: Map<str, str> = Map.new<str, str>(),
+    priv cli: Map<str, str> = Map.new<str, str>(),
+}
+
+priv fn record(mut paths: Map<str, str>, name: str, location: str) {
+    let previous = paths.get_cloned(name) ?? ""
+    let path = if previous.is_empty() { location.clone() } else { "$previous, $location" }
+    paths.insert(name.clone(), path)
+}
+
+priv fn audit_line(mut calls: Calls, file: str, line: str, location: str) {
+    if line.trim().starts_with("//") { return }
+    let start = line.find("rpc(mut ") ?? line.find("begin_server_action(mut ") ?? line.find("optional_terminal_info(mut ") ?? 0u64
+    let fields = line[start..line.len()].clone().split("\"")
+    if fields.len() < 3 { return }
+    let prefix = fields[0]
+    if line.contains("terminal_rpc(mut ") || line.contains("optional_terminal_info(mut ") {
+        if !prefix.contains(", method,") { record(mut calls.direct, "com.superlogical.terminal.${fields[1]}", location) }
+    } else if prefix.contains("rpc(mut ") || prefix.contains("begin_server_action(mut ") {
+        record(mut calls.direct, fields[1], location)
+    } else if file == "rex_clipboard.blood" && prefix.contains("let method =") {
+        // The first format result may require a series of blob reads.
+        for name in ["format", "blob_read", "clipboard_read"] {
+            if line.contains("\"$name\"") { record(mut calls.direct, "com.superlogical.terminal.$name", location) }
+        }
+    } else if file == "directory.blood" && line.contains("cmd.args.push") {
+        for name in ["block.method", "session.view", "session.list"] {
+            if fields[1] == name { record(mut calls.cli, name, location) }
+        }
+        if fields[1] == "hosts" { record(mut calls.cli, "hosts.list", location) }
+        if line.contains("\\\"method\\\":\\\"format\\\"") || fields[1] == "capture" {
+            record(mut calls.cli, "com.superlogical.terminal.format", location)
+        }
+    }
+}
+
+priv fn scan() -> Calls needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let result = Calls {}
+    for dir in ["rex/app", "compositor"] {
+        let files = Vec.new<str>()
+        for entry in std.sys.Fs.list(dir)? {
+            if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") || entry.name == "test_server.blood" { continue }
+            let at = 0u64
+            while at < files.len() && files[at] < entry.name { at += 1 }
+            files.insert(at, entry.name.clone()) ?? fail std.Malformed { at }
+        }
+        for file in files {
+            let path = "$dir/$file"
+            let lines = std.sys.Fs.read_text(path)?.lines()
+            for i in 0..lines.len() {
+                let n = i + 1
+                audit_line(mut result, file, lines[i], "$path:$n")
+            }
+        }
+    }
+    result
+}
+
+priv fn quoted(text: str) -> str {
+    let safe = text.replace("\"", "\"\"")
+    "\"$safe\""
+}
+
+priv fn report_group(mut csv: str, calls: Calls, creator: str, data: std.json.Value) -> (u64, u64)
+    needs { std.sys.Stdio } fails { std.Malformed }
+{
+    let .Some(methods) = data.get_view("methods") else { fail std.Malformed { at: 0 } }
+    let count = methods.len()
+    let direct = 0u64
+    for i in 0..count {
+        let .Some(method) = methods.at_view(i) else { fail std.Malformed { at: i } }
+        let .Some(value) = method.get_view("name") else { fail std.Malformed { at: i } }
+        let name = value.as_str() ?? fail std.Malformed { at: i }
+        let key = if creator.is_empty() { name.clone() } else { "$creator.$name" }
+        let group = if creator.is_empty() { name.split(".")[0].clone() } else {
+            let parts = creator.split(".")
+            parts[parts.len()-1].clone()
+        }
+        let source = calls.direct.get_cloned(key) ?? ""
+        let cli = calls.cli.get_cloned(key) ?? ""
+        let mode = if !source.is_empty() { "Direct" } else if !cli.is_empty() { "CLI only" } else { "No call" }
+        if !source.is_empty() { direct += 1 }
+        let row: Vec<str> = [quoted(key), quoted(group), quoted(mode), quoted(source), quoted(cli)]
+        csv.push(std.text.join(row, ","))
+        csv.push("\n")
+    }
+    let label = if creator.is_empty() { "Control" } else { creator.clone() }
+    std.sys.Stdio.eprintln("$label $direct/$count")
+    (direct, count)
+}
+
+priv fn inventory(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let data = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+    let calls = scan()?
+    let csv = "\"Rex API method\",\"Family\",\"Blood OS use\",\"Direct source\",\"CLI path in source\"\n"
+    let (total, count) = report_group(mut csv, calls, "", data)?
+    let .Some(types) = data.get_view("block_types") else { fail std.Malformed { at: 0 } }
+    for i in 0..types.len() {
+        let .Some(item) = types.at_view(i) else { fail std.Malformed { at: i } }
+        let .Some(value) = item.get_view("creator") else { fail std.Malformed { at: i } }
+        let creator = value.as_str() ?? fail std.Malformed { at: i }
+        let (n, m) = report_group(mut csv, calls, creator, item)?
+        total += n
+        count += m
+    }
+    std.sys.Stdio.eprintln("Total $total/$count")
+    std.sys.Stdio.write_out(csv)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("Run blood run rex/tools/coverage.blood -- API.json")
+            return 2
+        }
+        try { inventory(args[0])?; 0u8 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read or write $path"); 1u8 },
+            _ => { std.sys.Stdio.eprintln("Expected a Rex API catalog in JSON"); 1u8 },
+        }
+    }
+}

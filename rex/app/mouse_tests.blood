@@ -1,0 +1,127 @@
+namespace blood_rex
+
+priv fn with_history() -> Workspace {
+    let w = pair()
+    for n in 0..45u64 { w.views[0].term.feed_str("line $n\r\n") }
+    w
+}
+
+test "wheel scrolls only the focused view, clamps and resumes live output" {
+    let w = with_history()
+    let k = Keyboard {}
+    let out = std.bytes.Bytes.new()
+    paint(mut w, mut out, 1)
+    input_bytes(mut k, mut w, b"\x1b[<64;6;", false, 2)
+    input_bytes(mut k, mut w, b"5M", false, 3)
+    assert w.views[0].term.viewport_offset() == 3
+    assert w.views[0].term.row_text(0) == "line 20"
+    paint(mut w, mut out, 4)
+    assert (out.to_str() ?? "").contains("History +3")
+    assert !(out.to_str() ?? "").contains("\x1b[?25h")
+    receive_bytes(mut w.views[0], b"more\r\n", 5)
+    assert w.views[0].term.row_text(0) == "line 20"
+    assert w.views[0].term.viewport_offset() == 4
+    input_bytes(mut k, mut w, b"\x1b2\x1b[<64;1;1M", false, 6)
+    assert w.active == 1 && w.views[1].term.viewport_offset() == 0
+    input_bytes(mut k, mut w, b"\x1b1\x1b[<65;1;1M", false, 7)
+    assert w.views[0].term.viewport_offset() == 1
+    input_bytes(mut k, mut w, b"\x1b[<65;1;1M", false, 8)
+    assert w.views[0].term.viewport_offset() == 0
+    paint(mut w, mut out, 9)
+    assert (out.to_str() ?? "").contains("\x1b[?25h")
+    assert !(out.to_str() ?? "").contains("History +")
+    input_bytes(mut k, mut w, b"\x1b[<65;1;1M", false, 10)
+    assert !w.redraw
+    for view in w.views { assert view.tx.is_empty() }
+}
+
+test "Command arrows and two finger steps navigate history on a compact keyboard" {
+    let w = with_history()
+    let k = test_console()
+    console_bytes(mut k, mut w, b"\x7d\x67\xe7\xfd")
+    assert w.views[0].term.viewport_offset() == 23
+    console_bytes(mut k, mut w, b"\x7e\x6c\xec\xfe")
+    assert w.views[0].term.viewport_offset() == 0
+    console_scroll(mut w, 2, 0)
+    assert w.views[0].term.viewport_offset() == 6
+    console_scroll(mut w, -1, 0)
+    assert w.views[0].term.viewport_offset() == 3
+    console_bytes(mut k, mut w, b"\x01\x81")
+    assert w.views[0].term.viewport_offset() == 0 && w.views[0].tx.is_empty()
+    console_scroll(mut w, 32, 0)
+    assert w.views[0].term.viewport_offset() == w.views[0].term.scrollback_len()
+    console_bytes(mut k, mut w, b"\x1e\x9e")
+    assert w.views[0].term.viewport_offset() == 0 && (w.views[0].tx.to_str() ?? "") == "a"
+}
+
+test "mouse events use the child's tracking and encoding and exclude the bar" {
+    let w = with_history()
+    let k = Keyboard {}
+    receive_bytes(mut w.views[0], b"\x1b[?1002h\x1b[?1006h", 1)
+    input_bytes(mut k, mut w, b"\x1b[<35;5;6M\x1b[<0;5;6M\x1b[<32;6;7M\x1b[<0;7;24m", false, 2)
+    input_bytes(mut k, mut w, b"\x1b[<64;1;24M\x1b[<64;1;1M\x1b[<81;2;3M", false, 3)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<0;5;6M\x1b[<32;6;7M\x1b[<0;7;23m\x1b[<64;1;1M\x1b[<81;2;3M"
+    assert w.views[0].term.viewport_offset() == 0
+    w.views[0].tx.clear()
+    input_bytes(mut k, mut w, b"\x1b[<68;5;6M\x1b[<64;5;6M\x1b[<0;5;6M\x1b[<0;5;6m", false, 4)
+    assert w.views[0].tx.is_empty() && w.views[0].term.viewport_offset() == 6
+    input_bytes(mut k, mut w, b"\x1b[<65;5;6M\x1b[<65;5;6M", false, 5)
+    assert w.views[0].tx.is_empty() && w.views[0].term.viewport_offset() == 0
+    receive_bytes(mut w.views[0], b"\x1b[?1006l", 6)
+    input_bytes(mut k, mut w, b"\x1b[<64;1;2M", false, 7)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[M\x60\x21\x22"
+}
+
+test "alternate screen wheel honors alternate scroll and application cursor modes" {
+    let w = with_history()
+    let k = Keyboard {}
+    receive_bytes(mut w.views[0], b"\x1b[?1049h\x1b[?1h", 1)
+    input_bytes(mut k, mut w, b"\x1b[<64;4;1M", false, 2)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1bOA\x1bOA\x1bOA"
+    w.views[0].tx.clear()
+    receive_bytes(mut w.views[0], b"\x1b[?1007l", 3)
+    console_scroll(mut w, -1, 0)
+    assert w.views[0].tx.is_empty()
+    receive_bytes(mut w.views[0], b"\x1b[?1000h\x1b[?1006h\x1b[3;5H", 4)
+    console_scroll(mut w, -1, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<65;41;12M"
+}
+
+test "native gestures target the app body even when the prompt owns the cursor" {
+    let w = with_history()
+    let keys = test_console()
+    receive_bytes(mut w.views[0], b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[21;3H", 1)
+    console_scroll(mut w, 1, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<64;41;12M"
+    assert w.views[0].term.cursor().row == 20 && w.views[0].term.cursor().col == 2
+    w.views[0].tx.clear()
+    console_bytes(mut keys, mut w, b"\x7d\x67\xe7\xfd\x7e\x6c\xec\xfe")
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[5~\x1b[6~"
+    w.views[0].tx.clear()
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1b[5;2~\x1b[6;2~\x1b[<64;3;21M", false, 2)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[5~\x1b[6~\x1b[<64;3;21M"
+}
+
+test "disabled mouse and pasted mouse reports never scroll history" {
+    let w = with_history()
+    let k = Keyboard {}
+    w.mouse = false
+    input_bytes(mut k, mut w, b"\x1b[<64;1;1M", false, 1)
+    assert w.views[0].tx.is_empty() && w.views[0].term.viewport_offset() == 0
+    w.mouse = true
+    input_bytes(mut k, mut w, b"\x1b[200~\x1b[<64;1;1M\x1b[201~", false, 2)
+    assert w.views[0].term.viewport_offset() == 0
+    assert (w.views[0].tx.to_str() ?? "").contains("[<64;1;1M")
+}
+
+test "changing focus during a drag releases only the original application's button" {
+    let w = pair()
+    let k = Keyboard {}
+    for view in mut w.views { receive_bytes(mut view, b"\x1b[?1003h\x1b[?1006h", 1) }
+    input_bytes(mut k, mut w, b"\x1b[<0;2;24M\x1b[<0;2;24m", false, 2)
+    assert w.views[0].tx.is_empty()
+    input_bytes(mut k, mut w, b"\x1b[<0;1;2M\x1b[<32;3;4M\x1b2\x1b[<32;4;5M\x1b[<0;4;5m", false, 3)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<0;1;2M\x1b[<32;3;4M\x1b[<0;3;4m"
+    assert w.views[1].tx.is_empty()
+}

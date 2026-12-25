@@ -1,0 +1,65 @@
+namespace blood_rex_pty
+
+test "mouse modes, wheel, per-window history, Command Up and Escape" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let d = start(home, [], Options { term: "xterm-256color" })?
+            defer stop(move d)
+            d.expect(PROMPT)?
+            assert d.has(b"\x1b[?1003h") && d.has(b"\x1b[?1006h")
+            d.send(b"printf 'record-%03d\\n' {1..60}\r")?
+            d.prompt_after("record-060")?
+            d.send(b"\x1b[<64;5;4M")?
+            d.expect("History +3")?
+            d.expect("record-036")?
+            d.send(b"\x1b2")?
+            d.expect("window-2>")?
+            assert !d.has(b"History +")
+            d.send(b"\x04")?
+            d.expect("History +3")?
+            d.send(b"\x1b[<65;5;4M")?
+            d.expect(PROMPT)?
+            assert !d.has(b"History +")
+            d.send(b"\x1b[1;9A")?
+            d.expect("History +23")?
+            d.send(b"\x1b")?
+            d.expect(PROMPT)?
+            d.send(b"\x04")?
+            d.finish(.Exited(0))?
+            assert d.has(b"\x1b[?1003l") && d.has(b"\x1b[?1006l")
+        })?
+    }
+}
+
+test "a child requests button, drag, release and wheel reports" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let d = start(home, [], Options { term: "xterm-kitty" })?
+            defer stop(move d)
+            d.expect(PROMPT)?
+            d.send(b"\"\x24BLOOD_REX_TEST_PROBE\" mouse\r")?
+            d.expect("WAIT_MOUSE")?
+            d.send(b"\x1b[<35;5;5M\x1b[<0;2;1M\x1b[<32;4;2M\x1b[<0;5;2m\x1b[<64;5;4M\x1b[<65;5;4M")?
+            d.prompt_after("MOUSE_OK")?
+            d.send(b"\x04")?
+            d.finish(.Exited(0))?
+        })?
+    }
+}
+
+test "TERM=linux and --no-mouse leave terminal mouse capture off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            for term in ["linux", "xterm-256color"] {
+                let args: Vec<str> = []
+                if term != "linux" { args.push("--no-mouse") }
+                let d = start(home, args.view_of(), Options { term: term.clone() })?
+                defer stop(move d)
+                d.expect(PROMPT)?
+                assert !d.has(b"\x1b[?1003h") && !d.has(b"\x1b[?1006h")
+                d.send(b"\x04")?
+                d.finish(.Exited(0))?
+            }
+        })?
+    }
+}

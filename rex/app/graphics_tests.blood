@@ -1,0 +1,218 @@
+namespace blood_rex
+
+test "Kitty images round trip, stay cached on text changes, follow windows, and delete" {
+    let w = pair()
+    w.native_images = true
+    let out = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(24, 80)
+    receive_bytes(mut w.views[0], b"\x1b[4;7H\x1b_Ga=T,i=21,p=4,f=24,s=1,v=1,C=1,c=5,r=2,z=-2;/wAA\x1b\\", 1)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b_Gi=21,p=4;OK\x1b\\"
+    paint(mut w, mut out, 2)
+    host.feed(out.view_of())
+    assert host.kitty_image_count() == 1 && host.kitty_placement_count() == 1
+    let placements = host.kitty_placements_sorted(false)
+    assert placements[0].cols == 5 && placements[0].rows == 2 && placements[0].z_index == -2
+    assert host.cursor().row == 3 && host.cursor().col == 6
+    assert host.sink.events.is_empty()
+    receive_bytes(mut w.views[0], b"abc", 3)
+    paint(mut w, mut out, 4)
+    assert !(out.to_str() ?? "").contains("\x1b_G")
+    choose(mut w, 2)
+    paint(mut w, mut out, 5)
+    host.feed(out.view_of())
+    assert host.kitty_image_count() == 0 && host.kitty_placement_count() == 0
+    choose(mut w, 1)
+    paint(mut w, mut out, 6)
+    host.feed(out.view_of())
+    assert host.kitty_image_count() == 1
+    receive_bytes(mut w.views[0], b"\x1b_Ga=d,d=A\x1b\\", 7)
+    paint(mut w, mut out, 8)
+    host.feed(out.view_of())
+    assert host.kitty_image_count() == 0 && host.kitty_placement_count() == 0
+}
+
+test "Kitty placements clip at the footer and follow scrollback and screen changes" {
+    let w = pair()
+    w.native_images = true
+    let out = std.bytes.Bytes.new()
+    receive_bytes(mut w.views[0], b"\x1b[23;79H\x1b_Ga=T,i=1,f=32,s=1,v=1,c=5,r=3,C=1;AQIDBA==\x1b\\", 1)
+    paint(mut w, mut out, 1)
+    assert w.graphics.draws.len() == 1
+    assert w.graphics.draws[0].rows == 1 && w.graphics.draws[0].cols == 2
+    receive_bytes(mut w.views[0], b"\r\n", 2)
+    paint(mut w, mut out, 2)
+    assert w.graphics.draws[0].row == 21 && w.graphics.draws[0].rows == 2
+    assert !(out.to_str() ?? "").contains("a=t,")
+    scroll_active(mut w, .Top)
+    paint(mut w, mut out, 3)
+    assert w.graphics.draws[0].row == 22
+    scroll_active(mut w, .Bottom)
+    receive_bytes(mut w.views[0], b"\x1b[?1049h", 4)
+    paint(mut w, mut out, 4)
+    assert w.graphics.draws.is_empty()
+    receive_bytes(mut w.views[0], b"\x1b[?1049l", 5)
+    paint(mut w, mut out, 5)
+    assert w.graphics.draws.len() == 1
+}
+
+test "virtual Kitty images render only at visible placeholder cells" {
+    let w = pair()
+    w.native_images = true
+    let out = std.bytes.Bytes.new()
+    w.views[0].term.feed_str("\x1b_Ga=T,i=42,p=21,U=1,f=24,s=1,v=1,c=3,r=1;/wAA\x1b\\")
+    w.views[0].term.feed_str("\x1b[38;5;42m\x1b[58;5;21m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\x1b[0m")
+    paint(mut w, mut out, 1)
+    assert w.graphics.draws.len() == 1 && w.graphics.draws[0].cols == 2
+    assert !(out.to_str() ?? "").contains("\u{10EEEE}")
+    receive_bytes(mut w.views[0], b"\r\x1b[K", 2)
+    paint(mut w, mut out, 2)
+    assert w.graphics.draws.is_empty()
+}
+
+test "animation advances without PTY output and respects the frame delay" {
+    let w = pair()
+    w.native_images = true
+    let out = std.bytes.Bytes.new()
+    w.views[0].term.feed_str("\x1b_Ga=T,i=1,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\")
+    w.views[0].term.feed_str("\x1b_Ga=f,i=1,f=32,s=1,v=1,z=90;AP8A/w==\x1b\\\x1b_Ga=a,i=1,s=3,r=1,z=50,c=1\x1b\\")
+    paint(mut w, mut out, 1)
+    assert w.graphics.deadline == 50000001
+    paint(mut w, mut out, 40000000)
+    assert out.is_empty()
+    paint(mut w, mut out, 50000001)
+    assert (out.to_str() ?? "").contains("AP8A/w==")
+    assert w.graphics.deadline == 140000001
+}
+
+test "block renderer blends alpha, preserves text behind transparency and erases deleted images" {
+    let w = pair()
+    let out = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(24, 80)
+    receive_bytes(mut w.views[0], b"\x1b[48;2;0;0;255mab\r\x1b_Ga=T,i=9,f=32,s=2,v=2,c=2,r=1,C=1;/wAAgAAAAAAA/wD/AAAAAA==\x1b\\", 1)
+    paint(mut w, mut out, 1)
+    assert !(out.to_str() ?? "").contains("\x1b_G")
+    host.feed(out.view_of())
+    assert host.row_text(0).starts_with("▀b")
+    assert host.style_at(0, 0).fg() == vt.Color.Rgb { r: 128, g: 0, b: 127 }
+    assert host.style_at(0, 0).bg() == vt.Color.Rgb { r: 0, g: 255, b: 0 }
+    receive_bytes(mut w.views[0], b"\x1b_Ga=d,d=A\x1b\\", 2)
+    paint(mut w, mut out, 2)
+    host.feed(out.view_of())
+    assert host.row_text(0).starts_with("ab")
+}
+
+test "truecolor, custom indexed palettes, backgrounds and underline styles round trip" {
+    let w = pair()
+    let out = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(24, 80)
+    receive_bytes(mut w.views[0], b"\x1b[38;5;45;48;2;1;99;201;4:3;58;2;99;22;33mA", 1)
+    paint(mut w, mut out, 1)
+    host.feed(out.view_of())
+    let st = host.style_at(0, 0)
+    assert st.fg() == vt.Color.Indexed(45)
+    assert st.bg() == vt.Color.Rgb { r: 1, g: 99, b: 201 }
+    assert st.underline() is .Curly
+    assert st.underline_color() == vt.Color.Rgb { r: 99, g: 22, b: 33 }
+    receive_bytes(mut w.views[0], b"\x1b]4;45;#fa12bc\x07", 2)
+    paint(mut w, mut out, 2)
+    host.feed(out.view_of())
+    assert host.style_at(0, 0).fg() == vt.Color.Rgb { r: 250, g: 18, b: 188 }
+}
+
+test "pixel dimensions exclude the window bar and allow natural placement sizing" {
+    let w = Workspace {}
+    display_size(mut w, 100, 40, 1000, 800)
+    add_view(mut w, 1)
+    assert dimensions(w).ypixel == 780 && dimensions(w).xpixel == 1000
+    assert w.views[0].term.pixel_size() == .Some(vt.PixelSize.new(1000, 780))
+    w.bar = false
+    assert dimensions(w).ypixel == 800
+}
+
+test "untrusted external transfers are rejected and do not leak to the host" {
+    let w = pair()
+    let out = std.bytes.Bytes.new()
+    w.native_images = true
+    receive_bytes(mut w.views[0], b"\x1b_Ga=T,i=42,t=f,f=100;L3RtcC94\x1b\\", 1)
+    paint(mut w, mut out, 1)
+    assert (w.views[0].tx.to_str() ?? "").contains("ENOTSUP")
+    assert !(out.to_str() ?? "").contains("\x1b_G")
+}
+
+test "embedded windows composite full color layers through the last row" {
+    provide { TestGlyphs } {
+        let w = embedded_grid(80, 24, 8, 16)
+        add_view(mut w, 1)
+        let out = std.bytes.Bytes.new()
+        w.views[0].term.feed_str("\x1b[?25l\x1b[48;2;10;20;30m \x1b[38;2;42;43;44m█\x1b[0m")
+        w.views[0].term.feed_str("\x1b_Ga=T,i=3,f=32,s=1,v=1,c=2,r=2,C=1;/wAAgA==\x1b\\")
+        w.views[0].term.feed_str("\x1b[1;3H\x1b_Ga=T,i=4,f=24,s=1,v=1,c=1,r=1,z=-1,C=1;AAD/\x1b\\")
+        paint(mut w, mut out, 1)
+        render_embedded(mut w, mut out)
+        let canvas = w.graphics.canvas
+        assert canvas.width == 640 && canvas.height == 384
+        assert canvas.pixels[0] == 0xff0a141eu32
+        assert canvas.pixels[8] == 0xff2a2b2cu32
+        assert canvas.pixels[16] == 0xff80007fu32
+        assert canvas.pixels[23 * 16 * 640] == resolve_color(w.views[0].term, .Default, true)
+    }
+}
+
+test "relative image placements follow their parent and crop to the viewport" {
+    let t = vt.Terminal.new(23, 80)
+    t.feed_str("\x1b[3;5H\x1b_Ga=T,i=9,p=5,f=24,s=1,v=1,c=1,r=1,C=1;/wAA\x1b\\")
+    t.feed_str("\x1b_Ga=p,i=9,p=6,P=9,Q=5,H=-5,V=2,c=4,r=3,C=1\x1b\\")
+    let draws = visible_images(t, 0)
+    assert draws.len() == 2
+    assert draws[1].col == 0 && draws[1].row == 4 && draws[1].cols == 3
+}
+
+test "Sixel images use the same compositor as Kitty" {
+    let w = pair()
+    w.native_images = true
+    let out = std.bytes.Bytes.new()
+    receive_bytes(mut w.views[0], b"\x1bPq#1;2;100;0;0#1~~~~\x1b\\", 1)
+    paint(mut w, mut out, 2)
+    assert w.graphics.draws.len() == 1
+    assert (out.to_str() ?? "").contains("a=t,t=d")
+}
+
+test "natural image clips in pixels and scaled offsets stay inside their cells" {
+    let w = pair()
+    w.views[0].term.feed_str("\x1b[23;1H\x1b_Ga=T,i=1,f=24,s=1,v=17,C=1;AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x1b\\")
+    w.views[0].term.feed_str("\x1b[2;1H\x1b_Ga=p,i=1,p=2,c=3,r=2,X=4,Y=5,C=1\x1b\\")
+    let draws = visible_images(w.views[0].term, 0)
+    assert draws.len() == 2
+    assert draws[0].height == 16 && draws[0].pixel_height == 16
+    assert draws[1].cols == 3 && draws[1].rows == 2
+    assert draws[1].pixel_width == 20 && draws[1].pixel_height == 27
+}
+
+test "an omitted virtual placement ID matches one placement per placeholder" {
+    let t = vt.Terminal.new(23, 80)
+    t.feed_str("\x1b_Ga=T,i=7,p=1,U=1,c=1,r=1,f=24,s=1,v=1;/wAA\x1b\\")
+    t.feed_str("\x1b_Ga=p,i=7,p=2,U=1,c=1,r=1\x1b\\\x1b[38;5;7m\u{10EEEE}\u{0305}\u{0305}")
+    let draws = visible_images(t, 0)
+    assert draws.len() == 1
+}
+
+test "a status update during synchronized replacement keeps the last composed image" {
+    provide { TestGlyphs } {
+        let w = embedded_grid(80, 24, 8, 16)
+        add_view(mut w, 1)
+        let out = std.bytes.Bytes.new()
+        receive_bytes(mut w.views[0], b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1;/wAA\x1b\\", 1)
+        paint(mut w, mut out, 1)
+        render_embedded(mut w, mut out)
+        assert w.graphics.canvas.pixels[0] == 0xffff0000u32
+        receive_bytes(mut w.views[0], b"\x1b[?2026h\x1b_Ga=d,d=A\x1b\\", 2)
+        w.status_dirty = true
+        paint(mut w, mut out, 3)
+        render_embedded(mut w, mut out)
+        assert w.graphics.canvas.pixels[0] == 0xffff0000u32
+        receive_bytes(mut w.views[0], b"\x1b[?2026l", 4)
+        paint(mut w, mut out, 4)
+        render_embedded(mut w, mut out)
+        assert w.graphics.canvas.pixels[0] != 0xffff0000u32
+    }
+}

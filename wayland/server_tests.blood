@@ -1,0 +1,221 @@
+namespace wayland
+
+priv fn fake_bind(mut socket: Stream, name: u32, label: str, version: u32, id: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(name)
+    put_text(mut b, label)
+    put_words(mut b, [version,id])
+    packet(mut socket, 2, 0, b)
+}
+
+priv fn event_at(data: [u8], id: u32, op: u32) -> Option<u64> fails { Invalid } {
+    let offset = 0u64
+    while offset < data.len {
+        let .Some(req) = header(data[offset..data.len])? else { fail bad("partial reply") }
+        if req.id == id && req.op == op { return .Some(offset+8) }
+        offset += req.size
+    }
+    .None
+}
+
+test "the public socket supports discovery, xdg configure, shm, presentation and isolated client errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-wire")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/display"
+        let s = Server.open(path, 2, 2, false)?
+        defer Server.close(move s)
+        let p = scratch()?
+        defer Linux.release(p)
+        assert std.sys.stat_mode(std.os.lstat(path)?) & 0x1ff == 0o600
+        let fds = std.os.poll_batch(-1, 0)
+        assert s.watch(mut fds.items) == (1u64,0u64)
+        let socket = Stream { fd: std.os.into_raw(std.os.unix_connect(path)?) }
+        defer close_stream(move socket)
+        event(mut socket, 1, 1, [2])
+        fake_bind(mut socket, 1, "wl_compositor", 7, 3)
+        fake_bind(mut socket, 2, "wl_shm", 3, 4)
+        fake_bind(mut socket, 5, "xdg_wm_base", 6, 5)
+        fake_bind(mut socket, 3, "wl_output", 4, 6)
+        event(mut socket, 3, 0, [7])
+        event(mut socket, 5, 2, [8,7])
+        event(mut socket, 8, 1, [9])
+        event(mut socket, 7, 6, [])
+        event(mut socket, 1, 0, [10])
+        send_pending(mut socket, p, -1)?
+        let _ = s.turn(10_000_000)
+        assert s.connections() == 1 && !s.ready()
+        while receive(mut socket, p)? {}
+        assert event_at(socket.rx.view_of(), 2, 0)?.is_some()
+        assert event_at(socket.rx.view_of(), 10, 0)?.is_some()
+        let .Some(off) = event_at(socket.rx.view_of(), 8, 0)? else { fail bad("missing configure") }
+        let token = std.bytes.load_u32_le(socket.rx.view_of(), off)
+        socket.rx.clear()
+        event(mut socket, 8, 4, [token])
+        // Four bytes of leading padding and four bytes between scan lines.
+        let mem = Linux.file(c"wl-pixels", 1)?
+        let content = std.bytes.Bytes.new()
+        put_words(mut content, [0, 0xffaa0000, 0xff00aa00, 0, 0xff0000aa, 0xaabbcc])
+        std.os.write_raw_all(mem, content.view_of())?
+        enqueue_fd(mut socket, mem)
+        event(mut socket, 4, 0, [10,24])
+        event(mut socket, 10, 0, [11,4,2,2,12,1])
+        event(mut socket, 10, 1, [])
+        event(mut socket, 7, 1, [11,0,0])
+        event(mut socket, 7, 3, [12])
+        event(mut socket, 7, 11, [13])
+        event(mut socket, 7, 6, [])
+        event(mut socket, 11, 0, [])
+        send_pending(mut socket, p, -1)?
+        assert s.turn(11_000_000)
+        assert s.ready()
+        let frame = Vec.new<u32>()
+        s.paint(mut frame)
+        assert frame == [0xffaa0000,0xff00aa00,0xff0000aa,0xffaabbcc]
+        let _ = s.turn(12_000_000)
+        while receive(mut socket, p)? {}
+        assert event_at(socket.rx.view_of(), 7, 0)?.is_some()
+        assert event_at(socket.rx.view_of(), 11, 0)?.is_some()
+        assert event_at(socket.rx.view_of(), 13, 0)?.is_some()
+        assert event_at(socket.rx.view_of(), 12, 0)?.is_none()
+        socket.rx.clear()
+        let _ = s.turn(30_000_000)
+        assert receive(mut socket, p)?
+        let .Some(when) = event_at(socket.rx.view_of(), 12, 0)? else { fail bad("missing frame callback") }
+        assert std.bytes.load_u32_le(socket.rx.view_of(), when) == 30
+        let broken = Stream { fd: std.os.into_raw(std.os.unix_connect(path)?) }
+        defer close_stream(move broken)
+        event(mut broken, 99999, 0, [])
+        send_pending(mut broken, p, -1)?
+        let _ = s.turn(50_000_000)
+        assert receive(mut broken, p)?
+        assert event_at(broken.rx.view_of(), 1, 0)?.is_some()
+        assert s.ready() && s.connections() == 1
+        let .Some(problem) = s.take_rejection() else { fail bad("missing rejection") }
+        assert problem.object == 1 && problem.code == 0 && problem.cause == "invalid object"
+        assert s.take_rejection().is_none()
+        assert rejection_cause("surface already has a role") == "surface role conflict"
+        assert rejection_cause("unavailable interface private-name") == "unsupported interface"
+        event(mut socket, 7, 1, [0,0,0])
+        event(mut socket, 7, 6, [])
+        send_pending(mut socket, p, -1)?
+        let _ = s.turn(51_000_000)
+        assert !s.ready()
+
+    }
+}
+
+test "invalid pool sizes, strides and truncated files fail without mapping the file" {
+    provide { Linux, std.os.Libc } {
+        let c = peer(-1, 2, 2, 1)
+        defer close_peer(move c)
+        create(mut c, 2, Object { kind: .Shm, version: 3 })?
+        let seq = 0u64
+        let fd = Linux.file(c"wl-pool", 1)?
+        std.os.write_raw_all(fd, b"abcd")?
+        c.io.rights.push(fd)
+        assert (try test_request(mut c, 2, 0, [3,5], mut seq)) is .Err(Invalid { id: 2, code: 2, .. })
+        assert (try std.os.Libc.fcntl(fd, 1, 0)) is .Err(_)
+        let backing = Linux.file(c"wl-buffer", 1)?
+        std.os.write_raw_all(backing, b"abcdefgh")?
+        c.io.rights.push(backing)
+        test_request(mut c, 2, 0, [3,4], mut seq)?
+        assert (try test_request(mut c, 3, 2, [4], mut seq)) is .Err(_)
+        test_request(mut c, 3, 2, [8], mut seq)?
+        for layout in [[4u32,1,1,2,4,0], [4u32,0,2,1,4,0], [4u32,0,2,1,8,99],
+            [4u32,0,8193,1,4,0], [4u32,0,1,1,0xffffffff,0]] {
+            assert (try test_request(mut c, 3, 0, layout, mut seq)) is .Err(_)
+        }
+        test_request(mut c, 3, 0, [4,0,1,2,4,0], mut seq)?
+        let buffer = object(c, 4, .Buffer)?
+        let pixels = Vec.new<u32>()
+        read_pixels(mut pixels, buffer)?
+        assert pixels == [0x64636261u32, 0x68676665u32]
+        // Simulate a file made shorter than the validated descriptor's layout.
+        let short = Linux.file(c"wl-short", 1)?
+        defer drop_fd(short)
+        std.os.write_raw_all(short, b"ab")?
+        let truncated = buffer
+        truncated.fd = short
+        assert (try read_pixels(mut pixels, truncated)) is .Err(_)
+    }
+}
+
+test "closing the display cleans up only its own socket and preserves replacements" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-path")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/display"
+        let first = Server.open(path, 8, 8, false)?
+        let original = first.inode
+        let refused = try {
+            let duplicate = Server.open(path, 8, 8, false)?
+            Server.close(move duplicate)
+            false
+        } catch { std.os.Errno { .. } => true, }
+        let st = (try std.os.lstat(path)).ok()
+        Server.close(move first)
+        assert refused && st.is_some()
+        if st is .Some(stat) { assert std.sys.stat_ino(stat) == original }
+        assert (try std.os.lstat(path)) is .Err(_)
+        let second = Server.open(path, 8, 8, false)?
+        std.os.unlink_quiet(path)
+        let written = try std.sys.write_text(path, "keep")
+        Server.close(move second)
+        assert written is .Ok(_)
+        assert std.sys.Fs.read_text(path)? == "keep"
+    }
+}
+
+test "cycling static windows updates pixels, focus, output and frame visibility" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-cycle")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Server.open("${tmp.path()}/display", 2, 2, false)?
+        defer Server.close(move s)
+        for (name, color) in [("first", 0xff112233u32), ("second", 0xff445566u32)] {
+            let c = peer(-1, 2, 2, 1)
+            test_surface(mut c, 3)?
+            c.surfaces[0].kind = .Top
+            c.surfaces[0].title = name.clone()
+            c.surfaces[0].xdg = 4
+            c.surfaces[0].role = 5
+            test_request(mut c, 3, 3, [6], mut s.sequence)?
+            sample(mut c, 3, color, mut s.sequence)?
+            s.peers.push(move c)
+        }
+        select_front(mut s)
+        assert s.title() == "second" && s.peers[1].focus == 3 && s.peers[0].focus == 0
+        assert !frame_visible(s.peers[0], 6) && frame_visible(s.peers[1], 6)
+        let pixels = Vec.new<u32>()
+        s.paint(mut pixels)
+        assert pixels[0] == 0xff445566
+        s.cycle()
+        assert s.title() == "first" && s.peers[0].focus == 3 && s.peers[1].focus == 0
+        s.paint(mut pixels)
+        assert pixels[0] == 0xff112233
+        s.set_visible(false)
+        assert !frame_visible(s.peers[0], 6) && s.peers[0].focus == 0
+        s.set_visible(true)
+        assert frame_visible(s.peers[0], 6) && s.peers[0].focus == 3
+        s.cycle()
+        assert s.title() == "second"
+    }
+}
+
+test "a late pointer binding receives an enter before any motion" {
+    provide { std.os.Libc, Linux } {
+        let c = test_data_peer()?
+        defer close_peer(move c)
+        let seq = 0u64
+        pointer(mut c, 5, 17, 4, 0, false, 10)
+        test_request(mut c, 3, 0, [6], mut seq)?
+        let b = c.io.tx.view_of()
+        let .Some(offset) = event_at(b, 6, 0)? else { fail bad("missing pointer enter") }
+        assert std.bytes.load_u32_le(b, offset) == c.enter_serial
+        assert std.bytes.load_u32_le(b, offset+4) == 5
+        assert std.bytes.load_u32_le(b, offset+8) == 17*256
+        assert std.bytes.load_u32_le(b, offset+12) == 4*256
+        assert event_at(b, 6, 5)?.is_some()
+    }
+}

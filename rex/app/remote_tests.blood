@@ -1,0 +1,583 @@
+namespace blood_rex
+
+priv fn remote_step(mut t: Transport, mut client: Client)
+    needs { std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env, pty.PtySys,
+        std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    t.step(mut client, std.perf.now_ns())?
+}
+
+priv fn wait_remote(mut t: Transport, mut client: Client, mark: str)
+    needs { std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env, pty.PtySys,
+        std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    let deadline = std.perf.now_ns() + 6_000_000_000
+    while std.perf.now_ns() < deadline {
+        remote_step(mut t, mut client)?
+        if mark.is_empty() && client.state.sidebar.preview.loaded { return }
+        if !mark.is_empty() {
+            for row in 0..client.rows() {
+                if client.line(row).contains(mark) { return }
+            }
+        }
+        t.wait(client, -1, false)
+    }
+    fail rex_error("Timed out waiting for Rex terminal output.")
+}
+
+test "an empty saved host can start its first session and return to the same local shell" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "new-remote")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/home.sock"
+        let peer = "$home/peer/peer.sock"
+        std.sys.Fs.make_dir_all("$home/peer")?
+        let local = test_server(home, socket)?
+        defer stop_test_server(move local)
+        let remote = test_server("$home/peer", peer)?
+        defer stop_test_server(move remote)
+        let owner = Transport.new(peer, "$home/peer")
+        defer Transport.close(move owner)
+        let link = Transport.new(socket, home)
+        defer Transport.close(move link)
+        let client = Client.new(120, 32, 8, 16)
+        link.attach(mut client, "here", .Create)?
+        wait_remote(mut link, mut client, "REX_READY>")?
+        let here = client.session()
+        let block = active_block(client.state)
+        let _ = rpc(mut link.links[0].control, "hosts.put",
+            "{\"host\":{\"label\":\"peer\",\"endpoints\":[\"unix://$home/missing\",\"unix://$peer\"]}}")?
+        toggle_sidebar(mut client.state)
+        remote_step(mut link, mut client)?
+        directory_focus(mut client.state.sidebar, "")
+        sidebar_key(mut client.state, terminal.KEY_END, 0, terminal.KEY_PRESS)
+        activate_sidebar(mut client.state, true)
+        assert client.state.sidebar.host == "peer"
+        client.key('n', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert !client.state.sidebar.connect && client.state.sidebar.target is .None
+        let until = std.perf.now_ns()+5_000_000_000
+        while client.state.sidebar.sessions.is_null() {
+            assert std.perf.now_ns() < until
+            remote_step(mut link, mut client)?
+            link.wait(client, -1, false)
+        }
+        assert owner.sessions()?.is_empty() && client.state.sidebar.entries[2].kind is .NewRemote
+        assert client.take_connection_event() == .Some(.Directory { sessions: 0 })
+        client.key(terminal.KEY_RIGHT, 0, terminal.KEY_PRESS, .None)
+        assert !client.state.sidebar.connect
+        // Losing the selected endpoint must not create a local shell, try a
+        // different address, or replay the keystrokes meant for the peer.
+        std.sys.Fs.rename(peer, "$peer.offline")?
+        client.key('n', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert client.state.sidebar.create_remote
+        client.paste("wrong destination")
+        remote_step(mut link, mut client)?
+        assert !client.state.sidebar.connect && !client.state.sidebar.create_remote
+        assert client.take_connection_event() == .Some(.CreateFailed) && client.take_connection_event().is_none()
+        assert client.session() == here && active_block(client.state) == block && link.sessions()?.len() == 1
+        assert !client.state.sidebar.message.is_empty() && !input_pending(client.state.views[client.state.active])
+        std.sys.Fs.rename("$peer.offline", peer)?
+        client.key('n', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert !client.state.sidebar.connect
+        client.key('r', 0, terminal.KEY_PRESS, .None)
+        let retry = std.perf.now_ns()+5_000_000_000
+        while client.state.sidebar.refresh || !client.state.sidebar.message.is_empty() {
+            assert std.perf.now_ns() < retry
+            remote_step(mut link, mut client)?
+            link.wait(client, -1, false)
+        }
+        assert owner.sessions()?.is_empty()
+        sidebar_mouse(mut client.state, terminal.MOUSE_PRESS, 0, 110, 6)
+        assert client.state.sidebar.connect && client.state.sidebar.create_remote
+        client.paste("touch unintended")
+        remote_step(mut link, mut client)?
+        wait_remote(mut link, mut client, "REX_READY>")?
+        assert client.label().contains("Live peer") && client.state.remote.address == "unix://$peer"
+        assert client.take_connection_event() == .Some(.Connected)
+        assert owner.sessions()?.len() == 1 && link.sessions()?.len() == 1
+        assert !input_pending(client.state.views[client.state.active])
+        client.paste("touch verified && echo PEER_$((2+3))")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        wait_remote(mut link, mut client, "PEER_5")?
+        assert std.sys.Fs.exists("$home/peer/verified")? && !std.sys.Fs.exists("$home/verified")?
+        assert !std.sys.Fs.exists("$home/peer/unintended")? && !std.sys.Fs.exists("$home/unintended")?
+        client.key('l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        remote_step(mut link, mut client)?
+        assert client.session() == here && active_block(client.state) == block
+        assert client.take_connection_event() == .Some(.Returned)
+        // Use the real Rex keymap for the Mac host chooser, including a
+        // nonempty host. The first Return browses and the second creates.
+        assert client.state.actions.keys.loaded
+        client.key('n', terminal.MOD_ALT | terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert client.search_focused() && client.state.sidebar.host_picker
+        client.paste("pee")
+        remote_step(mut link, mut client)?
+        assert client.state.sidebar.entries.len() == 2 && client.state.sidebar.entries[1].label == "peer"
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert client.state.sidebar.host == "peer" && !client.state.sidebar.connect
+        let picked = std.perf.now_ns()+5_000_000_000
+        while client.state.sidebar.sessions.is_null() {
+            assert std.perf.now_ns() < picked
+            remote_step(mut link, mut client)?
+            link.wait(client, -1, false)
+        }
+        assert client.state.sidebar.entries[client.state.sidebar.selected].kind is .NewRemote
+        assert owner.sessions()?.len() == 1
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut link, mut client)?
+        wait_remote(mut link, mut client, "REX_READY>")?
+        assert owner.sessions()?.len() == 2 && client.state.remote.host == "peer"
+        client.key('l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        remote_step(mut link, mut client)?
+        assert client.session() == here && active_block(client.state) == block
+    }
+}
+
+test "saved host preview requires a deliberate connect and returns to the original local block" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live } {
+        saved_host_probe("unix", "")?
+        // The optional loopback driver owns an isolated trust root and sshd.
+        // Ordinary tests never open a TCP listener or need credentials.
+        if std.sys.Env.var("BLOOD_REX_LOOPBACK") is .Some(root) {
+            assert root.starts_with("/tmp/.rxloop.blood-tmp-") && !root.contains("..")
+            for protocol in ["tls", "ssh"] {
+                saved_host_probe(protocol, root)?
+                std.sys.write_text("$root/$protocol.ok", "verified")?
+            }
+        }
+    }
+}
+
+test "a pane removed between view and resize recovers without redirecting input or losing a pause on another disconnect" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "resize-race")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/test.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(120, 36, 10, 18)
+        t.attach(mut client, "Resize", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let original = active_block(client.state)
+        assert local_command(mut client.state, "pane.split.right", "")
+        remote_step(mut t, mut client)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let gone = active_block(client.state)
+        assert gone != original
+        let peer = connect_control(socket)?
+        defer close_control(move peer)
+        let screen = Workspace {}
+        let _ = attach_rex(mut peer, mut screen, RexOptions { exact: true, selection: client.session() })?
+        let _ = layout_rpc(mut peer, "block.close", "\"block_id\":${quoted(gone)}")?
+        // Suppress the invalidation at this boundary to model the close
+        // reaching Rex just after the last view check on the client.
+        let _ = rex_sessions(mut t.links[0].control)?
+        t.links[0].control.changed = false
+        client.resize(102, 28)
+        client.paste("touch never")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline && !client.done()
+        t.step(mut client, std.perf.now_ns()+1_000_000_000)?
+        assert !client.state.remote.offline && client.state.remote.paused && active_block(client.state) == original
+        std.os.Libc.shutdown(rex_fd(t.links[0].control.socket), 2)?
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline
+        t.step(mut client, std.perf.now_ns()+1_000_000_000)?
+        assert !client.state.remote.offline && client.state.remote.paused && !client.done()
+        client.paste("touch paused")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        client.paste("echo RESUME_$((2+3))")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        wait_remote(mut t, mut client, "RESUME_5")?
+        assert !std.sys.Fs.exists("$home/never")? && !std.sys.Fs.exists("$home/paused")?
+    }
+}
+
+priv fn saved_host_probe(protocol: str, root: str)
+    needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random, pty.PtySys, std.sys.Clock, std.sys.Dns }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, RexError }
+{
+    provide { std.sys.TlsRoots.Test } {
+        let dir = std.test.TempDir.new_in("/tmp", "remote")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/home.sock"
+        let peer = "$home/peer/peer.sock"
+        let address = if protocol == "unix" { "unix://$peer" } else {
+            let raw = std.sys.Fs.read_text("$root/$protocol.port")?
+            let port = std.num.parse_u64(raw.trim()) ?? 0
+            assert port > 1024 && port <= 65535
+            if protocol == "tls" {
+                let pem = std.sys.Fs.read("$root/ca.crt")?
+                std.sys.TlsRoots.Test.set_pem(pem.view_of())
+                std.sys.write_text("$root/peer", peer)?
+                "https://127.0.0.1:$port"
+            } else {
+                std.sys.write_text("$root/ssh.peer", peer)?
+                "ssh://127.0.0.1:$port$peer"
+            }
+        }
+        std.sys.Fs.make_dir_all("$home/peer")?
+        let local = test_server(home, socket)?
+        defer stop_test_server(move local)
+        let remote = test_server("$home/peer", peer)?
+        defer stop_test_server(move remote)
+        let owner = Transport.new(peer, "$home/peer")
+        defer Transport.close(move owner)
+        let shell = Client.new(120, 32, 8, 16)
+        owner.attach(mut shell, "work", .Create)?
+        wait_remote(mut owner, mut shell, "REX_READY>")?
+        let there = shell.session()
+        let their_block = active_block(shell.state)
+        let _ = rpc(mut owner.links[0].control, "hosts.put",
+            "{\"host\":{\"label\":\"nested\",\"endpoints\":[\"unix://$home/missing\"]}}")?
+        let link = Transport.new(socket, home)
+        defer Transport.close(move link)
+        let client = Client.new(120, 32, 8, 16)
+        link.attach(mut client, "work", .Create)?
+        wait_remote(mut link, mut client, "REX_READY>")?
+        client.state.local_images = .Some(ui.terminal.KittyTransferLimits.none())
+        let here = client.session()
+        let our_block = active_block(client.state)
+        let _ = rpc(mut link.links[0].control, "hosts.put",
+            "{\"host\":{\"label\":\"peer\",\"endpoints\":[\"unix://$home/missing\",\"$address\"]}}")?
+        toggle_sidebar(mut client.state)
+        remote_step(mut link, mut client)?
+        let panel = client.state.sidebar
+        for i in 0..panel.entries.len() {
+            if panel.entries[i].kind is .Host { client.state.sidebar.selected = i; break }
+        }
+        activate_sidebar(mut client.state, true)
+        assert client.state.sidebar.host == "peer"
+        let deadline = std.perf.now_ns() + 5_000_000_000
+        while client.state.sidebar.sessions.is_null() {
+            assert std.perf.now_ns() < deadline
+            remote_step(mut link, mut client)?
+            link.wait(client, -1, false)
+        }
+        activate_sidebar(mut client.state, true)
+        wait_remote(mut link, mut client, "")?
+        assert client.session() == here && client.previewing_remote()
+        assert client.state.sidebar.endpoints[0] == address
+        client.paste("touch forbidden")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert !input_pending(client.state.views[client.state.active])
+        // A target vanishing between preview and connect cannot redirect
+        // input to its namesake or detach the original shell.
+        client.state.sidebar.preview.session = "session:gone"
+        client.key('i', 0, terminal.KEY_PRESS, .None)
+        client.paste("touch uncertain")
+        remote_step(mut link, mut client)?
+        assert client.session() == here && client.previewing_remote()
+        assert active_block(client.state) == our_block
+        client.state.sidebar.preview.session = there.clone()
+        client.state.sidebar.message = ""
+        client.mouse(terminal.MOUSE_PRESS, 0, 115*8, 31*16, 0)
+        assert client.state.sidebar.connect
+        remote_step(mut link, mut client)?
+        assert client.session() == there && active_block(client.state) == their_block
+        assert !client.previewing_remote() && client.label().contains("Live peer")
+        assert client.state.remote.address == address
+        assert client.state.local_images is .None && client.state.sidebar.live_host == "peer"
+        for entry in client.state.sidebar.entries { assert !(entry.kind is .Host) }
+        if protocol == "tls" {
+            assert !link.links[0].control.socket.secure.is_empty() && !link.links[0].streams[0].socket.secure.is_empty()
+            // Keep the verified loopback address and CA but ask for a name
+            // outside the leaf certificate. There must be no cleartext retry.
+            let wrong = link.links[0].control.path.clone()
+            wrong.server_name = "mismatch.invalid"
+            let refused = try {
+                let s = open_socket(wrong, false)?
+                close_socket(move s)
+                false
+            } catch { RexError { .. } => true }
+            assert refused
+        }
+        if protocol == "ssh" {
+            assert link.links[0].control.tunnel is .Some(_)
+            assert link.links[0].control.path.socket.starts_with("$root/rex/ssh/")
+        }
+        client.key('r', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert client.renaming()
+        client.paste("peer-only")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut link, mut client)?
+        assert owner.sessions()?[0].label == "peer-only" && link.sessions()?[0].label == "work"
+        client.paste("echo remote > target")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut link, mut client)?
+        new_sidebar_session(mut client.state, true)
+        remote_step(mut link, mut client)?
+        assert client.session() != there && link.sessions()?.len() == 1 && owner.sessions()?.len() == 2
+        client.state.sidebar.target = .Some(there.clone())
+        client.state.sidebar.keep_open = true
+        remote_step(mut link, mut client)?
+        assert client.session() == there && client.state.remote.host == "peer"
+        let prior = link.links[0].control.client_id.clone()
+        std.os.Libc.shutdown(rex_fd(link.links[0].control.socket), 2)?
+        remote_step(mut link, mut client)?
+        assert client.state.remote.offline && link.links[0].streams.is_empty()
+        link.step(mut client, std.perf.now_ns() + 1_000_000_000)?
+        assert !client.state.remote.offline && client.session() == there && active_block(client.state) == their_block
+        assert client.state.remote.address == address && link.links[0].control.client_id == prior
+        if client.state.remote.paused { client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None) }
+        let bytes = Vec.new<u8>()
+        for i in 0..131117u64 { bytes.push((i & 255).to_u8()) }
+        std.sys.Fs.write("$home/peer/source.bin", bytes)?
+        files_action(mut client.state, "download", "$home/peer/source.bin", "$home/copy.bin")
+        finish_file_test(mut client.state, mut link.links[0].control)?
+        assert std.sys.Fs.read("$home/copy.bin")? == bytes
+        files_action(mut client.state, "upload", "$home/copy.bin", "")
+        finish_file_test(mut client.state, mut link.links[0].control)?
+        assert client.state.notice == "Uploaded 131117 bytes"
+        assert file_test_copies("$home/peer", "copy.bin", bytes.view_of())? == 1
+        assert file_test_copies(home, "copy.bin", bytes.view_of())? == 0
+        if protocol == "unix" {
+            // The original local ID no longer resolves. A previously queued
+            // Enter must not count as permission to resume the remote shell.
+            client.state.remote.home_session = there.clone()
+            client.state.sidebar.target = .Some(there.clone())
+            client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert has_deferred(client.state.sidebar.after_selection)
+            client.key('l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+            remote_step(mut link, mut client)?
+            assert client.session() == there && client.state.remote.paused && !client.state.remote.offline
+            assert client.window_caption().contains("peer") && client.window_caption().contains("Enter")
+            assert client.state.sidebar.target is .None && !has_deferred(client.state.sidebar.after_selection)
+            client.paste("touch forbidden")
+            client.key('x', 0, terminal.KEY_PRESS, .None)
+            assert !input_pending(client.state.views[client.state.active])
+            client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert !client.state.remote.paused && !input_pending(client.state.views[client.state.active])
+
+            // A failed local return and a successful remote reconnect can
+            // happen in the same turn. Keep the pause across that swap.
+            std.os.Libc.shutdown(rex_fd(link.links[0].control.socket), 2)?
+            remote_step(mut link, mut client)?
+            assert client.state.remote.offline
+            client.key('l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+            link.step(mut client, std.perf.now_ns() + 1_000_000_000)?
+            assert !client.state.remote.offline && client.state.remote.paused && client.session() == there
+            assert client.window_caption().contains("peer") && client.window_caption().contains("Local session unavailable")
+            client.paste("touch forbidden")
+            assert !input_pending(client.state.views[client.state.active]) && client.state.local_images is .None
+            // Retry the local shortcut directly, without unpausing the remote.
+            client.state.remote.home_session = here.clone()
+        }
+        client.key('l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        remote_step(mut link, mut client)?
+        assert client.session() == here && active_block(client.state) == our_block && !remote_blocked(client.state)
+        assert client.state.remote.host.is_empty() && link.links[0].control.path.socket == socket
+        assert client.state.local_images is .Some(_) && link.links[0].control.tunnel is .None
+        client.paste("echo local > target")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut link, mut client)?
+        let limit = std.perf.now_ns() + 3_000_000_000
+        while !std.sys.Fs.exists("$home/target")? || !std.sys.Fs.exists("$home/peer/target")? {
+            assert std.perf.now_ns() < limit
+            let _ = std.sys.SleepSys.usleep(10_000)
+        }
+        assert std.sys.Fs.read_text("$home/target")? == "local\n"
+        assert std.sys.Fs.read_text("$home/peer/target")? == "remote\n"
+        assert !std.sys.Fs.exists("$home/peer/forbidden")? && !std.sys.Fs.exists("$home/uncertain")?
+    }
+}
+
+test "a dropped control connection restores matching IDs and never replays unacknowledged input" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "drop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(110, 30, 8, 16)
+        t.attach(mut client, "pinned", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let session = client.session()
+        let block = active_block(client.state)
+        let prior = t.links[0].control.client_id.clone()
+        client.paste("touch never")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        std.os.Libc.shutdown(rex_fd(t.links[0].control.socket), 2)?
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline && t.links[0].streams.is_empty()
+        client.paste("touch offline")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert !input_pending(client.state.views[client.state.active])
+        t.step(mut client, std.perf.now_ns() + 1_000_000_000)?
+        assert !client.state.remote.offline && client.state.remote.paused
+        assert client.session() == session && active_block(client.state) == block
+        assert !prior.is_empty() && prior == t.links[0].control.client_id
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        client.paste("echo sent > fresh")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        let until = std.perf.now_ns() + 3_000_000_000
+        while !std.sys.Fs.exists("$home/fresh")? {
+            assert std.perf.now_ns() < until
+            let _ = std.sys.SleepSys.usleep(10_000)
+        }
+        assert !std.sys.Fs.exists("$home/never")? && !std.sys.Fs.exists("$home/offline")?
+        // A regular WebSocket close is not proof that the program exited.
+        // The control plane still has this exact block in the layout.
+        t.links[0].streams[0].socket.rx.push_bytes(b"\x88\x02\x03\xe8")
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline && !client.done()
+        t.step(mut client, std.perf.now_ns() + 1_000_000_000)?
+        assert !client.state.remote.offline && client.session() == session && active_block(client.state) == block
+        // In the text client a failed switch consumes both the target and
+        // its typeahead without opening a replacement search panel. The
+        // failed control must still leave the old terminal paused.
+        client.state.embedded = false
+        client.state.sidebar.target = .Some("session:missing")
+        client.paste("touch switched")
+        assert has_deferred(client.state.sidebar.after_selection)
+        t.links[0].control.disconnected = true
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline && client.state.remote.paused
+        assert client.state.sidebar.target is .None && !has_deferred(client.state.sidebar.after_selection)
+        t.step(mut client, std.perf.now_ns() + 1_000_000_000)?
+        assert !client.state.remote.offline && client.state.remote.paused && client.session() == session
+        assert active_block(client.state) == block && !input_pending(client.state.views[client.state.active])
+        assert !std.sys.Fs.exists("$home/switched")?
+    }
+}
+
+test "a saved network endpoint rejects ambiguous and malformed addresses before connecting" {
+    assert endpoint_choices("host.example.ts.net") == ["https://host.example.ts.net", "https://host.example.ts.net:7297"]
+    assert endpoint_choices("host:7443") == ["https://host:7443"]
+    assert endpoint_choices("[::1]") == ["https://[::1]", "https://[::1]:7297"]
+    assert endpoint_choices("https://host") == ["https://host"]
+    assert endpoint_choices("http://host:7297") == ["http://host:7297"]
+    assert endpoint_choices("host/unknown").is_empty()
+    provide { std.os.Libc, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        for address in ["", "file:///tmp/invalid", "https://local/#fragment", "https://local/api/control",
+            "http://localhost:0", "http://localhost\r\nX-Fake: danger", "https://user:pass@localhost"] {
+            let failed = try {
+                let c = endpoint_control(address)?
+                close_control(move c)
+                false
+            } catch { RexError { .. } => true }
+            assert failed
+        }
+    }
+}
+
+test "recovery follows ownership and a removed pane without directing a key to the surviving shell" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "recovery")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(100, 28, 8, 16)
+        t.attach(mut client, "layout", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let session = client.session()
+        let block = active_block(client.state)
+        let observer = connect_app(socket)?
+        defer close_control(move observer)
+        let sid = quoted(session)
+        let bid = quoted(block)
+        let _ = rpc(mut observer, "session.attach", "{\"session_id\":$sid}")?
+        let layout = shell_layout(client.state, home)
+        let split = rpc(mut observer, "session.new_split",
+            "{\"session_id\":$sid,\"anchor_id\":$bid,\"direction\":\"horizontal\",\"side\":\"after\",\"layout\":$layout}")?
+        let second = field(split, "block_ids").at(0)?
+        let survivor = second.as_str() ?? ""
+        assert !survivor.is_empty()
+        let until = std.perf.now_ns() + 3_000_000_000
+        while t.links[0].streams.len() < 2 {
+            assert std.perf.now_ns() < until
+            remote_step(mut t, mut client)?
+            t.wait(client, -1, false)
+        }
+        assert active_block(client.state) == block
+        std.os.Libc.shutdown(rex_fd(t.links[0].streams[0].socket), 2)?
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline
+        let _ = rpc(mut observer, "block.close", "{\"session_id\":$sid,\"block_id\":$bid}")?
+        let _ = rpc(mut observer, "session.own_block", "{\"session_id\":$sid,\"mode\":\"take\"}")?
+        t.step(mut client, std.perf.now_ns() + 1_000_000_000)?
+        assert !client.state.remote.offline && client.state.remote.paused
+        assert client.session() == session && active_block(client.state) == survivor
+        assert t.links[0].streams.len() == 1 && client.state.views.len() == 1
+        client.paste("do not send")
+        client.key('x', 0, terminal.KEY_PRESS, .None)
+        assert !input_pending(client.state.views[client.state.active])
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert !client.state.remote.paused
+        let result = rpc(mut observer, "session.own_block", "{\"session_id\":$sid,\"mode\":\"request\"}")?
+        let row = field(result, "blocks").at(0)?
+        assert text_field(row, "owner") == observer.client_id
+    }
+}
+
+test "server restart restores the exact session and a replacement with the same name stays separate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "restart")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(100, 28, 8, 16)
+        {
+            let first = test_server(home, socket, true)?
+            defer stop_test_server(move first)
+            t.attach(mut client, "unchanged", .Create)?
+            wait_remote(mut t, mut client, "REX_READY>")?
+        }
+        let sid = client.session()
+        let bid = active_block(client.state)
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline && !client.done()
+        {
+            let restored = test_server(home, socket, true)?
+            defer stop_test_server(move restored)
+            t.step(mut client, std.perf.now_ns() + 1_000_000_000)?
+            assert !client.state.remote.offline && t.links[0].streams.len() == 1
+            assert client.session() == sid && active_block(client.state) == bid
+        }
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline
+        let fresh = test_server(home, socket)?
+        defer stop_test_server(move fresh)
+        let other = Transport.new(socket, home)
+        defer Transport.close(move other)
+        let duplicate = Client.new(100, 28, 8, 16)
+        other.attach(mut duplicate, "unchanged", .Create)?
+        assert duplicate.session() != sid
+        for n in 1..=6u64 {
+            t.step(mut client, std.perf.now_ns() + n*10_000_000_000)?
+        }
+        assert client.state.remote.offline && client.state.remote.retry_at == std.u64.MAX
+        assert client.session() == sid && t.links[0].streams.is_empty() && other.sessions()?.len() == 1
+        client.key('r', 0, terminal.KEY_PRESS, .None)
+        assert client.state.remote.attempts == 0 && client.state.remote.retry_at == 0
+        remote_step(mut t, mut client)?
+        assert client.state.remote.offline && client.state.remote.attempts == 1 && other.sessions()?.len() == 1
+        client.paste("do not send")
+        assert !input_pending(client.state.views[client.state.active])
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert client.done()
+    }
+}

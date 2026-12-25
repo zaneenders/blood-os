@@ -1,0 +1,109 @@
+/// Spaces are created on first use. Each keeps its own Rex attachment and
+/// private display, so a slow-starting app stays on the space that opened it.
+namespace desktop
+
+priv struct Space {
+    priv desktop: Workspace, priv transport: blood_rex.Transport, priv host: WayHost,
+}
+
+priv fn close_spaces(move spaces: Vec<Space>)
+    needs { wayland.Linux, std.os.Libc, std.sys.Process, std.sys.Random, pty.PtySys }
+{
+    for entry in move spaces {
+        let Space { host, transport, .. } = move entry
+        close_way(move host)
+        blood_rex.Transport.close(move transport)
+    }
+}
+
+priv fn space_key(code: u32, mods: u8) -> bool {
+    (mods == terminal.MOD_SUPER || mods == 32) && code >= '1' && code <= '9'
+}
+
+priv fn request_space(mut w: Workspace, n: u64) {
+    if n == w.space || n < 1 || n > 9 || w.way.dedicated { return }
+    reset_pointer(mut w)
+    if w.way.shown { w.way.events.push(.ReleaseKeys) }
+    w.next_space = n
+}
+
+priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.Transport, mut h: WayHost,
+    mode: WayMode, now: u64)
+    needs { wayland.Linux, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock,
+        std.sys.Dns, std.sys.TlsRoots, pty.PtySys, linuxvt.Console, linuxvt.Fonts, std.Unsafe, std.mem.Arena, std.sys.Fs }
+{
+    let number = std.mem.replace(mut w.next_space, 0u64)
+    if number != 0 {
+        // Publish the outgoing selection before the new space can receive
+        // a paste queued in the same input batch.
+        publish_copy(mut w.status.clip, mut w.client)
+        let index = for i in 0..spaces.len() { if spaces[i].desktop.space == number { break i } } else { spaces.len() }
+        if index == spaces.len() {
+            let next = layout(w.width, w.height, w.cell_width, w.cell_height, w.rex)
+            next.space = number
+            next.native_desktop = w.native_desktop
+            next.diagnostics.enabled = w.diagnostics.enabled
+            next.diagnostics.source = w.diagnostics.source
+            next.home = true
+            load_interface_font(mut next.client)
+            if w.rex { toggle_size(mut next) }
+            let host = start_way(mut next, mode) ?? empty_way()
+            let transport = blood_rex.Transport.new("", "")
+            if !host.servers.is_empty() {
+                transport.wayland_display(host.path, host.xkb)
+                next.way.enabled = true
+            }
+            transport.local_clipboard(w.status.clip.path)
+            spaces.push_linear(Space { desktop: move next, transport: move transport, host: move host })
+        }
+        let focused = w.way.focused
+        if !w.home && !w.way.shown { w.client.focus(false) }
+        w.way.focused = false
+        let pending = std.mem.replace(mut w.after_space, WaitingInput {})
+        // Recording, the pointer and system status belong to the display.
+        std.mem.swap(mut spaces[index].desktop, mut w)
+        std.mem.swap(mut spaces[index].transport, mut t)
+        std.mem.swap(mut spaces[index].host, mut h)
+        std.mem.swap(mut spaces[index].desktop.capture, mut w.capture)
+        std.mem.swap(mut spaces[index].desktop.elapsed, mut w.elapsed)
+        std.mem.swap(mut spaces[index].desktop.status, mut w.status)
+        // The processing stages include background spaces. Keep their timing
+        // history on the display while individual client events stay local.
+        std.mem.swap(mut spaces[index].desktop.diagnostics.frames, mut w.diagnostics.frames)
+        std.mem.swap(mut spaces[index].desktop.desktop_press, mut w.desktop_press)
+        w.px = spaces[index].desktop.px
+        w.py = spaces[index].desktop.py
+        w.way.focused = focused
+        w.client.receive_copy(w.status.clip.revision, w.status.clip.text)
+        w.redraw = true
+        w.pointer_dirty = true
+        if !w.home && !w.way.shown { w.client.focus(focused) }
+        if pending.overflow { capture_notice(mut w, "Input too long. Batch cancelled.") }
+        for event in pending.events {
+            match event {
+                .Key { code, mods, kind, shifted, origin } => handle_key(mut w, code, mods, kind, shifted, origin),
+                .Paste(text) => desktop_paste(mut w, text),
+            }
+        }
+    }
+    for i in 0..spaces.len() {
+        let entry = spaces.swap_remove(i) ?? break
+        let Space { desktop, transport, host } = move entry
+        if transport.active() {
+            desktop_turn(mut desktop, mut transport, now)
+            // An explicit scrollback or program copy can finish after
+            // switching spaces. Consume it once, at completion.
+            publish_copy(mut w.status.clip, mut desktop.client)
+        }
+        way_turn(mut host, mut desktop, now)
+        share_selection(mut w.status.clip, mut host, desktop.space, now)
+        let occupied = transport.active() || desktop.way.front != 0 || desktop.way.opening
+        if w.occupied[desktop.space-1] != occupied {
+            w.occupied[desktop.space-1] = occupied
+            w.redraw = true
+        }
+        spaces.push_linear(Space { desktop: move desktop, transport: move transport, host: move host })
+        let last = spaces.len()-1
+        if i != last { spaces.swap(i, last) }
+    }
+}

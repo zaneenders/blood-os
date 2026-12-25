@@ -1,0 +1,114 @@
+/// Render the sidebar in a host terminal or a narrow desktop window.
+namespace blood_rex
+
+@derive(Copy)
+priv enum PanelInk { Title, Section, Text, Current, Selected, Muted }
+
+priv fn panel_color(ink: PanelInk, basic: bool) -> str {
+    if basic {
+        return match ink {
+            .Selected => "\x1b[0;30;47m",
+            .Title | .Current => "\x1b[0;1;37;40m",
+            .Section => "\x1b[0;36;40m",
+            .Text | .Muted => "\x1b[0;37;40m",
+        }
+    }
+    match ink {
+        .Title => "\x1b[0;1;38;2;14;35;36;48;2;115;225;197m",
+        .Section => "\x1b[0;1;38;2;144;176;213;48;2;30;43;59m",
+        .Text => "\x1b[0;38;2;224;232;242;48;2;22;31;44m",
+        .Current => "\x1b[0;1;38;2;115;225;197;48;2;22;31;44m",
+        .Selected => "\x1b[0;1;38;2;239;255;252;48;2;37;91;88m",
+        .Muted => "\x1b[0;38;2;156;175;198;48;2;22;31;44m",
+    }
+}
+
+priv fn panel_line(mut out: std.bytes.Bytes, width: u64, left: str, right: str) {
+    // A session name or palette query can include wide glyphs. Size the
+    // labels in cells and never cut through a UTF-8 character or cluster.
+    let detail = action_label(right)
+    let size = std.text.str_width(detail)
+    let tail = if size > 0 && size + 7 <= width { size + 2 } else { 0u64 }
+    let room = width - tail
+    let label = action_label(left)
+    if label.len() > room && room > 4 && label.len() == std.text.char_count(label) {
+        out.push_str_range(label, 0, room - 3)
+        out.push_str("...")
+    } else {
+        let fit = ui.tokens.fit(label, room, .Right)
+        out.push_str(fit)
+        for col in std.text.str_width(fit)..room { out.push_byte(' ') }
+    }
+    if tail != 0 { out.push_byte(' '); out.push_str(detail); out.push_byte(' ') }
+}
+
+priv fn draw_sidebar(mut out: std.bytes.Bytes, w: Workspace, left: u64) {
+    let basic = w.console
+    let width = sidebar_cols(w)
+    let height = content_rows(w)
+    let rows = sidebar_rows(w)
+    let top = if height >= 2 { 1u64 } else { 0u64 }
+    let first = sidebar_first(w)
+    let remote = !w.sidebar.host.is_empty()
+    let title = if remote { w.sidebar.host.clone() } else if !w.remote.host.is_empty() { "Live ${w.remote.host}" } else { "Local" }
+    let more = first > 0 || w.sidebar.entries.len() > rows
+    for row in 0..height {
+        position(mut out, row, left)
+        let ink = PanelInk.Muted
+        let text: str = ""
+        let detail: str = ""
+        if row < top {
+            ink = .Title
+            text = " REX   $title"
+            if more {
+                let num = w.sidebar.selected + 1
+                let count = w.sidebar.entries.len()
+                detail = "$num/$count"
+            }
+        } else if row < top + rows {
+            let index = first + row - top
+            if index < w.sidebar.entries.len() {
+                let item = w.sidebar.entries[index]
+                let label = item.label
+                let selected = index == w.sidebar.selected && selectable(item)
+                ink = if selected { .Selected } else if item.kind is .Heading { .Section }
+                    else if item.kind is .Note { .Muted } else if item.current { .Current } else { .Text }
+                text = if item.kind is .Heading { " $label" }
+                    else if selected { " > $label" } else { "   $label" }
+                detail = if item.kind is .Remote && item.id == w.sidebar.preview.session { "Viewing" }
+                    else { item.detail.clone() }
+                if item.activity != .None {
+                    let status = activity_text(item.activity, item.caption.codex)
+                    if detail.is_empty() { detail = status.clone() }
+                    else if std.text.str_width(status) + std.text.str_width(detail) + 10 <= width {
+                        detail = "$status  $detail"
+                    } else { detail = "${activity_mark(item.activity)} $detail" }
+                }
+            } else if index == 0 { text = "   Loading..." }
+        } else if row + 1 == height {
+            text = if remote { " Esc Back" } else if !w.remote.host.is_empty() { " L Local  N New" } else { " Esc Close  N New" }
+            detail = if remote && w.sidebar.preview.screen.viewport_offset() != 0 { "R Go live" } else { "R Refresh" }
+        } else if !w.sidebar.message.is_empty() {
+            let message = w.sidebar.message
+            text = " $message"
+        } else {
+            text = " Up/Down"
+            if remote && w.sidebar.selected < w.sidebar.entries.len() && w.sidebar.entries[w.sidebar.selected].kind is .NewRemote {
+                text = " Enter New session"
+            } else if remote {
+                text = if w.sidebar.preview.screen.viewport_offset() != 0 { " Paused" }
+                    else if w.sidebar.preview.loaded && width >= 27 { " Live  I Connect" }
+                    else if w.sidebar.preview.loaded { " I Connect" } else { " Enter Preview" }
+                detail = "Read only"
+            }
+            else if w.sidebar.selected < w.sidebar.entries.len() && w.sidebar.entries[w.sidebar.selected].kind is .Host {
+                detail = "Enter Browse"
+            } else if w.sidebar.selected < w.sidebar.entries.len() && w.sidebar.entries[w.sidebar.selected].kind is .AddHost {
+                detail = "Enter Add"
+            } else { detail = "Enter Switch" }
+        }
+        out.push_str(panel_color(ink, basic))
+        panel_line(mut out, width, text, detail)
+    }
+    out.push_str("\x1b[0m")
+}

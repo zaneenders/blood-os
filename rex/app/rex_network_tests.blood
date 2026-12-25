@@ -1,0 +1,137 @@
+namespace blood_rex
+
+priv fn fill_outbound(fd: std.os.Fd) -> u64 needs { std.os.Libc } fails { RexError } {
+    let buffer = [0u8; 16384]
+    let total = 0u64
+    while total < 16_777_216 {
+        let sent = write_socket(fd, buffer, 0)?
+        if sent == 0 { return total }
+        total += sent
+    }
+    fail rex_error("Unable to fill the test socket.")
+}
+
+test "a blocked pong yields immediately and is flushed exactly once before a new frame" {
+    provide { std.os.Libc, std.sys.Random.Fixed } {
+        for next_write in [false, true] {
+            let (fd, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            let s = RexSocket { fd: move fd, binary: false }
+            defer close_socket(move s)
+            let expected = fill_outbound(s.fd)?
+            s.rx.push_bytes(http.ws_encode_frame(true, 9, b"ping", .None).view_of())
+            s.rx.push_bytes(http.ws_encode_frame(true, 1, b"ok", .None).view_of())
+            let start = std.perf.now_ns()
+            assert read_message(mut s, 0)? is .None && rex_events(s) == std.os.POLLOUT
+            let expires = s.reply_deadline
+            assert read_message(mut s, 0)? is .None && expires != 0 && expires == s.reply_deadline
+            assert std.perf.now_ns() - start < 500_000_000
+            let output = std.bytes.Bytes.new()
+            while output.len() < expected { assert read_wire(peer.borrow().raw_fd(), mut output, 0)? }
+            assert output.len() == expected
+            output.clear()
+            if next_write { send_frame(mut s, 1, b"next")? }
+            let data = read_message(mut s, 0)? ?? []
+            assert std.bytes.eq(data.view_of(), b"ok") && rex_events(s) == std.os.POLLIN && s.reply_deadline == 0
+            while read_wire(peer.borrow().raw_fd(), mut output, 0)? { }
+            let .Frame { frame, consumed } = http.ws_decode_frame(output.view_of(), 128) else { assert false; return }
+            assert frame.masked && frame.opcode == 10 && std.bytes.eq(frame.payload.view_of(), b"ping")
+            output.consume(consumed)
+            if next_write {
+                let .Frame { frame: next, consumed: n } = http.ws_decode_frame(output.view_of(), 128) else { assert false; return }
+                assert next.opcode == 1 && std.bytes.eq(next.payload.view_of(), b"next")
+                output.consume(n)
+            }
+            assert output.is_empty()
+        }
+    }
+}
+
+test "a full socket preserves the peer close code and bounds a stalled ping" {
+    provide { std.os.Libc, std.sys.Random.Fixed } {
+        for close in [true, false] {
+            let (fd, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            let s = RexSocket { fd: move fd, binary: true, send_close: true }
+            defer close_socket(move s)
+            let _ = fill_outbound(s.fd)?
+            let opcode = if close { 8u8 } else { 9u8 }
+            s.rx.push_bytes(http.ws_encode_frame(true, opcode, b"\x03\xe8", .None).view_of())
+            let start = std.perf.now_ns()
+            if close {
+                assert (try read_message(mut s, start + REX_WAIT_NS)) is .Err(RexError { closed: true, close_code: 1000, .. })
+                assert !s.send_close
+            } else {
+                assert read_message(mut s, 0)? is .None
+                s.reply_deadline = start
+                assert (try read_message(mut s, 0)) is .Err(RexError { closed: false, .. })
+            }
+            assert std.perf.now_ns() - start < 500_000_000
+        }
+    }
+}
+
+test "expired wire deadlines reject ready descriptors and an idle turn yields under control traffic" {
+    provide { std.os.Libc, std.sys.Random.Fixed } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let s = RexSocket { fd: move fd, binary: false }
+        defer close_socket(move s)
+        let expired = std.perf.now_ns()
+        assert (try write_socket(s.fd, b"late", expired)) is .Err(_)
+        assert write_socket(peer, b"ready", 0)? == 5
+        let bytes = std.bytes.Bytes.new()
+        assert (try read_wire(rex_fd(s), mut bytes, expired)) is .Err(_)
+        assert read_wire(rex_fd(s), mut bytes, 0)? && std.bytes.eq(bytes.view_of(), b"ready")
+        for _ in 0..100u64 { s.rx.push_bytes(http.ws_encode_frame(true, 10, b"", .None).view_of()) }
+        s.rx.push_bytes(http.ws_encode_frame(true, 1, b"end", .None).view_of())
+        assert read_message(mut s, 0)? is .None
+        let message = read_message(mut s, 0)? ?? []
+        assert std.bytes.eq(message.view_of(), b"end")
+    }
+}
+
+priv layer RefusedRexNonce: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+test "failed Rex upgrades and a full Unix listen queue release descriptors without blocking" {
+    provide { std.sys.SystemFs, std.os.Libc, RefusedRexNonce } {
+        let dir = std.test.TempDir.new_in("/tmp", "rex-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("server.sock")?
+        let listener = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        std.os.fcntl_nonblocking(listener.borrow().raw_fd(), true)?
+        let count = std.sys.Fs.list("/proc/self/fd")?.len()
+        for _ in 0..16u64 {
+            let failed = try {
+                let s = open_socket(RexEndpoint { socket: path.clone() }, false)?
+                close_socket(move s)
+                false
+            } catch { RexError { .. } => true }
+            assert failed
+            let accepted = std.os.unix_accept(listener)?
+            defer std.os.close_quiet(move accepted)
+            std.os.fcntl_nonblocking(accepted.borrow().raw_fd(), true)?
+            let one = [0u8; 1]
+            assert std.os.Libc.read(accepted.borrow().raw_fd(), mut one)? == 0
+        }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == count
+        let first = unix_rex_socket(path)?
+        defer std.os.close_quiet(move first)
+        let second = unix_rex_socket(path)?
+        defer std.os.close_quiet(move second)
+        let start = std.perf.now_ns()
+        for _ in 0..16u64 {
+            let full = try {
+                let fd = unix_rex_socket(path)?
+                std.os.close_quiet(move fd)
+                false
+            } catch { RexError { .. } => true }
+            assert full
+        }
+        assert std.perf.now_ns() - start < 500_000_000
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == count + 2
+    }
+}

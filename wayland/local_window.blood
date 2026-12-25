@@ -1,0 +1,216 @@
+/// The desktop's own client has a private socket pair. It shares the server's
+/// event loop, registry, xdg-shell and wl_shm paths with external applications.
+/// Only the server end of this pair can be classified as a local window.
+namespace wayland
+
+priv struct LocalWindow {
+    priv first: u64 = 0, priv end: u64 = 0,
+    priv io: Stream = Stream { fd: -1 },
+    priv file: i32 = -1, priv width: u32 = 0, priv height: u32 = 0,
+    priv ready: bool = false, priv released: bool = false,
+}
+
+priv fn close_local(move window: LocalWindow) needs { std.os.Libc } {
+    drop_fd(window.file)
+    close_stream(move window.io)
+}
+
+priv fn local_bind(mut io: Stream, name: u32, interface: str, version: u32, id: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(name)
+    put_text(mut b, interface)
+    put_words(mut b, [version, id])
+    packet(mut io, 2, 0, b)
+}
+
+priv fn connect_local(mut s: Server, title: str, app: str) needs { Linux, std.os.Libc } fails { std.os.Errno } {
+    let ends: [i32; 2] = [-1i32; 2]
+    // AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    let _ = Linux.pair(1, 0x80801, 0, mut ends)?
+    let c = peer(ends[0], s.width, s.height, s.key_size)
+    c.local_window = true
+    s.peers.push(move c)
+    let io = Stream { fd: ends[1] }
+    event(mut io, 1, 1, [2])
+    // Both ends use the fixed globals of this server.
+    local_bind(mut io, 1, "wl_compositor", 4, 3)
+    local_bind(mut io, 2, "wl_shm", 1, 4)
+    local_bind(mut io, 5, "xdg_wm_base", 6, 5)
+    event(mut io, 3, 0, [6])
+    event(mut io, 5, 2, [7,6])
+    event(mut io, 7, 1, [8])
+    for (op, text) in [(2u32, title.clone()), (3u32, app.clone())] {
+        let value = std.bytes.Bytes.new()
+        put_text(mut value, text)
+        packet(mut io, 8, op, value)
+    }
+    event(mut io, 6, 6, [])
+    s.window.io = move io
+}
+
+// A complete round trip only services our own socket. Never run untrusted
+// clients recursively while submitting a frame or wait on a blocking read.
+priv fn exchange_local(mut s: Server) needs { Linux, std.os.Libc } fails { Invalid } {
+    let i = for i in 0..s.peers.len() { if s.peers[i].local_window { break i } } else { fail bad("window disconnected") }
+    send_pending(mut s.window.io, s.scratch, -1)?
+    pump(mut s.peers[i], s.scratch, s.keymap, mut s.sequence, false, s.ms)?
+    while receive(mut s.window.io, s.scratch)? {}
+    let off = 0u64
+    while off < s.window.io.rx.len() {
+        let .Some(msg) = header(s.window.io.rx.view_of()[off..s.window.io.rx.len()])? else { break }
+        if msg.id == 1 && msg.op == 0 { fail bad("window protocol error") }
+        if msg.id == 7 && msg.op == 0 {
+            let token = word(s.window.io.rx.view_of()[off+8..off+msg.size], 0)?
+            event(mut s.window.io, 7, 4, [token])
+            s.window.ready = true
+        }
+        if msg.id == 10 && msg.op == 0 { s.window.released = true }
+        off += msg.size
+    }
+    s.window.io.rx.consume(off)
+    if s.peers[i].dirty {
+        s.peers[i].dirty = false
+        select_front(mut s)
+    }
+}
+
+pub fn Server.hide_local(mut s: Server) needs { std.os.Libc } {
+    if s.window.io.fd < 0 { return }
+    close_local(std.mem.replace(mut s.window, LocalWindow {}))
+    for i in 0..s.peers.len() {
+        if s.peers[i].local_window {
+            let c = s.peers.swap_remove(i) ?? return
+            close_peer(move c)
+            break
+        }
+    }
+    select_front(mut s)
+}
+
+// Compare the final pixels, including overlays and the sidebar. A contiguous
+// band keeps both the shared-memory write and the damage request bounded.
+priv fn changed_rows(s: Server, pixels: [u32], width: u64, height: u64) -> (u64, u64) needs { Linux } {
+    for c in s.peers {
+        if !c.local_window || c.surfaces.is_empty() { continue }
+        let old = c.surfaces[0].pixels.view_of()
+        if old.len != pixels.len { break }
+        let first = 0u64
+        let end = height
+        while first < end {
+            let at = first*width
+            if Linux.compare(old[at..at+width], pixels[at..at+width], width*4) != 0 { break }
+            first += 1
+        }
+        while end > first {
+            let at = (end-1)*width
+            if Linux.compare(old[at..at+width], pixels[at..at+width], width*4) != 0 { break }
+            end -= 1
+        }
+        return (first, end)
+    }
+    (0, height)
+}
+
+pub fn Server.present_local(mut s: Server, title: str, app: str, width: u32, height: u32, pixels: [u32]) -> bool
+    needs { Linux, std.os.Libc }
+{
+    if width == 0 || height == 0 || width.to_u64()*height.to_u64() != pixels.len || pixels.len > PIXEL_LIMIT { return false }
+    try {
+        if s.window.io.fd < 0 { connect_local(mut s, title, app)? }
+        exchange_local(mut s)?
+        if !s.window.ready { fail bad("missing configure") }
+        let size = pixels.len * 4
+        let resize = s.window.width != width || s.window.height != height
+        if resize {
+            if s.window.file >= 0 {
+                event(mut s.window.io, 10, 0, [])
+                event(mut s.window.io, 9, 1, [])
+                exchange_local(mut s)?
+                drop_fd(std.mem.replace(mut s.window.file, -1))
+            }
+            s.window.file = Linux.file(c"blood-window", 1)?
+            s.window.width = width
+            s.window.height = height
+        } else if !s.window.released { fail bad("window buffer still in use") }
+        let (first, end) = if resize { (0u64, height.to_u64()) }
+            else { changed_rows(s, pixels, width.to_u64(), height.to_u64()) }
+        s.window.first = first*width.to_u64()
+        s.window.end = end*width.to_u64()
+        if first == end { return true }
+        let bytes = (s.window.end-s.window.first)*4
+        if Linux.pwrite(s.window.file, pixels[s.window.first..s.window.end], bytes, (s.window.first*4).to_i64())? != bytes.to_i64() {
+            fail bad("short window frame")
+        }
+        if resize {
+            let fd = std.os.Libc.fcntl(s.window.file, 1030, 3)?
+            enqueue_fd(mut s.window.io, fd)
+            event(mut s.window.io, 4, 0, [9, size.to_u32()])
+            event(mut s.window.io, 9, 0, [10, 0, width, height, width*4, 1])
+        }
+        s.window.released = false
+        event(mut s.window.io, 6, 1, [10, 0, 0])
+        event(mut s.window.io, 6, 9, [0, first.to_u32(), width, (end-first).to_u32()])
+        event(mut s.window.io, 6, 6, [])
+        exchange_local(mut s)?
+        if !s.window.released { fail bad("window commit failed") }
+        true
+    } catch {
+        Invalid { .. } | std.os.Errno { .. } => { s.hide_local(); false },
+    }
+}
+
+pub fn Server.local_active(s: Server) -> bool {
+    for c in s.peers {
+        if c.local_window { return s.active != 0 && !c.surfaces.is_empty() && c.surfaces[0].order == s.active }
+    }
+    false
+}
+
+pub fn Server.external_window(s: Server, app: str = "") -> u64 {
+    let order = 0u64
+    for c in s.peers {
+        if c.local_window { continue }
+        for surf in c.surfaces {
+            if surf.kind != .Top || surf.role == 0 || surf.order <= order || surf.pixels.is_empty() { continue }
+            if app.is_empty() || std.text.lower(surf.app_id).contains(app) { order = surf.order }
+        }
+    }
+    order
+}
+
+pub fn Server.show_external(mut s: Server, app: str = "") -> bool {
+    let order = s.external_window(app)
+    raise_window(mut s, order)
+    order != 0
+}
+
+pub fn Server.show_local(mut s: Server) {
+    let order = for c in s.peers {
+        if c.local_window && !c.surfaces.is_empty() { break c.surfaces[0].order }
+    } else { 0u64 }
+    raise_window(mut s, order)
+}
+
+// The host decorates the local window and places it at the dragged position.
+// Report the exclusive row range of the last successful present.
+pub fn Server.local_damage(s: Server) -> (u64, u64) {
+    let width = s.window.width.to_u64()
+    if width == 0 { return (0, 0) }
+    (s.window.first/width, s.window.end/width)
+}
+
+// Set incremental only for the same destination updated after every present.
+pub fn Server.copy_local(s: Server, mut pixels: Vec<u32>, incremental: bool = false) {
+    for c in s.peers {
+        if !c.local_window || c.surfaces.is_empty() { continue }
+        let src = c.surfaces[0].pixels
+        if incremental && pixels.len() == src.len() && s.window.end <= src.len() {
+            let start = s.window.first
+            if start < s.window.end { pixels.items.copy_from_slice(start, src.view_of(), start, s.window.end-start) }
+        } else {
+            if pixels.len() != src.len() { pixels = Vec.filled<u32>(src.len(), 0) }
+            pixels.items.copy_from_slice(0, src.view_of(), 0, src.len())
+        }
+        return
+    }
+}

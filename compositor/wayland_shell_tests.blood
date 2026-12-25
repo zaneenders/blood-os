@@ -1,0 +1,113 @@
+namespace desktop
+
+test "the embedded Rex session starts Blood Shell with the desktop display" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let root = std.sys.Fs.resolve(".")?
+        let dir = std.test.TempDir.new_in("/tmp", "bsh-rex")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all("$home/.local/bin")?
+        std.sys.Fs.symlink("$root/bin/bsh", "$home/.local/bin/bsh")?
+        std.sys.Fs.make_dir_all("$home/rex")?
+        let server = private_server(home, "$home/rex/server.sock")?
+        defer stop_server(move server)
+        let user = std.sys.Env.var("HOME") ?? ""
+        let env: Vec<(str, str)> = [
+            ("HOME", home.clone()), ("TERM", "xterm-kitty"), ("LANG", "C.UTF-8"),
+            ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("XDG_RUNTIME_DIR", home.clone()),
+        ]
+        let job = pty.Pty.spawn("$root/bin/blood-os", ["--nested"], pty.SpawnOptions {
+            cwd: home.clone(), env: .Clear(move env), size: pty.WinSize.new(32, 100),
+        })?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        let screen = vt.Terminal.new(32, 100)
+        let _ = read_frame(mut job, mut screen, 0)?
+        job.write_all("work\rprintenv SHELL WAYLAND_DISPLAY BLOOD_OS_CLIPBOARD > child\rtouch ready\r")?
+        wait_nested_marker(mut job, mut screen, "$home/ready")?
+        let pid = job.process_id().raw()
+        let clip = "$home/blood-clip-$pid"
+        assert std.sys.Fs.exists(clip)?
+        assert std.sys.Fs.read_text("$home/child")? == "$home/.local/bin/bsh\n$home/blood-$pid\n$clip\n"
+        job.write_all("echo from-rex | $root/bin/blood-os --copy\r$root/bin/blood-os --paste > paste\rtouch copied\r")?
+        wait_nested_marker(mut job, mut screen, "$home/copied")?
+        assert std.sys.Fs.read_text("$home/paste")? == "from-rex\n"
+        if std.sys.Env.var("BLOOD_TEST_NVIM_CONFIG") is .Some(options) {
+            std.sys.Fs.symlink(options, "$home/options.lua")?
+            std.sys.Fs.symlink("$root/bin/blood-os", "$home/.local/bin/blood-os")?
+            std.sys.write_text("$home/clipboard.lua", r#"
+                vim.env.PATH = vim.env.HOME .. "/.local/bin:" .. vim.env.PATH
+                dofile("options.lua")
+                assert(vim.o.clipboard == "unnamedplus")
+                assert(vim.fn["provider#clipboard#Executable"]() == "Blood OS")
+                assert(vim.fn.getreg("+") == "from-rex\n")
+                vim.api.nvim_buf_set_lines(0,0,-1,false,{"editor","tail"})
+                vim.cmd("normal! ggyyGp")
+                assert(vim.fn.getline(3) == "editor")
+                vim.fn.setreg("+","from-neovim","v")
+                vim.fn.writefile({"passed"}, "editor-check")
+            "#)?
+            job.write_all("nvim --headless -u NONE -i NONE -l clipboard.lua\rtouch editor-done\r")?
+            wait_nested_marker(mut job, mut screen, "$home/editor-done")?
+            assert std.sys.Fs.exists("$home/editor-check")?
+            job.write_all("echo \x1b[118;9u > keyboard\rtouch keyboard-done\r")?
+            wait_nested_marker(mut job, mut screen, "$home/keyboard-done")?
+            assert std.sys.Fs.read_text("$home/keyboard")? == "from-neovim\n"
+        }
+        job.write_all(b"\x1b[24~")?
+        wait_display_exit(mut job, 0)?
+        assert !std.sys.Fs.exists(clip)?
+    }
+}
+
+test "a new Blood shell discovers the default nested display and its socket is retired" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let root = std.sys.Fs.resolve(".")?
+        let dir = std.test.TempDir.new_in("/tmp", "bsh-wayland")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all("$home/.local/bin")?
+        std.sys.Fs.symlink("$root/bin/bsh", "$home/.local/bin/bsh")?
+        let user = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("PATH") ?? "/usr/bin"
+        let env: Vec<(str, str)> = [
+            ("HOME", home.clone()), ("TERM", "xterm-kitty"), ("LANG", "C.UTF-8"),
+            ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ("PATH", "$root/bin:$path"), ("XDG_RUNTIME_DIR", home.clone()),
+            ("WAYLAND_DISPLAY", "stale"), ("WAYLAND_SOCKET", "12345"),
+        ]
+        let job = pty.Pty.spawn("$root/bin/blood-os", ["--nested", "--standalone"], pty.SpawnOptions {
+            cwd: home.clone(), env: .Clear(move env), size: pty.WinSize.new(32, 100),
+        })?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        let screen = vt.Terminal.new(32, 100)
+        let _ = read_frame(mut job, mut screen, 0)?
+        let socket = "$home/blood-${job.process_id().raw()}"
+        assert std.sys.Fs.exists(socket)?
+        job.write_all("echo $$SHELL $$XDG_SESSION_TYPE > child\rblood-os --wayland-info > globals\recho $$? > status\rtouch queried\r")?
+        wait_nested_marker(mut job, mut screen, "$home/queried")?
+        assert std.sys.Fs.read_text("$home/child")? == "$home/.local/bin/bsh wayland\n"
+        assert std.sys.Fs.read_text("$home/status")? == "0\n"
+        let globals = std.sys.Fs.read_text("$home/globals")?
+        assert globals.starts_with("Wayland display $socket\n")
+        assert globals.contains("wl_compositor v") && globals.contains("xdg_wm_base v")
+        // Start and exit a standalone shell on another space. Wait for the
+        // wallpaper to reappear before going back to query the first shell.
+        job.write_all(b"echo hello | blood-os --copy\rtouch shared\r")?
+        wait_nested_marker(mut job, mut screen, "$home/shared")?
+        job.write_all(b"\x1b[50;9u\rblood-os --paste > result\rtouch second\r")?
+        wait_nested_marker(mut job, mut screen, "$home/second")?
+        assert std.sys.Fs.read_text("$home/result")? == "hello\n"
+        let wall = canvas(sample())
+        wallpaper(mut wall)
+        let center = wall.pixels[wall.height/2*wall.width+wall.width/2]
+        job.write_all(b"exit\r")?
+        wait_page_pixel(mut job, mut screen, (center << 8) | 255)?
+        job.write_all(b"\x1b[49;9ublood-os --wayland-info > resumed\rtouch returned\r")?
+        wait_nested_marker(mut job, mut screen, "$home/returned")?
+        assert std.sys.Fs.read_text("$home/resumed")? == globals
+        job.write_all(b"\x1b[24~")?
+        wait_display_exit(mut job, 0)?
+        assert !std.sys.Fs.exists(socket)? && !std.sys.Fs.exists("$socket-2")?
+    }
+}

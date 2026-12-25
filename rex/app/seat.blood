@@ -1,0 +1,134 @@
+/// An input context is owned by the foreground VT, outside the individual
+/// shells. The keyboard guard is already running before we contact logind.
+namespace blood_rex
+
+priv struct PointerSeat {
+    priv session: u64 = 0,
+    priv vt: u32 = 0,
+    priv bus: u64 = 0,
+    priv udev: u64 = 0,
+    priv access: u64 = 0,
+    priv input: u64 = 0,
+    priv controlled: bool = false,
+    priv suspended: bool = false,
+}
+
+priv service PointerSys {
+    fn open(mut seat: PointerSeat) -> bool;
+    fn close(mut seat: PointerSeat);
+    fn fd(seat: PointerSeat) -> i32;
+    fn read(mut seat: PointerSeat, mut w: Workspace, mods: u8);
+}
+
+priv fn close_seat(mut s: PointerSeat) needs { Login, LibInput } {
+    // libinput synchronously releases its last device leases here.
+    if s.input != 0 { let _ = LibInput.destroy(s.input) }
+    if s.access != 0 { Login.free(s.access) }
+    if s.udev != 0 { let _ = Login.drop_udev(s.udev) }
+    if s.controlled { let _ = login_notify(s.bus, c"ReleaseControl", c"", 0, 0) }
+    if s.bus != 0 { let _ = Login.disconnect(s.bus) }
+    if s.session != 0 { Login.free(s.session) }
+    s = PointerSeat {}
+}
+
+priv fn input_context(mut s: PointerSeat) -> bool needs { Login, LibInput, std.Unsafe } {
+    s.udev = Login.udev()
+    if s.udev == 0 { return false }
+    s.access = Login.alloc(1, std.mem.size_of<DeviceAccess>())
+    if s.access == 0 { return false }
+    let access = DeviceAccess {
+        open: Login.opener(), close: Login.closer(), udev: s.udev, bus: s.bus, vt: s.vt,
+    }
+    std.ffi.MutPtr.from_raw<DeviceAccess>(s.access).write(access)
+    s.input = LibInput.create(s.access, s.access, s.udev)
+    if s.input == 0 { return false }
+    LibInput.quiet(s.input, 0)
+    true
+}
+
+/// TakeControl changes the VT modes. Restore text output, automatic VT
+/// switching and the keyboard mode before accepting pointer events.
+priv fn claim_seat(mut s: PointerSeat) -> bool needs { Login, LibInput, std.os.Libc, std.Unsafe } {
+    let st = std.sys.zero_stat()
+    if (std.os.Libc.fstat(0, mut st) ?? -1) < 0 { return false }
+    let tty = std.sys.stat_rdev(st)
+    if device_major(tty) != 4 || device_minor(tty) == 0 { return false }
+    let mode = std.os.SockValue { bytes: [0; 128] }
+    if (std.os.Libc.ioctl(0, 0x5601, mut mode) ?? -1) < 0 || mode.bytes[0] != 0 { return false }
+    if Login.session(0, mut s.session) < 0 || Login.vt(s.session, mut s.vt) < 0 ||
+        s.vt != device_minor(tty) || Login.active(s.session) <= 0 || !foreground_vt(s.vt) { return false }
+    let seat = 0u64
+    if Login.seat(s.session, mut seat) < 0 { return false }
+    defer Login.free(seat)
+    if Login.connect(mut s.bus) < 0 || Login.timeout(s.bus, 1_000_000) < 0 { return false }
+    if !input_context(mut s) || !login_notify(s.bus, c"TakeControl", c"b", 0, 0) { return false }
+    s.controlled = true
+    if Login.mode(0, 0x4b3a, 0) < 0 || (std.os.Libc.ioctl(0, 0x5602, mut mode) ?? -1) < 0 ||
+        !foreground_vt(s.vt) || Login.mode(0, 0x4b45, 2) < 0 { return false }
+    LibInput.assign(s.input, seat) == 0
+}
+
+/// A fast switch away and back can revoke all fds between two polls. Watch
+/// the session messages as well as VT_GETSTATE. ReleaseDevice itself emits
+/// "gone", which must not trigger another cycle of reopening devices.
+priv fn seat_active(s: PointerSeat) -> bool needs { Login, std.os.Libc } {
+    let active = foreground_vt(s.vt)
+    for i in 0..32u64 {
+        let msg = 0u64
+        let result = Login.process(s.bus, mut msg)
+        if result < 0 { return false }
+        if result == 0 { break }
+        if msg == 0 { continue }
+        if Login.signal(msg, c"org.freedesktop.login1.Session", c"ResumeDevice") > 0 { active = false }
+        if Login.signal(msg, c"org.freedesktop.login1.Session", c"PauseDevice") > 0 {
+            let major = 0u32
+            let minor = 0u32
+            let reason = 0u64
+            if Login.pause_reply(msg, c"uus", mut major, mut minor, mut reason) > 0 &&
+                reason != 0 && Login.same(reason, c"gone") != 0 {
+                if Login.same(reason, c"pause") == 0 {
+                    let _ = login_notify(s.bus, c"PauseDeviceComplete", c"uu", major, minor)
+                }
+                active = false
+            }
+        }
+        let _ = Login.unref(msg)
+    }
+    active
+}
+
+priv layer LinuxPointer: PointerSys needs { std.os.Libc, Login, LibInput, std.Unsafe } {
+    fn open(mut s: PointerSeat) -> bool {
+        if claim_seat(mut s) { return true }
+        let controlled = s.controlled
+        close_seat(mut s)
+        // A denied lease is normal. When control was granted and then
+        // released, logind may have put the keyboard back into Unicode mode.
+        !controlled || Login.mode(0, 0x4b45, 2) == 0
+    }
+    fn close(mut s: PointerSeat) { close_seat(mut s) }
+    fn fd(s: PointerSeat) -> i32 {
+        if s.input == 0 || s.suspended { -1 } else { LibInput.fd(s.input) }
+    }
+    fn read(mut s: PointerSeat, mut w: Workspace, mods: u8) {
+        if s.input == 0 { return }
+        if !seat_active(s) {
+            if !s.suspended {
+                LibInput.suspend(s.input)
+                s.suspended = true
+                reset_pointer(mut w)
+                loop {
+                    let event = LibInput.next(s.input)
+                    if event == 0 { break }
+                    LibInput.finish(event)
+                }
+            }
+            return
+        }
+        if s.suspended {
+            if Login.active(s.session) <= 0 || LibInput.resume(s.input) != 0 { return }
+            s.suspended = false
+        }
+        drain_input(s.input, mut w, mods)
+    }
+}

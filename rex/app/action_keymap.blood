@@ -1,0 +1,209 @@
+/// Rex returns a stack of bindings in priority order. Preserve that order,
+/// including the first available binding when a shortcut also starts a sequence.
+namespace blood_rex
+
+priv struct ActionBinding {
+    priv keys: Vec<str>,
+    priv action: str,
+    priv args: std.json.Value = .Null,
+    priv mode: str = "",
+    priv block_type: str = "",
+    priv blocked: bool = false,
+    priv builtin: bool = false,
+    priv creator_action: bool = false,
+}
+
+priv struct ActionMap {
+    priv loaded: bool = false,
+    priv hash: str = "",
+    priv plain: bool = false,
+    priv bindings: Vec<ActionBinding> = [],
+    priv server: Vec<RexCommand> = [],
+    priv repeats: Set<str> = Set.new<str>(),
+    priv exclusive: Map<str, bool> = Map.new<str, bool>(),
+}
+
+priv struct ActiveMode {
+    priv name: str,
+    priv once: bool = false,
+}
+
+priv fn client_commands(embedded: bool = true) -> Vec<RexCommand> {
+    let items = Vec.new<RexCommand>()
+    palette_commands(mut items, embedded)
+    items.push(RexCommand { id: "client.palette", title: "Show Command Palette" })
+    items.push(RexCommand { id: "client.mode.enter", title: "Enter Key Mode" })
+    items.push(RexCommand { id: "client.mode.exit", title: "Exit Key Mode" })
+    items.push(RexCommand { id: "client.mode.exit_all", title: "Exit All Key Modes" })
+    items.push(RexCommand { id: "pane.split", title: "Split Pane" })
+    items.push(RexCommand { id: "pane.resize", title: "Resize Pane" })
+    items.push(RexCommand { id: "pane.focus", title: "Focus Pane" })
+    items
+}
+
+// Mac aliases belong to the desktop. Keep the console client's detach key
+// and register every alias with Rex so a user's binding can replace it.
+priv fn desktop_bindings() -> Vec<(str, str)> {
+    [("cmd+k", "session.switch"), ("alt+cmd+n", "session.new.on_host"),
+        ("alt+cmd+f", "client.sidebar.filter.focus"), ("alt+cmd+w", "client.tab.close"),
+        ("cmd+.", "client.sidebar.activity.toggle"), ("cmd+d", "pane.split.right"),
+        ("shift+cmd+d", "pane.split.down"), ("shift+cmd+enter", "pane.zoom"),
+        ("ctrl+tab", "client.tab.next"), ("ctrl+shift+tab", "client.tab.previous"),
+        ("shift+cmd+]", "client.tab.next"), ("shift+cmd+[", "client.tab.previous")]
+}
+
+priv fn action_keymap_request(embedded: bool) -> str {
+    let commands = client_commands(embedded)
+    let actions = Vec.new<str>()
+    let defaults: Vec<str> = [
+        r#"{"keys":["cmd+p"],"action":"client.palette"}"#,
+        r#"{"keys":["cmd+shift+p"],"action":"client.palette"}"#,
+    ]
+    if embedded {
+        for (stroke, action) in desktop_bindings() {
+            defaults.push("{\"keys\":[\"$stroke\"],\"action\":\"$action\"}")
+        }
+    }
+    for item in commands {
+        let name = quoted(item.id)
+        let title = quoted(item.title)
+        // Register the pane defaults with Rex so rex.unbind can remove them.
+        // Shell detach and sidebar controls remain available independently.
+        if item.id.starts_with("pane.split.") {
+            let dir = item.id[11..item.id.len()]
+            defaults.push("{\"keys\":[\"alt+shift+cmd+$dir\"],\"action\":$name}")
+        }
+        let sidebar = directory_action(item.id) || (embedded && item.id == "session.rename")
+        if !item.shortcut.is_empty() && !sidebar {
+            let key = quoted(std.text.lower(item.shortcut))
+            defaults.push("{\"keys\":[$key],\"action\":$name}")
+        }
+        let extra = if item.id == "client.mode.enter" {
+            r#","args":{"type":"object","properties":{"name":{"type":"string"},"once":{"type":"boolean"}},"required":["name"]}"#
+        } else if item.id == "pane.resize" {
+            r#","repeats":true,"args":{"type":"object","properties":{"direction":{"type":"string","enum":["left","right","up","down"]},"amount":{"type":"integer","minimum":1}},"required":["direction"]}"#
+        } else if item.id == "pane.split" || item.id == "pane.focus" {
+            r#","args":{"type":"object","properties":{"direction":{"type":"string","enum":["left","right","up","down"]}},"required":["direction"]}"#
+        } else { "" }
+        actions.push("{\"kind\":\"client\",\"name\":$name,\"title\":$title$extra}")
+    }
+    let list = std.text.join(actions, ",")
+    let bindings = std.text.join(defaults, ",")
+    "{\"actions\":[$list],\"defaults\":[{\"name\":\"blood\",\"bindings\":[$bindings]}]}"
+}
+
+priv fn binding_keys(data: std.json.Value) -> Vec<str> {
+    let keys = Vec.new<str>()
+    if !data.is_array() || data.len() > 64 { return keys }
+    for i in 0..data.len() {
+        let .Some(key) = data.at_view(i) else { return [] }
+        let value = key.as_str() ?? ""
+        if value.is_empty() || value.len() > 128 { return [] }
+        keys.push(move value)
+    }
+    keys
+}
+
+/// These operations require local intent. The palette supplies separate
+/// entries with confirmation and never forwards creator bindings for them.
+priv fn local_terminal_method(action: str, creator: str) -> bool {
+    let name = if creator == "com.superlogical.terminal" && !action.contains(".") { "$creator.$action" }
+        else { action.clone() }
+    name == "com.superlogical.terminal.clear" || name == "com.superlogical.terminal.reset" ||
+        name == "com.superlogical.terminal.set_theme"
+}
+
+priv fn parse_keymap(data: std.json.Value) -> ActionMap {
+    let map = ActionMap { loaded: true, hash: text_field(field(data, "config"), "hash") }
+    let known = Set.new<str>()
+    let creators = Set.new<str>()
+    let _ = known.insert("client.key.forward")
+    for item in client_commands() {
+        let _ = known.insert(item.id.clone())
+        if item.id.starts_with("pane.resize") { let _ = map.repeats.insert(item.id.clone()) }
+    }
+    let actions = field(data, "actions")
+    for i in 0..actions.len() {
+        let .Some(item) = actions.at_view(i) else { continue }
+        let name = text_field(item, "name")
+        let kind = text_field(item, "kind")
+        if name.is_empty() || name.len() > 256 || (kind != "lua" && kind != "block") ||
+            known.contains(name) || local_terminal_method(name, "") { continue }
+        let _ = known.insert(name.clone())
+        if kind == "block" { let _ = creators.insert(name.clone()) }
+        if field(item, "repeats").as_bool() ?? false { let _ = map.repeats.insert(name.clone()) }
+        let title = text_field(item, "title")
+        // A creator method can be bound but only its titled actions belong in menus.
+        let required = field(field(item, "args"), "required")
+        let prompt = if required.len() > 0 { "JSON object with ${action_label(required.encode())}" } else { "" }
+        let category = text_field(item, "category")
+        let description = text_field(item, "description")
+        let keywords = text_field(item, "keywords")
+        map.server.push(RexCommand { kind: .Server, id: name, creator_action: kind == "block",
+            title: if title.is_empty() && kind == "lua" { text_field(item, "name") } else { action_label(title) },
+            detail: action_label(category), keywords: action_label("$description $keywords"), prompt })
+    }
+    let bindings = field(data, "bindings")
+    for i in 0..bindings.len() {
+        let .Some(item) = bindings.at_view(i) else { continue }
+        let action = text_field(item, "action")
+        let block_type = text_field(item, "block_type")
+        if (block_type.is_empty() && !known.contains(action)) || local_terminal_method(action, block_type) { continue }
+        let keys = binding_keys(field(item, "keys"))
+        if keys.is_empty() { continue }
+        if !keys[0].contains("+") || keys[0] == "+" { map.plain = true }
+        let creator_action = creators.contains(action)
+        map.bindings.push(ActionBinding { keys, action, block_type, creator_action,
+            mode: text_field(item, "mode"), args: field(item, "args"), builtin: text_field(item, "source") == "blood" })
+    }
+    let modes = field(data, "modes")
+    for i in 0..modes.len() {
+        let .Some(mode) = modes.at_view(i) else { continue }
+        let name = text_field(mode, "name")
+        if name.is_empty() { continue }
+        map.exclusive.insert(name.clone(), field(mode, "exclusive").as_bool() ?? false)
+        let blocked = field(mode, "blocked")
+        for k in 0..blocked.len() {
+            let .Some(data_keys) = blocked.at_view(k) else { continue }
+            let keys = binding_keys(data_keys)
+            if !keys.is_empty() {
+                map.bindings.push(ActionBinding { keys, action: "", mode: name.clone(), blocked: true })
+            }
+        }
+    }
+    map
+}
+
+priv fn load_actions(mut c: RexControl, mut w: Workspace)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    c.commands.changed = ""
+    let data = try { rpc(mut c, "client.keymap", action_keymap_request(w.embedded))? } catch {
+        // Older servers can still use the local palette and normal shortcuts.
+        RexError { rejected: true, .. } => return,
+        _ => ?,
+    }
+    w.actions.keys = parse_keymap(data)
+    w.actions.modes.clear()
+    w.actions.prefix.clear()
+    w.actions.prefix_mode = ""
+    if c.commands.changed == w.actions.keys.hash { c.commands.changed = "" }
+}
+
+priv fn change_action_mode(mut w: Workspace, action: str, args: std.json.Value) -> bool {
+    if action == "client.mode.enter" {
+        let name = text_field(args, "name")
+        if !w.actions.keys.exclusive.contains(name) || w.actions.modes.len() >= 32 { return false }
+        w.actions.modes.push(ActiveMode { name, once: field(args, "once").as_bool() ?? false })
+    } else if action == "client.mode.exit" {
+        if !w.actions.modes.is_empty() { let _ = w.actions.modes.pop() ?? ActiveMode { name: "" } }
+    } else if action == "client.mode.exit_all" { w.actions.modes.clear() }
+    else { return false }
+    if w.actions.modes.is_empty() { action_notice(mut w, "Key mode off") }
+    else {
+        let name = w.actions.modes[w.actions.modes.len()-1].name.clone()
+        action_notice(mut w, "Key mode  $name")
+    }
+    true
+}
+

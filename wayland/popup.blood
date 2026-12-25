@@ -1,0 +1,197 @@
+namespace wayland
+
+priv fn positioner_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    let p = c.positions.get(req.id) ?? fail bad("unknown positioner")
+    if req.op >= 7 && obj.version < 3 { fail bad("positioner requires version 3") }
+    match req.op {
+        1 => {
+            exact(data, 2)?
+            p.w = signed(data, 0)?.to_i32()
+            p.h = signed(data, 1)?.to_i32()
+            if p.w < 1 || p.h < 1 { fail protocol_error(req.id, 0, "invalid popup size") }
+        },
+        2 => {
+            exact(data, 4)?
+            p.ax = signed(data, 0)?.to_i32()
+            p.ay = signed(data, 1)?.to_i32()
+            p.aw = signed(data, 2)?.to_i32()
+            p.ah = signed(data, 3)?.to_i32()
+            if p.aw < 0 || p.ah < 0 { fail protocol_error(req.id, 0, "invalid anchor rectangle") }
+            p.has_rect = true
+        },
+        3 => { exact(data, 1)?; p.anchor = word(data, 0)? },
+        4 => { exact(data, 1)?; p.gravity = word(data, 0)? },
+        5 => { exact(data, 1)?; p.constraints = word(data, 0)? },
+        6 => { exact(data, 2)?; p.x = signed(data, 0)?.to_i32(); p.y = signed(data, 1)?.to_i32() },
+        7 => { exact(data, 0)?; p.reactive = true },
+        8 => {
+            exact(data, 2)?
+            if signed(data, 0)? <= 0 || signed(data, 1)? <= 0 { fail protocol_error(req.id, 0, "invalid parent size") }
+        },
+        9 => exact(data, 1)?,
+        _ => fail bad("invalid positioner request"),
+    }
+    if p.anchor > 8 || p.gravity > 8 || p.constraints > 63 { fail protocol_error(req.id, 0, "invalid positioner flags") }
+    c.positions.insert(req.id, p)
+}
+
+priv fn direction(edge: u32, horizontal: bool) -> i64 {
+    if horizontal {
+        if edge == 3 || edge == 5 || edge == 6 { return -1 }
+        if edge == 4 || edge == 7 || edge == 8 { return 1 }
+    } else {
+        if edge == 1 || edge == 5 || edge == 7 { return -1 }
+        if edge == 2 || edge == 6 || edge == 8 { return 1 }
+    }
+    0
+}
+
+// xdg_positioner orders adjustments per axis. A flip that would still
+// constrain the window must be rolled back before sliding or resizing.
+priv fn adjust_axis(p: Position, horizontal: bool, origin: i64, span: i64) -> (i64, i64) {
+    let anchor = direction(p.anchor, horizontal)
+    let gravity = direction(p.gravity, horizontal)
+    let start = (if horizontal { p.ax } else { p.ay }).to_i64()
+    let size = (if horizontal { p.aw } else { p.ah }).to_i64()
+    let offset = (if horizontal { p.x } else { p.y }).to_i64()
+    let length = (if horizontal { p.w } else { p.h }).to_i64()
+    let base = origin+start+offset
+    let pos = base + (anchor+1)*size/2 - (1-gravity)*length/2
+    let flags = if horizontal { p.constraints } else { p.constraints >> 1 }
+    if (pos < 0 || pos+length > span) && (flags & 4) != 0 {
+        let flipped = base + (1-anchor)*size/2 - (1+gravity)*length/2
+        if flipped >= 0 && flipped+length <= span { pos = flipped }
+    }
+    if (flags & 1) != 0 { pos = std.num.clamp(pos, 0i64, std.num.max(span-length, 0i64)) }
+    if (flags & 16) != 0 {
+        let end = std.num.min(span, pos+length)
+        pos = std.num.clamp(pos, 0i64, span-1)
+        length = std.num.max(1i64, end-pos)
+    }
+    (pos-origin, length)
+}
+
+priv fn popup_bounds(c: Peer, parent: u32, p: Position) -> Rect fails { Invalid } {
+    let x = 0i64
+    let y = 0i64
+    let next = parent
+    for n in 0..c.surfaces.len() {
+        let node = c.surfaces[index_of(c, next)?]
+        if node.kind == .Top {
+            let (ox, oy) = window_origin(c, node, window_rect(c, node))
+            x += ox
+            y += oy
+            let (left, width) = adjust_axis(p, true, x, c.width.to_i64())
+            let (top, height) = adjust_axis(p, false, y, c.height.to_i64())
+            return Rect { x: left, y: top, w: width, h: height }
+        }
+        x += node.x
+        y += node.y
+        next = node.parent
+    }
+    fail bad("invalid popup ancestry")
+}
+
+priv fn position_popup(mut c: Peer, i: u64, id: u32) fails { Invalid } {
+    let p = c.positions.get(id) ?? fail bad("unknown positioner")
+    if p.w <= 0 || p.h <= 0 || !p.has_rect || p.aw == 0 || p.ah == 0 {
+        fail protocol_error(c.surfaces[i].wm, 5, "incomplete positioner")
+    }
+    let rect = popup_bounds(c, c.surfaces[i].parent, p)?
+    c.surfaces[i].position = p
+    c.surfaces[i].desired = rect
+}
+
+priv fn popup_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    exact(data, 2)?
+    let i = index_of(c, obj.surface)?
+    if req.op == 1 {
+        let _ = object(c, word(data, 0)?, .Seat)?
+        if c.surfaces[i].order != 0 { fail protocol_error(req.id, 0, "already mapped popup") }
+        let k = index_of(c, c.surfaces[i].parent)?
+        if c.surfaces[k].kind == .Popup && !c.surfaces[k].grabbed {
+            fail protocol_error(req.id, 0, "parent popup has no grab")
+        }
+        c.surfaces[i].grabbed = true
+    } else if req.op == 2 && obj.version >= 3 {
+        position_popup(mut c, i, word(data, 0)?)?
+        event(mut c.io, req.id, 2, [word(data, 1)?])
+        configure(mut c, i)?
+    } else { fail bad("invalid popup request") }
+}
+
+priv fn update_popups(mut c: Peer, parent: u32) fails { Invalid } {
+    for i in 0..c.surfaces.len() {
+        let s = c.surfaces[i]
+        if s.kind != .Popup || s.parent != parent || !s.configured || !s.position.reactive || s.dismissed { continue }
+        let rect = popup_bounds(c, parent, s.position)?
+        let old = s.desired
+        if rect.x == old.x && rect.y == old.y && rect.w == old.w && rect.h == old.h { continue }
+        c.surfaces[i].desired = rect
+        configure(mut c, i)?
+    }
+}
+
+priv fn inside_popup(c: Peer, sid: u32) -> u32 {
+    let next = sid
+    for depth in 0..c.surfaces.len() {
+        if next == 0 { break }
+        let i = index_of(c, next) ?? break
+        if c.surfaces[i].kind == .Popup { return next }
+        next = c.surfaces[i].parent
+    }
+    0
+}
+
+priv fn dismiss_one(mut c: Peer, i: u64) {
+    event(mut c.io, c.surfaces[i].role, 1, [])
+    c.surfaces[i].dismissed = true
+    c.dirty = true
+}
+
+// Parent unmap also ends non-grabbing menus and tooltips. Popups can
+// belong to other windows on this connection, so follow just this branch.
+priv fn dismiss_children(mut c: Peer, parent: u32) {
+    loop {
+        let newest = 0u64
+        let index = 0u64
+        for i in 0..c.surfaces.len() {
+            let s = c.surfaces[i]
+            if s.kind == .Popup && s.parent == parent && !s.dismissed && s.order > newest {
+                newest = s.order
+                index = i
+            }
+        }
+        if newest == 0 { break }
+        let sid = c.surfaces[index].id
+        dismiss_children(mut c, sid)
+        dismiss_one(mut c, index)
+    }
+}
+
+priv fn dismiss_popups(mut c: Peer, keep: u32) -> bool {
+    let changed = false
+    loop {
+        let top = 0u64
+        let index = 0u64
+        for i in 0..c.surfaces.len() {
+            let s = c.surfaces[i]
+            if s.kind == .Popup && s.grabbed && !s.dismissed && s.order > top { top = s.order; index = i }
+        }
+        if top == 0 || c.surfaces[index].id == keep { break }
+        let sid = c.surfaces[index].id
+        dismiss_children(mut c, sid)
+        dismiss_one(mut c, index)
+        changed = true
+    }
+    changed
+}
+
+pub fn Server.popup_open(s: Server, include_passive: bool = false) -> bool {
+    for c in s.peers {
+        for p in c.surfaces {
+            if p.kind == .Popup && (include_passive || p.grabbed) && p.role != 0 && p.order != 0 { return true }
+        }
+    }
+    false
+}

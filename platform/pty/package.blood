@@ -1,0 +1,54 @@
+Package {
+    name: "pty"
+    src: "."
+    caps: [.Env]
+    test_caps: [.Env, .Scheduler, .Fs, .Process, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "posix_openpt", "grantpt", "unlockpt", "ptsname_r", "posix_spawn",
+            "sigfillset",
+            "getsid", "getpgid", "pidfd_open", "pidfd_send_signal",
+            // Target-gated ConPTY declarations in the pinned Blood package.
+            "CreatePipe",
+            "CreateNamedPipeW",
+            "CreateFileW",
+            "CreateEventW",
+            "ResetEvent",
+            "GetOverlappedResult",
+            "CancelIoEx",
+            "GetCurrentProcessId",
+            "GetTickCount64",
+            "SetHandleInformation",
+            "CreatePseudoConsole",
+            "ResizePseudoConsole",
+            "ClosePseudoConsole",
+            "InitializeProcThreadAttributeList",
+            "UpdateProcThreadAttribute",
+            "DeleteProcThreadAttributeList",
+            "CreateJobObjectW",
+            "SetInformationJobObject",
+            "AssignProcessToJobObject",
+            "TerminateJobObject",
+            "CreateProcessW",
+            "GetFileAttributesW",
+            "ResumeThread",
+            "GetExitCodeProcess",
+            "TerminateProcess",
+            "WaitForSingleObject",
+            "ReadFile",
+            "WriteFile",
+            "PeekNamedPipe",
+            "CloseHandle",
+            "GetLastError",
+            "SetLastError",
+            "Sleep",
+            "GetProcessHeap",
+            "HeapAlloc",
+            "HeapFree",
+            "GetEnvironmentStringsW",
+            "FreeEnvironmentStringsW",
+            "lstrlenW",
+            "WideCharToMultiByte",
+        ]
+    }
+}

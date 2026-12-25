@@ -1,0 +1,74 @@
+namespace desktop
+
+test "Rex sidebar follows background program reports and renames sessions without switching" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.Unsafe, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let temp = std.test.TempDir.new_in("/tmp", "activity")?
+                defer std.test.TempDir.close_quiet(move temp)
+                let home = temp.path()
+                let socket = "$home/rex.sock"
+                let server = private_server(home, socket)?
+                defer stop_server(move server)
+                let other = blood_rex.Transport.new(socket, home)
+                defer blood_rex.Transport.close(move other)
+                let background = layout(1280, 800, 10, 19, true)
+                other.attach(mut background.client, "compiler", .Create)?
+                expect(mut background, mut other, "blood-os >")?
+                let id = background.client.session()
+                let grid = [0u32; 4]
+                assert linuxvt.Console.offscreen(mut grid, 1440, 900, 16)
+                defer linuxvt.Console.close()
+                let w = layout(1440, 900, grid[2].to_u64(), grid[3].to_u64(), true)
+                let t = blood_rex.Transport.new(socket, home)
+                defer blood_rex.Transport.close(move t)
+                start_workspace(mut w, "", true)
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                expect(mut w, mut t, "blood-os >")?
+                let current = w.client.session()
+                assert !current.is_empty() && current != id && w.client.sidebar_open()
+                for (state, expected) in [("working", blood_rex.Activity.Working), ("blocked:kind=question", blood_rex.Activity.Question),
+                    ("done", blood_rex.Activity.Done), ("idle", blood_rex.Activity.Idle)] {
+                    desktop_paste(mut background, "printf '\\033]7501;state=$state:app=codex\\007'")
+                    handle_key(mut background, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                    let deadline = std.perf.now_ns() + 3_000_000_000
+                    loop {
+                        assert std.perf.now_ns() < deadline
+                        other.step(mut background.client, std.perf.now_ns())?
+                        desktop_turn(mut w, mut t, std.perf.now_ns())
+                        if background.client.tab_activity(1) == expected && w.client.session_activity(id) == expected { break }
+                        let _ = std.sys.SleepSys.usleep(5000)
+                    }
+                    assert w.client.session() == current && w.client.tab_activity(1) == .None
+                }
+                // Open the first session's context menu, then rename the
+                // active one with the keyboard while the sidebar is closed.
+                let x = w.frame.x + w.frame.w - 3*w.cell_width
+                let y = client_bounds(w).y + 3*w.cell_height
+                pointer_report(mut w, .Motion { x: x.to_f64(), y: y.to_f64(), absolute: true }, 0)
+                pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
+                pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
+                assert w.client.actions_open()
+                click_at(mut w, x, y+3*w.cell_height)
+                assert w.client.renaming()
+                desktop_paste(mut w, "work \"α\"")
+                handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                assert w.client.session() == current && !w.client.search_focused()
+                let sessions = t.sessions()?
+                assert sessions.len() == 2 && sessions[1].id == id && sessions[1].label == "work \"α\""
+                other.step(mut background.client, std.perf.now_ns())?
+                assert background.client.label() == "work \"α\""
+                handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                handle_key(mut w, 'r', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                desktop_paste(mut w, "editor")
+                handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                assert w.client.label() == "editor" && w.client.session() == current && t.sessions()?[0].label == "editor"
+                assert w.client.take_input().is_empty()
+            }
+        }
+    }
+}

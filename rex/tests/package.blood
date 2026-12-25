@@ -1,0 +1,7 @@
+Package {
+    name: "blood_rex_pty"
+    src: "suite"
+    entry: "blood_rex_pty.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "pty", caps: [.Env], allow_ffi: true }, Dep { name: "image" }]
+}

@@ -1,0 +1,189 @@
+namespace blood_rex
+
+priv fn has_marker(w: Workspace, id: str, text: str) -> bool {
+    let .Some(index) = block_index(w, id) else { return false }
+    let t = w.views[index].term
+    for i in 0..t.rows() { if t.row_text(i).contains(text) { return true } }
+    false
+}
+
+test "an external split and focus change during input keep both shell markers through divider drag and reattach" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "split-attach")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let peer = connect_control(socket)?
+        defer close_control(move peer)
+        let screen = Workspace {}
+        let layout = attach_rex(mut peer, mut screen, RexOptions { selection: "Work", create: true, cwd: home.clone() })?
+        let a = layout.focused.clone()
+        let quoted_a = quoted(a)
+        let shell = shell_layout(screen, home)
+        let _ = layout_rpc(mut peer, "session.new_split",
+            "\"anchor_id\":$quoted_a,\"direction\":\"horizontal\",\"side\":\"after\",\"layout\":$shell,\"focus\":true")?
+        let b = observed_layout(mut peer)?.focused
+        let quoted_b = quoted(b)
+        let third = new_rex_window(mut peer, screen, home)?
+        let _ = layout_rpc(mut peer, "session.focus_block", "\"block_id\":$quoted_b")?
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(101, 35, 10, 20)
+        t.attach(mut client, peer.session, .Open)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert client.tab(1) == .Some((true, false)) && client.tab(2) is .Some(_)
+        assert client.tab(3) is .None && client.state.views.len() == 3
+        let i = client.state.active
+        let original = client.state.views[i].term.instance_id()
+        client.paste("printf 'RIGHT_%s\\n' MARK")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        let _ = layout_rpc(mut peer, "session.swap_blocks", "\"block_id\":$quoted_a,\"other_block_id\":$quoted_b")?
+        let _ = layout_rpc(mut peer, "session.focus_block", "\"block_id\":$quoted_a")?
+        let deadline = std.perf.now_ns() + 5_000_000_000
+        while !has_marker(client.state, b, "RIGHT_MARK") || active_block(client.state) != a {
+            assert std.perf.now_ns() < deadline
+            remote_step(mut t, mut client)?
+            t.wait(client, -1, false)
+        }
+        assert client.state.views[i].term.instance_id() == original && client.state.views[i].block_id == b
+        client.paste("printf 'LEFT_%s\\n' MARK")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        wait_remote(mut t, mut client, "LEFT_MARK")?
+        client.mouse(terminal.MOUSE_PRESS, 0, 505, 111, 0)
+        client.mouse(terminal.MOUSE_DRAG, 0, 655, 111, 0)
+        client.mouse(terminal.MOUSE_RELEASE, 0, 655, 111, 0)
+        remote_step(mut t, mut client)?
+        let after = observed_layout(mut peer)?
+        assert after.windows.len() == 2 && after.windows[0].layers[0].nodes[0].ratio == 0.65
+        let held = terminal_rpc(mut peer, b, "size", "{}")?
+        assert text_field(held, "owner") == peer.client_id && number_field(held, "columns") == 80
+        let _ = layout_rpc(mut peer, "session.disown_block", "\"block_ids\":[$quoted_a,$quoted_b]")?
+        remote_step(mut t, mut client)?
+        assert number_field(terminal_rpc(mut peer, b, "size", "{}")?, "columns") == 65
+        // The peer's size RPC and this client's size_changed notification
+        // travel on separate connections. Drain the latter before checking.
+        let resized = std.perf.now_ns() + 5_000_000_000
+        while client.state.views[i].term.cols() != 65 && std.perf.now_ns() < resized {
+            t.wait_with(client, -1, false, [], resized)
+            remote_step(mut t, mut client)?
+        }
+        assert client.state.views[i].block_id == b && client.state.views[i].term.cols() == 65
+        client.select_tab(2)
+        remote_step(mut t, mut client)?
+        assert active_block(client.state) == third && observed_layout(mut peer)?.focused == third
+        client.select_tab(1)
+        remote_step(mut t, mut client)?
+        assert active_block(client.state) == a
+        client.key(29, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        t.detach()
+        assert observed_layout(mut peer)?.blocks.len() == 3
+        t.attach(mut client, peer.session, .Open)?
+        wait_remote(mut t, mut client, "LEFT_MARK")?
+        assert client.state.layout.windows[0].layers[0].nodes[0].ratio == 0.65
+        assert has_marker(client.state, b, "RIGHT_MARK") && !has_marker(client.state, a, "RIGHT_MARK")
+        assert !has_marker(client.state, b, "LEFT_MARK") && !has_marker(client.state, third, "LEFT_MARK")
+    }
+}
+
+test "a refused new window and externally removed input target cannot spill text into the surviving shell" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "window-denied")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let c = connect_app(socket)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(100, 28, 10, 19)
+        begin_session(mut c, mut w, RexOptions { selection: "Survivor", cwd: home.clone(), create: true })?
+        sync_rex(mut c, mut w, mut streams, home)?
+        let original = active_block(w)
+        let sid = c.session.clone()
+        let instance = w.views[0].term.instance_id()
+        assert local_command(mut w, "client.tab.new", "")
+        handle_paste(mut w, "must not be sent")
+        assert local_command(mut w, "pane.split.down", "")
+        handle_paste(mut w, "or this")
+        // Force a genuine RPC rejection without changing the server or
+        // closing the original connection.
+        c.session = "session:missing"
+        sync_rex(mut c, mut w, mut streams, home)?
+        c.session = sid.clone()
+        assert w.views.len() == 1 && !w.done && w.views[0].term.instance_id() == instance
+        assert active_block(w) == original && w.remote.paused && !pane_pending(w)
+        handle_paste(mut w, "still blocked")
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert !w.remote.paused && w.views[0].tx.is_empty()
+        test_pane_command(mut c, mut w, mut streams, "pane.split.right", "")?
+        let gone = quoted(active_block(w))
+        let peer = connect_control(socket)?
+        defer close_control(move peer)
+        let screen = Workspace {}
+        let _ = attach_rex(mut peer, mut screen, RexOptions { selection: sid, exact: true })?
+        handle_paste(mut w, "also must not be sent")
+        let _ = layout_rpc(mut peer, "block.close", "\"block_id\":$gone")?
+        c.changed = true
+        refresh_rex(mut c, mut w, mut streams)?
+        assert active_block(w) == original && w.remote.paused && !w.done
+        handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+        assert w.views[0].tx.is_empty()
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        handle_key(mut w, 'g', 0, terminal.KEY_PRESS, .None)
+        assert std.bytes.eq(w.views[0].tx.view_of(), b"g")
+        c.session = "session:missing"
+        let _ = service_rex(mut c, mut w, mut streams, std.perf.now_ns())?
+        assert w.remote.paused && c.changed && !input_pending(w.views[0]) && !w.done
+        c.session = w.session_id.clone()
+        refresh_rex(mut c, mut w, mut streams)?
+        assert w.remote.paused && w.notice.contains("Enter")
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_REPEAT, .None)
+        assert !w.remote.paused && !input_pending(w.views[0])
+    }
+}
+
+test "a sixteenth window keeps its own stream beyond the poll batch and remains keyboard accessible" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "many-tabs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let peer = connect_control(socket)?
+        defer close_control(move peer)
+        let screen = Workspace {}
+        let _ = attach_rex(mut peer, mut screen, RexOptions { selection: "Tabs", create: true, cwd: home.clone() })?
+        for i in 1..16u64 { let _ = new_rex_window(mut peer, screen, home)? }
+        let ids = observed_layout(mut peer)?.blocks
+        let tenth = quoted(ids[9])
+        let _ = layout_rpc(mut peer, "session.focus_block", "\"block_id\":$tenth")?
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(80, 24, 10, 20)
+        t.attach(mut client, peer.session, .Open)?
+        assert client.tab(10) == .Some((true, false)) && t.links[0].streams.len() == 16
+        t.wait_with(client, -1, false, [], std.perf.now_ns() + 2000000)
+        client.select_tab(16)
+        client.paste("printf 'SIXTEEN_%s\\n' OK")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        wait_remote(mut t, mut client, "SIXTEEN_OK")?
+        assert active_block(client.state) == ids[15]
+        let fds = std.os.poll_batch(0, std.os.POLLIN)
+        let count = rex_poll(t.links[0].control, t.links[0].streams, mut fds, client.state.active)
+        assert count == 15 && fds.items[count-1].fd == rex_fd(t.links[0].streams[client.state.active].socket)
+        client.key(']', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert active_block(client.state) == ids[0]
+        client.key('[', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert active_block(client.state) == ids[15]
+    }
+}

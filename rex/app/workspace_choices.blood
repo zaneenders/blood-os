@@ -1,0 +1,108 @@
+/// Local pickers bind the source and the destination by ID. Labels and
+/// window numbers only influence filtering and are never sent as IDs.
+namespace blood_rex
+
+priv fn picker_title(cmd: str) -> str {
+    if cmd == "pane.select" { return "Go to Pane" }
+    if cmd == "client.tab.select" { return "Go to Window" }
+    if cmd == "pane.move" { return "Move Pane Beside" }
+    if cmd == "pane.swap" { return "Swap Panes With" }
+    if cmd == "client.tab.transfer" { return "Transfer Window to Session" }
+    if cmd == "pane.restore" { return "Restore Detached Pane" }
+    if cmd == "layer.restore" { return "Restore Minimized Layer" }
+    ""
+}
+
+priv fn choice(mut menu: ActionMenu, id: str, name: str, context: str) {
+    if id.is_empty() { return }
+    let suffix = session_suffix(id)
+    let detail = if context.is_empty() { suffix.clone() } else { "$context   $suffix" }
+    let title = if name.trim().is_empty() { "Unnamed" } else { action_label(name) }
+    menu.items.push(RexCommand { kind: .Choice, id: id.clone(), title, detail: action_label(detail) })
+}
+
+priv fn detached_panes(mut c: RexControl) -> Vec<RexCommand>
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let sid = quoted(c.session)
+    let data = rpc(mut c, "session.list_blocks", "{\"session_id\":$sid}")?
+    let .Some(blocks) = data.get_view("blocks") else { return [] }
+    let menu = ActionMenu {}
+    for i in 0..blocks.len() {
+        let .Some(b) = blocks.at_view(i) else { continue }
+        if text_field(b, "placement") != "detached" || !field(b, "availability").is_null() { continue }
+        if text_field(b, "creator_name") != "com.superlogical.terminal" && !terminal_ui(b) { continue }
+        let name = text_field(b, "label")
+        choice(mut menu, text_field(b, "block_id"), if name.is_empty() { text_field(b, "flavor") } else { name }, "")
+    }
+    menu.items
+}
+
+priv fn minimized_choices(w: Workspace) -> Vec<RexCommand> {
+    let slot = selected_slot(w)
+    if slot == 0 || slot > w.layout.windows.len() { return [] }
+    let menu = ActionMenu {}
+    for layer in w.layout.windows[slot-1].layers {
+        if !layer.floating || !layer.minimized { continue }
+        for node in layer.nodes {
+            if block_index(w, node.block) is .Some(i) {
+                choice(mut menu, layer.id, pane_name(w.views[i]), "")
+                break
+            }
+        }
+    }
+    menu.items
+}
+
+priv fn show_targets(mut c: RexControl, mut w: Workspace, cmd: str)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let menu = ActionMenu { kind: .Targets, title: picker_title(cmd), hint: "Search by name or ID",
+        target: active_block(w), operation: cmd.clone() }
+    if cmd == "pane.restore" {
+        menu.items = detached_panes(mut c)?
+        if menu.items.is_empty() { fail pane_error("No detached terminal panes") }
+    } else if cmd == "layer.restore" {
+        menu.items = minimized_choices(w)
+        if menu.items.is_empty() { fail pane_error("No minimized layers") }
+    } else if cmd == "client.tab.transfer" {
+        let sessions = local_sessions(rex_sessions(mut c)?)
+        for s in sessions {
+            if s.id != c.session { choice(mut menu, s.id, s.label, "") }
+        }
+        if menu.items.is_empty() { fail pane_error("No other sessions on this host") }
+    } else if cmd == "client.tab.select" {
+        for slot in 1..=w.layout.windows.len() {
+            let .Some(index) = lookup(w, slot) else { continue }
+            let label = window_label(w, slot)
+            let name = if label.is_empty() { pane_name(w.views[index]) } else { label.clone() }
+            choice(mut menu, w.layout.windows[slot-1].id, name, "Window $slot")
+        }
+    } else {
+        for id in w.layout.blocks {
+            if id == menu.target && cmd != "pane.select" { continue }
+            let .Some(i) = block_index(w, id) else { continue }
+            let slot = w.views[i].slot
+            let label = window_label(w, slot)
+            let detail = if label.is_empty() { "Window $slot" } else { "$slot  $label" }
+            choice(mut menu, id, pane_name(w.views[i]), detail)
+        }
+    }
+    if menu.items.is_empty() { fail pane_error("No other available panes") }
+    begin_menu(mut w, move menu)
+}
+
+priv fn restore_detached(mut c: RexControl, anchor: str, block: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    // The picker may have been open while a peer already restored this
+    // process. Do not pull a placed block out of the other client's window.
+    let list = detached_panes(mut c)?
+    let found = for item in list { if item.id == block { break true } } else { false }
+    if !found { fail pane_error("Pane is no longer detached") }
+    let target = quoted(block)
+    let _ = layout_rpc(mut c, "session.move_block",
+        "\"block_id\":$target,\"anchor_block_id\":$anchor,\"direction\":\"horizontal\",\"side\":\"after\"")?
+    c.changed = true
+    layout_rpc(mut c, "session.focus_block", "\"block_id\":$target")?
+}

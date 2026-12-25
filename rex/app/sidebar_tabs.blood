@@ -1,0 +1,88 @@
+/// The terminal rows follow the host list so switching sessions never moves
+/// the other sessions out from under the pointer.
+namespace blood_rex
+
+@derive(Eq)
+priv struct TabRow {
+    priv slot: u64,
+    priv name: str,
+    priv active: bool,
+}
+
+priv fn program_name(mut c: RexControl, id: str) -> str needs { std.os.Libc, std.sys.Random } {
+    if id.is_empty() { return "Terminal" }
+    let data = try { terminal_rpc(mut c, id, "process", "{}")? } catch {
+        RexError { .. } => return "Terminal",
+    }
+    if !field(data, "last_exit").is_null() { return "Finished" }
+    for key in ["foreground", "child"] {
+        let name = action_label(text_field(field(data, key), "name"))
+        if !name.is_empty() { return name }
+    }
+    "Terminal"
+}
+
+// Only the displayed pane contributes a title. Rotate the small request
+// budget across the whole window list even when the first two have no title.
+priv fn title_queries(w: Workspace, now: u64) -> Vec<(u64, u64)> {
+    let count = last_tab(w)
+    let queries = Vec.new<(u64, u64)>()
+    if count < 2 || !w.sidebar.host.is_empty() { return queries }
+    for offset in 0..count {
+        let slot = (w.sidebar.title_offset + offset) % count + 1
+        if !window_label(w, slot).is_empty() { continue }
+        let .Some(i) = lookup(w, slot) else { continue }
+        let view = w.views[i]
+        if !view.block_label.is_empty() || !view.term.title().is_empty() ||
+            (!view.caption.title.is_empty() && view.caption.title != "Terminal") { continue }
+        if now < w.sidebar.next_titles && !view.program.is_empty() { continue }
+        queries.push((slot, i))
+        if queries.len() == 2 { break }
+    }
+    queries
+}
+
+priv fn update_tabs(mut c: RexControl, mut w: Workspace, now: u64) needs { std.os.Libc, std.sys.Random } {
+    if w.sidebar.entries.is_empty() { return }
+    let queries = title_queries(w, now)
+    for (slot, i) in queries {
+        let id = w.views[i].block_id.clone()
+        w.views[i].program = program_name(mut c, id)
+        w.sidebar.title_offset = slot
+    }
+    if now >= w.sidebar.next_titles { w.sidebar.next_titles = now + 3_000_000_000 }
+    list_tabs(mut w, c.session)
+}
+
+priv fn list_tabs(mut w: Workspace, current: str) {
+    let tabs = Vec.new<TabRow>()
+    if previewing(w) {
+        let p = w.sidebar.preview
+        for i in 0..p.blocks.len() {
+            let name = p.labels.get_cloned(p.blocks[i]) ?? "Terminal"
+            tabs.push(TabRow { slot: i + 1, name, active: i == p.active })
+        }
+    } else if w.sidebar.host.is_empty() && last_tab(w) > 1 {
+        for slot in 1..=last_tab(w) {
+            let name = window_label(w, slot)
+            let .Some(i) = lookup(w, slot) else {
+                if slot <= w.layout.windows.len() {
+                    name = if name.is_empty() { "Unavailable" } else { "$name (unavailable)" }
+                    tabs.push(TabRow { slot, name, active: false })
+                }
+                continue
+            }
+            if name.is_empty() { name = w.views[i].block_label.clone() }
+            if name.is_empty() && w.views[i].caption.title != "Terminal" { name = w.views[i].caption.title.clone() }
+            if name.is_empty() && !w.views[i].term.title().is_empty() { name = session_label(w.views[i].term.title(), true) }
+            if name.is_empty() { name = w.views[i].program.clone() }
+            if name.is_empty() { name = "Terminal" }
+            tabs.push(TabRow { slot, name, active: i == w.active })
+        }
+    }
+    if tabs == w.sidebar.tabs { return }
+    w.sidebar.tabs = move tabs
+    build_directory(mut w.sidebar, current)
+    w.sidebar.first = sidebar_first(w)
+    w.status_dirty = true
+}

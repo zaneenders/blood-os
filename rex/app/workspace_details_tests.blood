@@ -1,0 +1,84 @@
+namespace blood_rex
+
+test "connection commands require local intent and validate labels by encoded length" {
+    let w = action_workspace()
+    for id in ["client.label", "session.connections", "pane.ports", "pane.send_key"] {
+        let msg = std.json.Value.parse("{\"action\":${quoted(id)}}")?
+        assert perform_action(mut w, msg).contains("refused")
+        assert !pane_pending(w) && !actions_open(w)
+    }
+    assert run_client_action(mut w, "client.palette", .Null, false)
+    for cmd in w.actions.menu.items {
+        assert cmd.id != "pane.send_key" && cmd.id != "pane.ports" && cmd.id != "client.label" && cmd.id != "session.connections"
+    }
+    close_menu(mut w)
+    choose_terminal_command(mut w, "Name This Client")
+    handle_paste(mut w, "東京東京東京東京東京東京東京東京東京東京東京")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.actions.menu.error == "Maximum 64 bytes" && !pane_pending(w)
+    handle_key(mut w, 'a', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.panes.command == "client.label" && w.panes.argument.is_empty()
+}
+
+test "listening ports describe only valid TCP rows, including IPv6 and partial results" {
+    let data = std.json.Value.parse(r#"{"status":"ok","truncated":true,"ports":[
+        {"protocol":"tcp","address":"::1","port":8000,"pid":316},
+        {"protocol":"tcp","address":"127.0.0.1","port":9988},
+        {"protocol":"tcp","address":"localhost","port":0},
+        {"protocol":"udp","address":"localhost","port":4200},
+        {"protocol":"tcp","address":"localhost","port":98543}
+    ]}"#)?
+    let rows = Vec.new<RexCommand>()
+    port_rows(data, mut rows)
+    assert rows.len() == 3 && rows[0].title == "[::1]:8000" && rows[0].detail.contains("PID 316")
+    assert rows[1].title == "127.0.0.1:9988" && rows[2].detail == "Partial result"
+    rows.clear()
+    port_rows(std.json.Value.parse(r#"{"status":"unsupported"}"#)?, mut rows)
+    assert rows.len() == 1 && rows[0].title.contains("unavailable")
+}
+
+test "live connection details reflect this client, dismiss safely and send keys only on explicit request" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "workspace-details")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(104, 30, 10, 19)
+        t.attach(mut client, "Desk", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        choose_terminal_command(mut client.state, "Name This Client", "Studio")
+        remote_step(mut t, mut client)?
+        assert client.state.notice == "Client label saved"
+        choose_terminal_command(mut client.state, "Show Connected Clients")
+        remote_step(mut t, mut client)?
+        assert client.state.actions.menu.kind == .Details
+        let rows = client.state.actions.menu.items
+        assert rows.len() >= 2 && rows[0].detail.contains("API")
+        let found = for item in rows { if item.title == "Studio" && item.detail.contains("You") { break true } } else { false }
+        assert found
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        choose_terminal_command(mut client.state, "Show Listening Ports")
+        remote_step(mut t, mut client)?
+        assert client.state.actions.menu.kind == .Details && !client.state.actions.menu.items.is_empty()
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        choose_terminal_command(mut client.state, "Show Connected Clients")
+        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        client.paste("DONT_SEND_THIS")
+        remote_step(mut t, mut client)?
+        assert !actions_open(client.state) && client.take_input().is_empty()
+        client.paste("printf 'SENT_%s\\n' OK")
+        choose_terminal_command(mut client.state, "Send Key to Terminal", "enter")
+        wait_remote(mut t, mut client, "SENT_OK")?
+        choose_terminal_command(mut client.state, "Name This Client")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        assert client.state.notice == "Client label removed"
+    }
+}

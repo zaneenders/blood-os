@@ -1,0 +1,129 @@
+namespace blood_rex
+
+test "window, pane and session pickers keep stable targets through filtering and label collisions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.SystemStdio } {
+        let dir = std.test.TempDir.new_in("/tmp", "workspace-choices")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let c = connect_app(socket)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(120, 36, 10, 22)
+        try {
+            begin_session(mut c, mut w, RexOptions { selection: "From", cwd: home.clone(), create: true })?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let a = active_block(w)
+            test_pane_command(mut c, mut w, mut streams, "pane.rename", "Build")?
+            test_pane_command(mut c, mut w, mut streams, "client.tab.rename", "Development")?
+            test_pane_command(mut c, mut w, mut streams, "pane.split.right", "")?
+            let b = active_block(w)
+            test_pane_command(mut c, mut w, mut streams, "pane.rename", "Build")?
+            assert local_command(mut w, "pane.select", "")
+            handle_paste(mut w, "build")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.actions.menu.kind == .Targets && w.actions.menu.matches.len() == 2
+            assert w.actions.menu.items[0].detail != w.actions.menu.items[1].detail
+            handle_key(mut w, 'a', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            handle_paste(mut w, session_suffix(a))
+            assert w.actions.menu.matches.len() == 1
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            handle_paste(mut w, "FIRST_ONLY")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert active_block(w) == a && std.bytes.eq(w.views[w.active].tx.view_of(), b"FIRST_ONLY")
+            discard_input(mut w.views[w.active])
+            test_pane_command(mut c, mut w, mut streams, "pane.back", "")?
+            assert active_block(w) == b
+            let third = new_rex_window(mut c, w, home)?
+            c.changed = true
+            refresh_rex(mut c, mut w, mut streams)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            assert active_block(w) == third
+            assert local_command(mut w, "client.tab.select", "")
+            handle_paste(mut w, "development")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.panes.command == "client.tab.select" && !w.panes.argument.is_empty()
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert selected_slot(w) == 1 && active_block(w) == b
+            assert local_command(mut w, "pane.swap", "")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.actions.menu.matches.len() == 2
+            focus_view(mut w, block_index(w, third) ?? 0)
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert !pane_pending(w) && !actions_open(w) && w.notice == "Action target changed"
+            let other = connect_app(socket)?
+            defer close_control(move other)
+            let peer = Workspace {}
+            let _ = attach_rex(mut other, mut peer, RexOptions { create: true, selection: "To", cwd: home.clone() })?
+            assert local_command(mut w, "client.tab.transfer", "")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.actions.menu.items.len() == 1 && w.actions.menu.items[0].id == other.session
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert !actions_open(w) && !pane_pending(w)
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}
+
+test "detaching preserves the running process, restores it beside the selected pane and refuses a stale restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.SystemStdio } {
+        let dir = std.test.TempDir.new_in("/tmp", "pane-restore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let c = connect_app(socket)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(120, 36, 10, 22)
+        try {
+            begin_session(mut c, mut w, RexOptions { selection: "Detach", cwd: home.clone(), create: true })?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let anchor = active_block(w)
+            test_pane_command(mut c, mut w, mut streams, "pane.split.right", "")?
+            let id = active_block(w)
+            test_pane_command(mut c, mut w, mut streams, "pane.rename", "Kept")?
+            let proc = terminal_rpc(mut c, id, "process", "{}")?
+            let pid = number_field(field(proc, "child"), "pid")
+            assert pid != 0
+            for attempt in 0..2u64 {
+                assert local_command(mut w, "pane.detach", "")
+                handle_paste(mut w, "must not spill")
+                assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+                assert active_block(w) == anchor && w.views.len() == 1 && !input_pending(w.views[w.active])
+                assert local_command(mut w, "pane.restore", "")
+                assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+                assert w.actions.menu.kind == .Targets && w.actions.menu.items.len() == 1
+                assert w.actions.menu.items[0].id == id && w.actions.menu.items[0].title == "Kept"
+                handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                if attempt == 1 {
+                    let peer = connect_control(socket)?
+                    defer close_control(move peer)
+                    let screen = Workspace {}
+                    let _ = attach_rex(mut peer, mut screen, RexOptions { selection: c.session.clone(), exact: true })?
+                    let _ = restore_detached(mut peer, quoted(anchor), id)?
+                    handle_paste(mut w, "cancel me")
+                    assert !service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+                    assert w.notice.contains("no longer detached") && !input_pending(w.views[w.active])
+                    c.changed = true
+                    refresh_rex(mut c, mut w, mut streams)?
+                    sync_rex(mut c, mut w, mut streams, home)?
+                } else { assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())? }
+                assert active_block(w) == id && streams.len() == 2 && w.views[w.active].block_label == "Kept"
+                let current = terminal_rpc(mut c, id, "process", "{}")?
+                assert number_field(field(current, "child"), "pid") == pid
+            }
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}

@@ -1,0 +1,69 @@
+namespace desktop
+
+test "Rex uses the program title and keeps the session label through title and focus changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let temp = std.test.TempDir.new_in("/tmp", "rail")?
+                defer std.test.TempDir.close_quiet(move temp)
+                let home = temp.path()
+                let socket = "$home/rex.sock"
+                let server = private_server(home, socket)?
+                defer stop_server(move server)
+                let grid = [0u32; 4]
+                assert linuxvt.Console.offscreen(mut grid, 1601, 1003, 18)
+                defer linuxvt.Console.close()
+                let w = layout(1601, 1003, grid[2].to_u64(), grid[3].to_u64(), true)
+                load_interface_font(mut w.client)
+                w.native_desktop = true
+                toggle_size(mut w)
+                let t = blood_rex.Transport.new(socket, home)
+                defer blood_rex.Transport.close(move t)
+                for (name, title, state) in [("tools", "bash ~/src", ""), ("research", "Read the docs", "idle"),
+                    ("editor", "Fix parser | tools", "working")] {
+                    t.attach(mut w.client, name, .Create)?
+                    expect(mut w, mut t, "blood-os >")?
+                    handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                    let status = if state.is_empty() { "" } else { "\\033]7501;state=$state:app=codex\\007" }
+                    let spinner = if state == "working" { "⠴ " } else { "" }
+                    // Suppress Bash's own title update when it prints the next prompt.
+                    desktop_paste(mut w, "unset PROMPT_COMMAND; printf '$status\\033]0;$spinner$title\\007'")
+                    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                    let deadline = std.perf.now_ns() + 3_000_000_000
+                    loop {
+                        desktop_turn(mut w, mut t, std.perf.now_ns())
+                        if w.client.window_caption() == title && w.client.codex_active() == !state.is_empty() { break }
+                        assert std.perf.now_ns() < deadline
+                        let _ = std.sys.SleepSys.usleep(5000)
+                    }
+                    assert w.client.label() == name
+                }
+                // The third session spans more than one turn's discovery budget.
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                let wall = canvas(w)
+                wallpaper(mut wall)
+                let frame = canvas(w)
+                compose(mut frame, wall, w)
+                assert frame.pixels.contains(0xfff8f8f9) && frame.pixels.contains(0xff27282e)
+                // No wallpaper at either edge even when the display ends mid-cell.
+                assert frame.pixels[w.width*(w.height-1)] == 0xff14101f
+                assert frame.pixels[frame.pixels.len()-1] == 0xff14101f
+                let id = w.client.session()
+                handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                assert w.client.window_caption() == "editor"
+                handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                desktop_paste(mut w, "printf '\\033]0;Second title\\007'")
+                handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                let until = std.perf.now_ns() + 3_000_000_000
+                while w.client.window_caption() != "Second title" {
+                    assert std.perf.now_ns() < until
+                    desktop_turn(mut w, mut t, std.perf.now_ns())
+                    let _ = std.sys.SleepSys.usleep(5000)
+                }
+                assert w.client.label() == "editor" && w.client.session() == id
+            }
+        }
+    }
+}

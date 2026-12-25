@@ -1,0 +1,77 @@
+/// An exact-ID attachment on a new app connection can fetch the server's
+/// session list, view and initial terminal tickets in one round trip.
+namespace blood_rex
+
+priv struct InitialTicket {
+    priv data: std.json.Value,
+    priv deadline: u64,
+}
+
+priv struct RexStartup {
+    priv available: bool = false,
+    priv sequence: u64 = 0,
+    priv events: Vec<QueuedEvent> = [],
+    priv sessions: std.json.Value = .Null,
+    priv session: str = "",
+    priv tickets: Map<str, InitialTicket> = Map.new<str, InitialTicket>(),
+}
+
+priv fn initial_tickets(mut startup: RexStartup, data: std.json.Value, started: u64) {
+    let .Some(rows) = data.get_view("data_tickets") else { return }
+    for i in 0..rows.len() {
+        let .Some(item) = rows.at_view(i) else { continue }
+        if text_field(item, "session_id") != startup.session ||
+            text_field(item, "data_ref_id") != "terminal" ||
+            text_field(item, "subprotocol") != "rex.data.terminal.v1" { continue }
+        let id = text_field(item, "block_id")
+        let ms = number_field(item, "expires_in_ms")
+        if id.is_empty() || ms == 0 || ms > 4294967295 || text_field(item, "ticket").is_empty() { continue }
+        // Start the clock before sending the request, not at reply time.
+        startup.tickets.insert(id, InitialTicket { data: item.to_owned(), deadline: started + ms*1_000_000 })
+    }
+}
+
+priv fn initial_ticket(mut startup: RexStartup, session: str, block: str, now: u64) -> Option<std.json.Value> {
+    if startup.session != session { return .None }
+    let .Some(ticket) = startup.tickets.remove(block) else { return .None }
+    // Leave enough time to connect and present the ticket. Expired or
+    // slow attachments use a fresh ticket from data.connect instead.
+    if now + REX_WAIT_NS >= ticket.deadline { return .None }
+    .Some(ticket.data)
+}
+
+priv fn stale_event(sequence: u64, msg: std.json.Value) -> bool {
+    if sequence == 0 { return false }
+    let at = number_field(msg, "seq")
+    at != 0 && at <= sequence
+}
+
+priv fn bootstrap_rex(mut c: RexControl, watch: bool) -> std.json.Value
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    // Rex may substitute the first available session for preferred_session_id.
+    // An explicit ID list instead returns no view when that ID has gone away.
+    let scope = if watch { "all" } else { "session" }
+    let sid = quoted(c.session)
+    let tickets = r#"[{"creator_name":"com.superlogical.terminal","data_ref_id":"terminal","subprotocol":"rex.data.terminal.v1"}]"#
+    let started = std.perf.now_ns()
+    // A failed bootstrap can have partially attached. Do not retry it on
+    // this connection or reuse any of its tickets for another attachment.
+    errdefer { c.disconnected = true }
+    let result = rpc(mut c, "session.bootstrap",
+        "{\"event_scope\":\"$scope\",\"attach_session_ids\":[$sid],\"data_tickets\":$tickets}")?
+    let .Some(attached) = result.get_view("attached_sessions") else { fail pane_error("Session is no longer available") }
+    if attached.len() != 1 { fail pane_error("Session is no longer available") }
+    let .Some(row) = attached.at_view(0) else { fail pane_error("Missing attached session") }
+    let view = field(row, "view")
+    if text_field(view, "session_id") != c.session { fail rex_error("Rex attached to an unexpected session.") }
+    c.startup.session = c.session.clone()
+    if watch { c.startup.sessions = field(field(result, "attach_all"), "sessions") }
+    initial_tickets(mut c.startup, result, started)
+    c.revision = number_field(view, "revision")
+    c.activity.watching = watch
+    let events = std.mem.take(mut c.startup.events)
+    for event in events { control_event(mut c, event.data, event.bytes)? }
+    if c.ended { fail pane_error("Session closed during attachment") }
+    view
+}

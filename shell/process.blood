@@ -1,0 +1,108 @@
+/// Linux foreground pipelines. Only the children change descriptors.
+namespace blood_shell
+
+priv extern service Linux {
+    fn cd(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
+    fn fork() -> i32 = "fork";
+    fn dup(fd: i32, dest: i32) -> i32 = "dup2";
+}
+
+priv fn close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn redirect(path: str, fd: i32, flags: i32) -> bool needs { Linux, std.os.Libc, std.sys.Stdio } {
+    let file = std.os.Libc.open(path, flags, 0o666) ?? -1i32
+    if file == fd { return true }
+    let ok = file >= 0 && Linux.dup(file, fd) >= 0
+    close_fd(file)
+    if !ok { std.sys.Stdio.eprintln("bsh: cannot redirect $path") }
+    ok
+}
+
+priv fn launch(args: Vec<str>, env: std.sys.EnvMap) -> u8 needs { std.sys.ProcSys, std.sys.Stdio } {
+    let name = args[0]
+    let paths: Vec<str> = if name.contains("/") { [""] } else { (env.get("PATH") ?? "/usr/bin:/bin").split(":") }
+    let denied = false
+    for dir in paths {
+        let path = if dir.is_empty() { "$name" } else { "$dir/$name" }
+        try { std.sys.exec_replace(path, args, env)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EACCES { denied = true }
+                else if code != std.os.ENOENT && code != std.os.ENOTDIR {
+                    std.sys.Stdio.eprintln("bsh: $path (errno $code)")
+                    return 126
+                }
+            },
+        }
+    }
+    if denied { std.sys.Stdio.eprintln("bsh: $name: permission denied"); return 126 }
+    std.sys.Stdio.eprintln("bsh: $name: command not found")
+    127
+}
+
+priv fn child(stage: Stage, env: std.sys.EnvMap, input: i32, pair: std.sys.PipePair) -> u8
+    needs { Linux, std.sys.ProcSys, std.sys.Stdio, std.os.Libc }
+{
+    for sig in [std.os.SIGINT, std.os.SIGQUIT, std.sys.SIGPIPE] { let _ = std.sys.ProcSys.signal(sig, std.os.SIG_DFL) }
+    close_fd(pair.read)
+    if input >= 0 && Linux.dup(input, 0) < 0 { return 1 }
+    if pair.write >= 0 && Linux.dup(pair.write, 1) < 0 { return 1 }
+    close_fd(input)
+    close_fd(pair.write)
+    if stage.input is .Some(path) { if !redirect(path, 0, std.os.O_RDONLY) { return 1 } }
+    if stage.output is .Some(path) {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | (if stage.append { std.os.O_APPEND } else { std.os.O_TRUNC })
+        if !redirect(path, 1, flags) { return 1 }
+    }
+    launch(stage.args, env)
+}
+
+priv fn reap(pid: i32) -> u8 needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        try {
+            let _ = std.sys.ProcSys.wait(pid, mut status, 0)?
+            match std.sys.wait_exit(status.value) {
+                .Code { code } => return code,
+                .Signal { number } => return 128u8 + number,
+                .Unknown => continue,
+            }
+        } catch {
+            std.os.Errno { code } => if code != std.os.EINTR { return 1 },
+        }
+    }
+}
+
+priv fn pipeline(stages: Vec<Stage>, env: std.sys.EnvMap) -> u8
+    needs { Linux, std.sys.ProcSys, std.sys.Stdio, std.os.Libc }
+{
+    let pids = Vec.new<i32>()
+    let input = -1i32
+    for i in 0..stages.len() {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        if i + 1 < stages.len() {
+            let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC) ?? break
+        }
+        let pid = Linux.fork()
+        if pid == 0 {
+            let rc = child(stages[i], env, input, pair)
+            std.sys.ProcSys._exit(rc.to_i32())
+        }
+        close_fd(input)
+        close_fd(pair.write)
+        input = pair.read
+        if pid < 0 { break }
+        pids.push(pid)
+    }
+    close_fd(input)
+    if pids.len() != stages.len() {
+        std.sys.Stdio.eprintln("bsh: could not start pipeline")
+        for pid in pids { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+        for pid in pids { let _ = reap(pid) }
+        return 1
+    }
+    let result = 0u8
+    for pid in pids { result = reap(pid) }
+    result
+}

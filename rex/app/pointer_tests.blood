@@ -1,0 +1,185 @@
+namespace blood_rex
+
+test "relative motion preserves fractions and clamps to the resized pixel grid" {
+    let w = pair()
+    pointer_motion(mut w, 0.25, 0.5, false, 0)
+    assert w.pointer.x == 324.25 && w.pointer.y == 184.5 && w.pointer.visible
+    pointer_motion(mut w, 0.75, 0.5, false, 0)
+    assert w.pointer.x == 325.0 && w.pointer.y == 185.0
+    pointer_motion(mut w, -10000.0, 10000.0, false, 0)
+    assert w.pointer.x == 0.0 && w.pointer.y == 383.0
+    pointer_motion(mut w, 2000.0, 10000.0, true, 0)
+    assert w.pointer.x == 639.0 && w.pointer.y == 383.0
+    display_size(mut w, 40, 12, 320, 192)
+    assert w.pointer.x == 319.0 && w.pointer.y == 191.0
+    assert w.views[0].tx.is_empty()
+    handle_key(mut w, 'a', 0, terminal.KEY_PRESS, .None)
+    assert !w.pointer.visible && w.pointer.dirty
+    pointer_motion(mut w, -0.1, 0.0, false, 0)
+    assert w.pointer.visible && w.pointer.x > 318.0
+}
+
+test "native pointer uses the same coordinates for motion, dragging, release and wheel" {
+    let w = pair()
+    w.rex = true
+    w.views[0].block_id = "block:1"
+    receive_bytes(mut w.views[0], b"\x1b[?1003h\x1b[?1006h", 1)
+    pointer_motion(mut w, 8.0, 32.0, true, 0)
+    pointer_motion(mut w, 1.0, 0.0, false, 0)
+    pointer_button(mut w, 0x110, true, 0)
+    pointer_motion(mut w, 16.0, 16.0, false, 0)
+    pointer_button(mut w, 0x110, false, 0)
+    pointer_report(mut w, .Wheel(-60.0), 0)
+    pointer_report(mut w, .Wheel(-60.0), 0)
+    assert (w.views[0].tx.to_str() ?? "") ==
+        "\x1b[<35;2;3M\x1b[<0;2;3M\x1b[<32;4;4M\x1b[<0;4;4m\x1b[<64;4;4M"
+    w.views[0].tx.clear()
+    pointer_button(mut w, 0x111, true, terminal.MOD_CTRL)
+    pointer_report(mut w, .Reset, 0)
+    assert !w.pointer.visible && held_button(w.pointer) is .None
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<18;4;4M\x1b[<18;4;4m"
+    assert w.views[0].pressed[2] is .None
+}
+
+test "pixel mode tracks within a cell and passes exact pixels to Rex" {
+    let w = pair()
+    w.rex = true
+    w.cell_width = 13
+    w.cell_height = 23
+    receive_bytes(mut w.views[0], b"\x1b[?1003h\x1b[?1016h", 1)
+    pointer_motion(mut w, 7.0, 19.0, true, 0)
+    pointer_motion(mut w, 8.0, 19.0, true, 0)
+    pointer_button(mut w, 0x112, true, 0)
+    pointer_button(mut w, 0x112, false, 0)
+    assert (w.views[0].tx.to_str() ?? "") ==
+        "\x1b[<35;7;19M\x1b[<35;8;19M\x1b[<1;8;19M\x1b[<1;8;19m"
+}
+
+test "typing hides the pointer and restores center scrolling without losing its position" {
+    let w = pair()
+    receive_bytes(mut w.views[0], b"\x1b[?1049h\x1b[?1000h\x1b[?1006h", 1)
+    pointer_motion(mut w, 10.0, 330.0, true, 0)
+    console_scroll(mut w, 1, 0)
+    handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+    console_scroll(mut w, 1, 0)
+    assert !w.pointer.visible && w.pointer.x == 10.0 && w.pointer.y == 330.0
+    pointer_motion(mut w, 1.0, 0.0, false, 0)
+    console_scroll(mut w, 1, 0)
+    assert (w.views[0].tx.to_str() ?? "") ==
+        "\x1b[<64;2;21Mx\x1b[<64;41;12M\x1b[<64;2;21M"
+}
+
+test "hidden wheel targets the text terminal center without the status row" {
+    let w = Workspace { rex: true, console: true, cols: 120, rows: 40 }
+    add_view(mut w, 1)
+    assert content_cols(w) == 120 && content_rows(w) == 39
+    receive_bytes(mut w.views[0], b"\x1b[?1049h\x1b[?1002h\x1b[?1006h", 1)
+    console_scroll(mut w, 1, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<64;61;20M"
+    w.views[0].tx.clear()
+    receive_bytes(mut w.views[0], b"\x1b[?1016h", 2)
+    console_scroll(mut w, -1, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<65;484;312M"
+}
+
+test "the text pointer waits for synchronized output before restoring a row" {
+    let w = pair()
+    w.console = true
+    w.native_keys = true
+    let host = vt.Terminal.new(24, 80)
+    let out = std.bytes.Bytes.new()
+    receive_bytes(mut w.views[0], b"finished", 1)
+    pointer_motion(mut w, 8.0, 1.0, true, 0)
+    paint(mut w, mut out, 2)
+    host.feed(out.view_of())
+    receive_bytes(mut w.views[0], b"\x1b[?2026h\rpartial", 3)
+    pointer_motion(mut w, 40.0, 17.0, true, 0)
+    paint(mut w, mut out, 4)
+    assert out.is_empty() && w.pointer.dirty
+    receive_bytes(mut w.views[0], b"\rcomplete\x1b[?2026l", 5)
+    paint(mut w, mut out, 6)
+    host.feed(out.view_of())
+    assert host.row_text(0) == "complete" && host.row_text(1) == "     +"
+    assert !w.pointer.dirty
+}
+
+test "text-mode pointer motion restores content, the bar and the keyboard cursor" {
+    let w = pair()
+    w.console = true
+    w.native_keys = true
+    let host = vt.Terminal.new(24, 80)
+    let out = std.bytes.Bytes.new()
+    receive_bytes(mut w.views[0], b"abcde", 0)
+    pointer_motion(mut w, 8.0, 1.0, true, 0)
+    paint(mut w, mut out, 1)
+    host.feed(out.view_of())
+    assert host.row_text(0) == "a+cde" && host.cursor().col == 5
+    pointer_motion(mut w, 8.0, 383.0, true, 0)
+    paint(mut w, mut out, 2)
+    host.feed(out.view_of())
+    assert host.row_text(0) == "abcde" && host.row_text(23).contains("+LOOD-REX")
+    handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
+    paint(mut w, mut out, 3)
+    host.feed(out.view_of())
+    assert host.row_text(23).contains("BLOOD-REX") && host.cursor().col == 5
+    assert (w.views[0].tx.to_str() ?? "") == "x"
+    paint(mut w, mut out, 4)
+    assert out.is_empty()
+}
+
+test "native clicks select sidebar sessions without reaching the foreground terminal" {
+    let w = pair()
+    w.rex = true
+    receive_bytes(mut w.views[0], b"\x1b[?1003h\x1b[?1006h", 1)
+    toggle_sidebar(mut w)
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"one"},{"session_id":"b","label":"two"}]"#)?
+    build_directory(mut w.sidebar, "a")
+    pointer_motion(mut w, 450.0, 56.0, true, 0)
+    pointer_button(mut w, 0x110, true, 0)
+    pointer_button(mut w, 0x110, false, 0)
+    assert w.sidebar.target == .Some("b")
+    assert w.views[0].tx.is_empty()
+}
+
+test "the session hint is clickable exactly where it was drawn" {
+    let w = pair()
+    w.rex = true
+    let out = std.bytes.Bytes.new()
+    paint(mut w, mut out, 1)
+    let (start, end) = w.session_link ?? (0u64, 0u64)
+    assert end - start == "Super+/ sessions   ".len()
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, end, 23, 0, 0, 0)
+    assert !w.sidebar.open
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, start, 23, 0, 0, 0)
+    assert w.sidebar.open
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, end - 1, 23, 0, 0, 0)
+    assert !w.sidebar.open
+}
+
+test "native pointer motion within a text cell avoids redundant frames" {
+    let w = pair()
+    w.console = true
+    w.native_keys = true
+    let out = std.bytes.Bytes.new()
+    pointer_motion(mut w, 16.0, 16.0, true, 0)
+    paint(mut w, mut out, 1)
+    assert !w.pointer.dirty && !out.is_empty()
+    pointer_motion(mut w, 17.0, 20.0, true, 0)
+    paint(mut w, mut out, 2)
+    assert !w.pointer.dirty && out.is_empty()
+    pointer_motion(mut w, 24.0, 20.0, true, 0)
+    assert w.pointer.dirty
+}
+
+test "disabled pointer ignores all native reports and terminal-emulator mice keep their own cursor" {
+    let w = with_history()
+    w.mouse = false
+    pointer_motion(mut w, 3.0, 1.0, false, 0)
+    pointer_button(mut w, 0x110, true, 0)
+    pointer_report(mut w, .Scroll { value: -24.0, finger: true }, 0)
+    assert !w.pointer.visible && !w.pointer.placed && w.views[0].term.viewport_offset() == 0
+    w.mouse = true
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"\x1b[<35;4;4M", false, 1)
+    assert !w.pointer.visible && !w.pointer.placed
+}

@@ -1,0 +1,72 @@
+/// Proportional label masks supplied by the desktop. Terminal glyphs
+/// remain available when the interface font could not be loaded.
+namespace blood_rex
+
+@derive(Copy)
+pub struct LetterPixel {
+    pub x: i32,
+    pub y: i32,
+    pub alpha: u8,
+}
+
+pub struct Letter {
+    pub advance: u64,
+    pub dots: Vec<LetterPixel> = [],
+}
+
+pub const LETTERS: u64 = 95
+
+priv fn letter_index(cp: u32, style: u64) -> u64 {
+    let code = if cp >= 32 && cp <= 126 { cp } else { '?' }
+    LETTERS * style + code.to_u64() - 32
+}
+
+priv fn label_width(c: Canvas, text: str, style: u64) -> u64 {
+    let n = 0u64
+    for cp in text.chars() { n += c.letters[letter_index(cp, style)].advance }
+    n
+}
+
+priv fn put_letter(mut pixels: [u32], stride: u64, x: u64, mid: u64, letter: Letter, ink: u32) {
+    for dot in letter.dots {
+        let px = x.to_i64() + dot.x.to_i64()
+        let py = mid.to_i64() + dot.y.to_i64()
+        if px < 0 || py < 0 || px >= stride.to_i64() || py >= (pixels.len/stride).to_i64() { continue }
+        let at = py.to_u64() * stride + px.to_u64()
+        pixels[at] = composite(ink, pixels[at], dot.alpha.to_u32())
+    }
+}
+
+priv fn put_label(mut c: Canvas, x: u64, mid: u64, room: u64, text: str, style: u64, ink: u32) {
+    let width = label_width(c, text, style)
+    paint_label(mut c.pixels.view_of_mut(), c.width, c.letters, x, mid, room, text, style, ink, width > room)
+}
+
+pub fn Client.interface_label(c: Client, mut pixels: [u32], stride: u64, x: u64, mid: u64, room: u64,
+    text: str, ink: u32, bold: bool) -> bool {
+    let canvas = c.state.graphics.canvas
+    if stride == 0 || canvas.letters.is_empty() || std.text.char_count(text) != text.len() { return false }
+    let style = if bold { 1u64 } else { 0u64 }
+    paint_label(mut pixels, stride, canvas.letters, x, mid, room, text, style, ink, label_width(canvas, text, style) > room)
+    true
+}
+
+priv fn paint_label(mut pixels: [u32], stride: u64, letters: Vec<Letter>, x: u64, mid: u64,
+    room: u64, text: str, style: u64, ink: u32, ellipsis: bool) {
+    let dot = letter_index('.', style)
+    let pad = if ellipsis { letters[dot].advance * 3 } else { 0u64 }
+    if pad > room { return }
+    let pen = x
+    for cp in text.chars() {
+        let idx = letter_index(cp, style)
+        if pen + letters[idx].advance + pad > x + room { break }
+        put_letter(mut pixels, stride, pen, mid, letters[idx], ink)
+        pen += letters[idx].advance
+    }
+    if ellipsis {
+        for i in 0..3u64 {
+            put_letter(mut pixels, stride, pen, mid, letters[dot], ink)
+            pen += letters[dot].advance
+        }
+    }
+}

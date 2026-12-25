@@ -1,0 +1,183 @@
+namespace blood_rex
+
+// A session can contain multiple windows and split panes. Keep the stable
+// block ID with its own title and status, even while another session attaches.
+priv struct ProgramKey {
+    priv block: str,
+    priv split: bool,
+}
+
+@derive(Eq)
+priv struct ProgramRow {
+    priv block: str,
+    priv split: bool = false,
+    priv caption: Caption,
+    priv activity: Activity,
+    priv updated: i64 = 0,
+}
+
+priv fn sync_programs(mut c: RexControl, mut w: Workspace, ready: bool, mut budget: u64, mut working: bool) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let active = active_block(w)
+    let dirty = w.sidebar.active_block != active
+    if !dirty && !w.sidebar.discover && !c.activity.dirty {
+        working = working || w.sidebar.working
+        return false
+    }
+    c.activity.dirty = false
+    w.sidebar.active_block = active.clone()
+    let pending = false
+    // Discover offscreen rows too. A hidden working terminal must still be
+    // reachable through the eye button. Use the shared per-turn RPC budget.
+    for i in 0..w.sidebar.sessions.len() {
+        let .Some(record) = w.sidebar.sessions.at_view(i) else { continue }
+        let sid = text_field(record, "session_id")
+        if sid.is_empty() { continue }
+        if sid == c.session {
+            if !ready { pending = true; continue }
+        } else if session_activity(mut c, sid, mut budget)? is .None { pending = true; continue }
+        let rows = Vec.new<ProgramRow>()
+        let order = c.activity.order.get_cloned(sid) ?? []
+        for key in order {
+            let id = key.block
+            let caption = c.activity.captions.get_cloned(id) ?? Caption {}
+            let activity = c.activity.blocks.get_cloned(id) ?? .None
+            if activity == .Working { working = true }
+            let updated = c.activity.updated.get_cloned(id) ?? 0
+            rows.push(ProgramRow { block: id.clone(), split: key.split, caption, activity, updated })
+        }
+        if w.sidebar.programs.get_view(sid) is .Some(previous) && previous == rows { continue }
+        w.sidebar.programs.insert(sid.clone(), move rows)
+        dirty = true
+    }
+    w.sidebar.discover = pending
+    w.sidebar.working = working
+    if dirty {
+        build_directory(mut w.sidebar, c.session)
+        w.status_dirty = true
+    }
+    pending
+}
+
+priv fn program_matches(panel: Sidebar, sessions: Vec<Session>, query: str) -> Vec<u64> {
+    let matches = session_matches(sessions, query)
+    let needle = std.text.lower(query.trim())
+    if !needle.is_empty() {
+        for i in 0..sessions.len() {
+            if matches.contains(i) { continue }
+            let .Some(rows) = panel.programs.get_cloned(sessions[i].id) else { continue }
+            for row in rows {
+                if std.text.lower(row.caption.title).contains(needle) { matches.push(i); break }
+            }
+        }
+    }
+    matches
+}
+
+// Collapsing a session changes only this directory. Search and the eye
+// still expose its terminals, and clearing the filter restores the fold.
+priv fn toggle_programs(mut w: Workspace, id: str) {
+    if id.is_empty() || w.sidebar.activity_view || !w.sidebar.query.trim().is_empty() { return }
+    let first = sidebar_first(w)
+    if !w.sidebar.collapsed.remove(id) { let _ = w.sidebar.collapsed.insert(id.clone()) }
+    w.sidebar.hover = .None
+    w.sidebar.first = first
+    w.sidebar.scrolled = true
+    let current = w.session_id.clone()
+    build_directory(mut w.sidebar, current)
+    w.status_dirty = true
+}
+
+priv fn expand_programs(mut panel: Sidebar) {
+    let items = std.mem.take(mut panel.entries)
+    let needle = std.text.lower(panel.query.trim())
+    for item in items {
+        if !(item.kind is .Session) { panel.entries.push(item.clone()); continue }
+        if !panel.activity_view && needle.is_empty() && panel.collapsed.contains(item.id) {
+            let folded = item.clone()
+            folded.folded = true
+            panel.entries.push(move folded)
+            continue
+        }
+        let rows = panel.programs.get_cloned(item.id) ?? []
+        if rows.is_empty() {
+            let placeholder = item.clone()
+            placeholder.caption.title = if panel.programs.contains(item.id) { "New Tab" } else { "Loading..." }
+            panel.entries.push(move placeholder)
+            continue
+        }
+        let all = needle.is_empty() || std.text.lower(item.label).contains(needle) || std.text.lower(item.id).contains(needle)
+        let continued = false
+        for row in rows {
+            if !all && !std.text.lower(row.caption.title).contains(needle) { continue }
+            let entry = item.clone()
+            entry.block = row.block.clone()
+            entry.split = row.split
+            entry.caption = row.caption.clone()
+            entry.activity = row.activity
+            entry.updated = row.updated
+            entry.current = item.current && row.block == panel.active_block
+            entry.continued = continued
+            panel.entries.push(move entry)
+            continued = true
+        }
+    }
+}
+
+priv fn activity_group(state: Activity) -> str {
+    match state {
+        .None | .Idle => "",
+        .Working => "Working",
+        .Done => "Done",
+        _ => "Needs attention",
+    }
+}
+
+priv fn activity_directory(mut panel: Sidebar) {
+    let entries = std.mem.take(mut panel.entries)
+    entries.sort_by(|a: DirectoryEntry, b: DirectoryEntry| -> std.Ordering { b.updated.cmp(a.updated) })
+    for group in ["Needs attention", "Working", "Done"] {
+        let heading = false
+        for item in entries {
+            if !(item.kind is .Session) || activity_group(item.activity) != group { continue }
+            if !heading {
+                panel.entries.push(DirectoryEntry { kind: .Heading, label: group.clone() })
+                heading = true
+            }
+            panel.entries.push(item.clone())
+        }
+    }
+    if panel.entries.is_empty() { panel.entries.push(panel_note("No activity")) }
+}
+
+priv fn activity_age(wall: i64, updated: i64) -> str {
+    if updated <= 0 || wall <= 0 { return "" }
+    let minutes = (std.num.max(wall, updated)-updated)/60_000_000_000
+    if minutes == 0 { "now" } else if minutes < 60 { "${minutes}m" }
+    else if minutes < 1440 { "${minutes/60}h" } else { "${minutes/1440}d" }
+}
+
+pub fn Client.activity_view(c: Client) -> bool { c.state.sidebar.activity_view }
+
+pub fn Client.toggle_activity(mut c: Client) {
+    let _ = toggle_activity_view(mut c.state)
+}
+
+priv fn toggle_activity_view(mut w: Workspace) -> bool {
+    if !tools_available(w) || !action_available(w) || w.actions.waiting { return false }
+    if !w.sidebar.open { toggle_sidebar(mut w) }
+    focus_terminal(mut w)
+    let first = sidebar_first(w)
+    let current = w.session_id.clone()
+    let overview = !w.sidebar.activity_view
+    if overview { w.sidebar.saved_first = first }
+    w.sidebar.activity_view = overview
+    w.sidebar.first = if overview { 0 } else { w.sidebar.saved_first }
+    w.sidebar.scrolled = !overview
+    w.sidebar.hover = .None
+    w.sidebar.action = .None
+    build_directory(mut w.sidebar, current)
+    w.status_dirty = true
+    true
+}

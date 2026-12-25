@@ -1,0 +1,237 @@
+/// The display owns the current text in memory. A private Unix socket
+/// allows local editors to copy and paste even when Rex owns their PTY.
+namespace desktop
+
+priv const CLIP_LIMIT: u64 = 4_194_304 - 12
+
+priv struct Clipboard {
+    priv path: str = "", priv text: str = "",
+    priv revision: u64 = 0, priv origin: u64 = 0,
+}
+
+priv fn set_clipboard(mut clip: Clipboard, move text: str, origin: u64) {
+    clip.revision += 1
+    clip.origin = origin
+    clip.text = move text
+}
+
+priv struct ClipPeer {
+    priv fd: std.os.Fd, priv until: u64,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(), priv sent: u64 = 0,
+}
+
+priv struct ClipHub {
+    priv path: str, priv uid: u32, priv inode: u64, priv listener: std.os.Fd,
+    priv peers: Vec<ClipPeer>,
+}
+
+priv fn open_clipboard(runtime: str, native: bool) -> ClipHub needs { std.os.Libc } fails { std.os.Errno } {
+    let uid = std.os.current_euid() ?? fail std.os.Errno { code: 13 }
+    let dir = std.os.lstat(runtime)?
+    if !runtime.starts_with("/") || std.sys.stat_uid(dir) != uid || (std.sys.stat_mode(dir) & 0xf03f) != 0x4000 {
+        fail std.os.Errno { code: 13 }
+    }
+    // The native address survives a clean logout for long-lived Rex
+    // shells. Never displace an existing listener or share with a nested UI.
+    let private_path = "$runtime/blood-clip-${std.os.current_pid()}"
+    let path = if native { "$runtime/blood-clipboard" } else { private_path.clone() }
+    let listener = try { std.os.unix_listen_with_mode(path, 4, 0o600)? } catch {
+        std.os.Errno { code } => {
+            if !native { fail std.os.Errno { code } }
+            path = private_path.clone()
+            std.os.unix_listen_with_mode(path, 4, 0o600)?
+        },
+    }
+    errdefer std.os.close_quiet(move listener)
+    errdefer std.os.unlink_quiet(path)
+    std.os.set_nonblocking(listener)?
+    let inode = std.sys.stat_ino(std.os.lstat(path)?)
+    ClipHub { path, uid, inode, listener: move listener, peers: Vec.new_linear<ClipPeer>() }
+}
+
+priv fn start_clipboard(mut w: Workspace, mut t: blood_rex.Transport) -> Vec<ClipHub>
+    needs { std.os.Libc, std.sys.Env }
+{
+    let result = Vec.new_linear<ClipHub>()
+    let uid = std.os.current_euid() ?? return move result
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/$uid"
+    let hub = open_clipboard(runtime, w.native_desktop) ?? {
+        diagnose(mut w, .ClipboardUnavailable)
+        return move result
+    }
+    w.status.clip.path = hub.path.clone()
+    t.local_clipboard(hub.path)
+    result.push_linear(move hub)
+    move result
+}
+
+priv fn close_clipboard(move service: Vec<ClipHub>) needs { std.os.Libc } {
+    for hub in move service { close_hub(move hub) }
+}
+
+priv fn close_hub(move hub: ClipHub) needs { std.os.Libc } {
+    let ClipHub { path, inode, listener, peers, .. } = move hub
+    std.os.close_quiet(move listener)
+    for p in move peers { std.os.close_quiet(move p.fd) }
+    if (try std.os.lstat(path)).ok() is .Some(st) && std.sys.stat_ino(st) == inode { std.os.unlink_quiet(path) }
+}
+
+// One length-prefixed UTF-8 message per connection. The read request uses
+// the reserved length 0xffffffff. A write is acknowledged only on success.
+priv fn clip_message(bytes: std.bytes.Bytes) -> Option<str> {
+    if bytes.len() < 4 { return .None }
+    let data = bytes.view_of()
+    let len = std.bytes.load_u32_le(data, 0).to_u64()
+    if len > CLIP_LIMIT || bytes.len() != len + 4 { return .None }
+    let value = std.text.from_utf8_slice(data[4..data.len]) ?? return .None
+    if value.contains("\x00") { return .None }
+    .Some(move value)
+}
+
+priv fn serve_clip(mut p: ClipPeer, mut clip: Clipboard) -> bool needs { std.os.Libc } {
+    if p.output.is_empty() {
+        let buf: [u8; 16384] = [0u8; 16384]
+        for attempt in 0..8u64 {
+            let n = try { std.os.Libc.read(p.fd.borrow().raw_fd(), mut buf)? } catch {
+                std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR,
+            }
+            if n <= 0 { return false }
+            p.input.push_bytes(buf[0..n.to_u64()])
+            if p.input.len() < 4 { continue }
+            let size = std.bytes.load_u32_le(p.input.view_of(), 0).to_u64()
+            if size == 0xffffffff && p.input.len() == 4 {
+                p.output.push_u32_le(clip.text.len().to_u32())
+                p.output.push_str(clip.text)
+                break
+            }
+            if size > CLIP_LIMIT { return false }
+            if p.input.len() < size+4 { continue }
+            let .Some(text) = clip_message(p.input) else { return false }
+            set_clipboard(mut clip, move text, 0)
+            p.output.push_u32_le(0)
+            break
+        }
+        if p.output.is_empty() { return true }
+    }
+    let end = std.num.min(p.sent+131072, p.output.len())
+    let n = try { std.os.send(p.fd, p.output.view_of()[p.sent..end])? } catch {
+        std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR,
+    }
+    p.sent += n
+    n > 0 && p.sent < p.output.len()
+}
+
+priv fn clip_clients(mut hub: ClipHub, mut clip: Clipboard, now: u64) needs { std.os.Libc } {
+    for i in 0..4u64 {
+        if hub.peers.len() >= 4 { break }
+        let fd = std.os.accept_nonblocking(hub.listener) ?? break
+        if (try std.os.unix_peer(fd)).ok() is .Some(peer) && peer.uid() == hub.uid {
+            hub.peers.push_linear(ClipPeer { fd: move fd, until: now+2_000_000_000 })
+        } else { std.os.close_quiet(move fd) }
+    }
+    let i = 0u64
+    while i < hub.peers.len() {
+        if now < hub.peers[i].until && serve_clip(mut hub.peers[i], mut clip) { i += 1; continue }
+        let gone = hub.peers.swap_remove(i) ?? break
+        std.os.close_quiet(move gone.fd)
+    }
+}
+
+priv fn watch_clipboard(hub: ClipHub, mut items: [std.os.PollFd], offset: u64) -> u64 {
+    if items.len <= offset { return offset }
+    let n = offset
+    if hub.peers.len() < 4 {
+        items[n] = std.os.PollFd { fd: hub.listener.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }
+        n += 1
+    }
+    for peer in hub.peers {
+        if n == items.len { break }
+        let events = if peer.output.is_empty() { std.os.POLLIN } else { std.os.POLLOUT }
+        items[n] = std.os.PollFd { fd: peer.fd.borrow().raw_fd(), events, revents: 0 }
+        n += 1
+    }
+    n
+}
+
+priv fn share_selection(mut clip: Clipboard, mut host: WayHost, space: u64, now: u64) needs { std.os.Libc } {
+    for server in mut host.servers {
+        if server.share_text(clip.revision, clip.origin == space, clip.text, now) is .Some(text) {
+            set_clipboard(mut clip, move text, space)
+        }
+    }
+}
+
+priv fn publish_copy(mut clip: Clipboard, mut client: blood_rex.Client) {
+    if client.take_copy() is .Some(text) { set_clipboard(mut clip, move text, 0) }
+}
+
+priv fn clipboard_turn(mut service: Vec<ClipHub>, mut w: Workspace, mut host: WayHost, now: u64) needs { std.os.Libc } {
+    publish_copy(mut w.status.clip, mut w.client)
+    for hub in mut service { clip_clients(mut hub, mut w.status.clip, now) }
+    share_selection(mut w.status.clip, mut host, w.space, now)
+    w.client.receive_copy(w.status.clip.revision, w.status.clip.text)
+}
+
+priv fn clip_exchange(path: str, request: std.bytes.Bytes) -> Option<str> needs { std.os.Libc } {
+    if !path.starts_with("/") { return .None }
+    let fd = std.os.unix_connect_nonblocking(path) ?? return .None
+    defer std.os.close_quiet(move fd)
+    let peer = std.os.unix_peer(fd) ?? return .None
+    if std.os.current_euid() != .Some(peer.uid()) { return .None }
+    let until = std.perf.now_ns() + 2_000_000_000
+    let sent = 0u64
+    let result = std.bytes.Bytes.new()
+    let buf: [u8; 16384] = [0u8; 16384]
+    while std.perf.now_ns() < until {
+        let sending = sent < request.len()
+        let mask = if sending { std.os.POLLOUT } else { std.os.POLLIN }
+        let fds = std.os.poll_batch(fd.borrow().raw_fd(), mask)
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 100) ?? return .None
+        if ready == 0 { continue }
+        if sending {
+            let n = std.os.send(fd, request.view_of()[sent..request.len()]) ?? return .None
+            if n == 0 { return .None }
+            sent += n
+        } else {
+            let n = std.os.Libc.read(fd.borrow().raw_fd(), mut buf) ?? return .None
+            if n <= 0 { return .None }
+            result.push_bytes(buf[0..n.to_u64()])
+            if result.len() < 4 { continue }
+            let size = std.bytes.load_u32_le(result.view_of(), 0).to_u64()
+            if size > CLIP_LIMIT { return .None }
+            if result.len() >= size+4 { return clip_message(result) }
+        }
+    }
+    .None
+}
+
+priv fn clipboard_cli(copy: bool) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let path = std.sys.Env.var("BLOOD_OS_CLIPBOARD") ?? ""
+    let request = std.bytes.Bytes.new()
+    if copy && !path.is_empty() {
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in_max(mut input, 16384)? != 0 {
+            if input.len() > CLIP_LIMIT { std.sys.Stdio.eprintln("Clipboard text exceeds the transfer limit."); return 1 }
+        }
+        request.push_u32_le(input.len().to_u32())
+        request.push_bytes(input.view_of())
+        if clip_message(request).is_none() { std.sys.Stdio.eprintln("Expected UTF-8 text without NUL."); return 1 }
+    } else { request.push_u32_le(0xffffffff) }
+    let .Some(text) = clip_exchange(path, request) else {
+        std.sys.Stdio.eprintln("Clipboard unavailable. Use a local shell opened in this Blood OS login.")
+        return 1
+    }
+    if !copy {
+        if std.sys.Stdio.is_tty(1) {
+            for cp in text.chars() {
+                if (cp < 32 && cp != 9 && cp != 10 && cp != 13) || (cp >= 127 && cp <= 159) {
+                    std.sys.Stdio.eprintln("Clipboard contains terminal controls. Redirect output to a file or pipe.")
+                    return 1
+                }
+            }
+        }
+        std.sys.Stdio.write_out(text)?
+    }
+    0
+}

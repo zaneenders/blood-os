@@ -1,0 +1,223 @@
+/// The Linux console normally translates Command+0 to the same byte as 0.
+/// Read physical key transitions only on a foreground text VT with a known layout.
+namespace blood_rex
+
+priv service ConsoleSys {
+    fn prepare(mut layout: [u16]) -> i32;
+    fn enter() -> i32;
+    fn leave() -> i32;
+    fn activate(number: u32) -> i32;
+    fn leds(flags: u8) -> i32;
+    fn journal(message: std.ffi.CStr);
+}
+
+/// stdout and stderr both point at the VT. Only record fixed stage messages
+/// in the journal. Never include keystrokes, account names or terminal data.
+priv fn console_log(message: std.ffi.CStr) needs { ConsoleSys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if (std.os.Libc.fstat(0, mut st) ?? -1) != 0 || device_major(std.sys.stat_rdev(st)) != 4 { return }
+    ConsoleSys.journal(message)
+}
+
+/// Wait between probes without reading or consuming keyboard input.
+priv fn retry_console(deadline: u64) -> bool needs { std.os.Libc } {
+    let now = std.perf.now_ns()
+    if now >= deadline { return false }
+    let wait = std.os.poll_batch(-1, 0)
+    let ms = std.num.min(75u64, (deadline - now + 999_999) / 1_000_000)
+    let _ = std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), ms.to_i32()) ?? 0
+    true
+}
+
+priv struct ConsoleKeys {
+    priv active: bool = false,
+    priv seat: PointerSeat = PointerSeat {},
+    priv layout: [u16; 512] = [0u16; 512],
+    priv down: [bool; 128] = [false; 128],
+    priv consumed: [bool; 128] = [false; 128],
+    priv reported: [u32; 128] = [0u32; 128],
+    priv caps_as_ctrl: bool = false,
+    priv leds: u8 = 0,
+    priv extended: u8 = 0,
+}
+
+priv fn enter_console(mut keys: ConsoleKeys, mouse: bool) -> bool needs { ConsoleSys, PointerSys } {
+    if ConsoleSys.enter() != 1 { return false }
+    if mouse && !PointerSys.open(mut keys.seat) {
+        let _ = ConsoleSys.leave()
+        return false
+    }
+    true
+}
+
+priv fn leave_console(mut keys: ConsoleKeys) -> bool needs { ConsoleSys, PointerSys } {
+    PointerSys.close(mut keys.seat)
+    return ConsoleSys.leave() == 1
+}
+
+@derive(Copy)
+priv enum ConsoleEvent {
+    None,
+    Key { code: u32, mods: u8, kind: u8, shifted: Option<u32> },
+    Leds(u8),
+    Activate(u32),
+}
+
+/// KDGKBENT exposes Latin-1, Caps-sensitive letters and encoded Unicode.
+priv fn character(symbol: u16) -> Option<u32> {
+    let tag = symbol >> 8
+    if tag == 0 || tag == 11 {
+        let cp = (symbol & 255).to_u32()
+        if cp >= 32 && cp != 127 { return .Some(cp) }
+    } else if tag >= 16 { return .Some((symbol ^ 0xf000).to_u32()) }
+    .None
+}
+
+priv fn console_special(key: u64, num: bool) -> Option<u32> {
+    if key >= 59 && key <= 68 { return .Some(terminal.KEY_F1 + (key - 59).to_u32()) }
+    if key == 87 || key == 88 { return .Some(terminal.KEY_F1 + (key - 77).to_u32()) }
+    if key >= 71 && key <= 83 && num {
+        return .Some("789-456+1230.".byte(key - 71).to_u32())
+    }
+    match key {
+        1 => .Some(terminal.KEY_ESCAPE),
+        14 => .Some(terminal.KEY_BACKSPACE),
+        15 => .Some(terminal.KEY_TAB),
+        28 | 96 => .Some(terminal.KEY_ENTER),
+        55 => .Some('*'),
+        74 => .Some('-'),
+        78 => .Some('+'),
+        98 => .Some('/'),
+        71 | 102 => .Some(terminal.KEY_HOME),
+        72 | 103 => .Some(terminal.KEY_UP),
+        73 | 104 => .Some(terminal.KEY_PAGE_UP),
+        75 | 105 => .Some(terminal.KEY_LEFT),
+        77 | 106 => .Some(terminal.KEY_RIGHT),
+        79 | 107 => .Some(terminal.KEY_END),
+        80 | 108 => .Some(terminal.KEY_DOWN),
+        81 | 109 => .Some(terminal.KEY_PAGE_DOWN),
+        82 | 110 => .Some(terminal.KEY_INSERT),
+        83 | 111 => .Some(terminal.KEY_DELETE),
+        _ => .None,
+    }
+}
+
+// Track both physical keys so releasing one cannot release the other.
+priv fn left_ctrl(k: ConsoleKeys) -> bool {
+    k.down[29] || (k.caps_as_ctrl && k.down[58])
+}
+
+priv fn caps_locked(k: ConsoleKeys) -> bool {
+    !k.caps_as_ctrl && (k.leds & 4) != 0
+}
+
+priv fn console_mods(k: ConsoleKeys) -> u8 {
+    let mods: u8 = 0
+    if k.down[42] || k.down[54] { mods = mods | terminal.MOD_SHIFT }
+    if left_ctrl(k) || k.down[97] { mods = mods | terminal.MOD_CTRL }
+    if k.down[56] || (k.down[100] && k.layout[100] != 0x0701) { mods = mods | terminal.MOD_ALT }
+    if k.down[125] || k.down[126] { mods = mods | terminal.MOD_SUPER }
+    mods
+}
+
+/// K_MEDIUMRAW encodes release in bit 7. Keys above 127 are three bytes
+/// starting with 0 or 128. Skip the entire extended event, even across reads.
+priv fn console_event(mut k: ConsoleKeys, byte: u8) -> ConsoleEvent {
+    if k.extended != 0 && byte >= 128 { k.extended -= 1; return .None }
+    k.extended = 0
+    let key = (byte & 127).to_u64()
+    if key == 0 { k.extended = 2; return .None }
+    if byte >= 128 {
+        k.down[key] = false
+        k.consumed[key] = false
+        return .None
+    }
+    let kind = if k.down[key] { terminal.KEY_REPEAT } else { terminal.KEY_PRESS }
+    k.down[key] = true
+    if k.consumed[key] { return .None }
+    if key == 58 && k.caps_as_ctrl { return .None }
+    if key == 58 || key == 69 {
+        if kind != terminal.KEY_PRESS { return .None }
+        k.leds = k.leds ^ (if key == 58 { 4u8 } else { 2u8 })
+        return .Leds(k.leds)
+    }
+    let mods = console_mods(k)
+    if key >= 2 && key <= 11 && window_modifier(mods) {
+        // Remember ownership until digit-up, even when Command comes up first.
+        k.consumed[key] = true
+        let code: u32 = if key == 11 { '0' } else { 47 + key.to_u32() }
+        return .Key { code, mods, kind, shifted: .None }
+    }
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let num = ((k.leds & 2) != 0) != shift
+    if console_special(key, num) is .Some(code) {
+        if code >= terminal.KEY_F1 && (mods == terminal.MOD_ALT || mods == (terminal.MOD_CTRL | terminal.MOD_ALT)) {
+            // The keyboard driver normally handles Alt+Fn on virtual consoles.
+            k.down = [false; 128]
+            k.consumed = [false; 128]
+            return .Activate(code - terminal.KEY_F1 + 1)
+        }
+        return .Key { code, mods, kind, shifted: .None }
+    }
+    let altgr = k.down[100] && k.layout[100] == 0x0701
+    let index = if altgr { key + 256 } else { key }
+    let base = k.layout[index]
+    let upper = character(k.layout[index + 128])
+    let .Some(normal) = character(base) else {
+        if shift && upper is .Some(code) { return .Key { code, mods, kind, shifted: .None } }
+        return .None
+    }
+    if caps_locked(k) && (base >> 8) == 11 {
+        return .Key { code: upper ?? normal, mods, kind, shifted: .Some(normal) }
+    }
+    .Key { code: normal, mods, kind, shifted: upper }
+}
+
+priv fn sidebar_shortcut(code: u32, mods: u8) -> bool {
+    mods == terminal.MOD_SUPER && code == '/'
+}
+
+// Key-up can happen on another VT. End the old key sequence before
+// accepting fresh presses, including when the same modifier is still down.
+priv fn reset_console_keys(mut keys: ConsoleKeys, mut w: Workspace) {
+    keys.down = [false; 128]
+    keys.consumed = [false; 128]
+    keys.extended = 0
+    for i in 0..128u64 {
+        let code = std.mem.replace(mut keys.reported[i], 0u32)
+        if code != 0 { handle_key(mut w, code, 0, terminal.KEY_RELEASE, .None, console_origin(i.to_u8())) }
+    }
+}
+
+priv fn console_input(mut keys: ConsoleKeys, mut w: Workspace, data: [u8]) needs { ConsoleSys } {
+    for byte in data {
+        // Preserve the key-down identity across layout and modifier changes.
+        // The Wayland seat separately reads raw transitions from console_event.
+        let index = (byte & 127).to_u64()
+        let release = if byte >= 128 && index != 0 && keys.extended == 0 && keys.down[index] {
+            std.mem.replace(mut keys.reported[index], 0u32)
+        } else { 0u32 }
+        match console_event(mut keys, byte) {
+            .Key { code, mods, kind, shifted } => {
+                let origin = console_origin(byte & 127)
+                if kind == terminal.KEY_PRESS { keys.reported[index] = code }
+                if owns_shortcut(w, code, mods, origin) {
+                    keys.consumed[index] = true
+                }
+                handle_key(mut w, code, mods, kind, shifted, origin)
+                if w.done { break }
+            },
+            .Leds(flags) => { let _ = ConsoleSys.leds(flags) },
+            .Activate(number) => {
+                reset_console_keys(mut keys, mut w)
+                let _ = ConsoleSys.activate(number)
+                w.redraw = true
+            },
+            .None => {
+                if release != 0 {
+                    handle_key(mut w, release, console_mods(keys), terminal.KEY_RELEASE, .None, console_origin(byte & 127))
+                }
+            },
+        }
+    }
+}

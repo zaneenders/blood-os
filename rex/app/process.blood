@@ -1,0 +1,230 @@
+/// Nonblocking Linux PTY transport. The PTY and view vectors always have the same order.
+namespace blood_rex
+
+priv fn dimensions(w: Workspace) -> pty.WinSize {
+    let px = pixels(w)
+    pty.WinSize { rows: content_rows(w).to_u16(), cols: w.cols.to_u16(),
+        xpixel: px.width.to_u16(), ypixel: px.height.to_u16() }
+}
+
+priv fn preferred_shell() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("BLOOD_REX_SHELL") ?? ""
+    if path.starts_with("/") { return path }
+    // Look for the user's Blood installation, independent of the server's PATH.
+    let home = std.sys.home_dir() ?? return ""
+    if !home.starts_with("/") { return "" }
+    std.sys.which("$home/.local/bin/bsh", .BinaryOnly) ?? ""
+}
+
+priv fn start(p: View, size: pty.WinSize, cwd: str, preferred: str, browser: Vec<str>, display_env: Vec<(str, str)>) -> pty.Pty
+    needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError }
+{
+    let slot = p.slot
+    let shell = if preferred.is_empty() { "/bin/bash" } else { preferred.clone() }
+    let overlay: Vec<(str, str)> = [
+        ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "blood-rex"),
+        ("SHELL", shell.clone()), ("BLOOD_REX_WINDOW", "$slot"),
+    ]
+    for (k, v) in display_env { overlay.push((k.clone(), v.clone())) }
+    // WAYLAND_SOCKET is an inherited descriptor and takes precedence over a
+    // display path. It belongs to the parent display, never to this shell.
+    let env: pty.EnvPolicy = if !display_env.is_empty() && std.sys.Env.var("WAYLAND_SOCKET").is_some() {
+        let overrides = overlay.len()
+        for e in std.sys.Env.vars_bytes() {
+            let k = e.key.to_str() ?? continue
+            if k == "WAYLAND_SOCKET" { continue }
+            let replaced = for i in 0..overrides { if overlay[i].0 == k { break true } } else { false }
+            if replaced { continue }
+            let v = e.value.to_str() ?? continue
+            overlay.push((k, v))
+        }
+        .Clear(move overlay)
+    } else { .Overlay(move overlay) }
+    let opts = pty.SpawnOptions { size, env: move env, cwd: cwd.clone() }
+    let program = if browser.is_empty() { shell } else { browser[0].clone() }
+    let args: Vec<str> = if browser.is_empty() { ["-i"] } else { browser.slice(1, browser.len()) }
+    let job = pty.Pty.spawn(program, args, opts)?
+    let fd = job.wait_handle().as_raw_fd() ?? -1
+    try { std.os.fcntl_nonblocking(fd, true)? } catch {
+        std.os.Errno { code } => {
+            let _ = pty.Pty.kill_and_close(move job)
+            fail std.sys.io_of(code, program)
+        },
+    }
+    move job
+}
+
+priv fn sync_windows(mut w: Workspace, mut jobs: Vec<pty.Pty>, cwd: str) -> bool
+    needs { pty.PtySys, std.os.Libc, std.sys.Env }
+{
+    let size = dimensions(w)
+    while jobs.len() < w.views.len() {
+        let n = jobs.len()
+        try {
+            let job = start(w.views[n], size, cwd, w.shell, w.browser, w.display_env)?
+            jobs.push_linear(move job)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                remove_view(mut w, n)
+                w.notice = "Could not open PTY ($kind)"
+                if jobs.is_empty() { return false }
+            },
+        }
+    }
+    if w.resize {
+        let px = pixels(w)
+        for i in 0..jobs.len() {
+            let rows = size.rows.to_u64()
+            let cols = size.cols.to_u64()
+            if w.views[i].term.rows() != rows || w.views[i].term.cols() != cols
+                || w.views[i].term.pixel_size() != .Some(px) {
+                w.views[i].term.resize_with_pixels(vt.GridSize.new(rows, cols), .Some(px))
+                drain_replies(mut w.views[i])
+                w.views[i].changed = true
+                try { jobs[i].resize(size)? } catch {
+                    std.sys.IoError { .. } => { w.notice = "PTY resize failed" },
+                }
+            }
+        }
+        w.resize = false
+    }
+    true
+}
+
+priv fn flush_input(mut job: pty.Pty, mut p: View) -> bool needs { pty.PtySys, std.os.Libc } {
+    if p.tx.len() == 0 { return true }
+    let sent: u64 = try { job.write_some(p.tx.view_of())? } catch {
+        std.sys.IoError { kind, .. } => return kind is .WouldBlock,
+    }
+    p.tx.consume(sent)
+    true
+}
+
+/// Bound the work per turn so a background build cannot starve the foreground editor.
+priv fn pump(mut job: pty.Pty, mut p: View, mut buf: std.bytes.Bytes, now: u64, limits: Option<ui.terminal.KittyTransferLimits>) -> bool
+    needs { pty.PtySys, std.os.Libc }
+{
+    if !flush_input(mut job, mut p) { return false }
+    buf.clear()
+    let closed = false
+    for attempt in 0..32u64 {
+        let n = try { job.read_some(mut buf)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { closed = true }
+                break
+            },
+        }
+        if n == 0 { closed = true; break }
+        if buf.len() >= 131072 { break }
+    }
+    if buf.len() != 0 { receive_output(mut p, buf.view_of(), now, limits) }
+    if closed { return false }
+    flush_input(mut job, mut p)
+}
+
+priv fn receive_output(mut p: View, bytes: [u8], now: u64, limits: Option<ui.terminal.KittyTransferLimits>)
+    needs { std.os.Libc }
+{
+    if limits is .Some(local) {
+        let offset: u64 = 0
+        while offset < bytes.len {
+            let step = p.term.feed_until_kitty_transfer(bytes[offset..bytes.len])
+            offset += step.consumed
+            let .Some(request) = step.request else { break }
+            let payload = kitty.load_kitty_transfer(request, local)
+            p.term.complete_kitty_transfer(move payload)
+        }
+        after_feed(mut p, now)
+    } else { receive_bytes(mut p, bytes, now) }
+}
+
+priv fn service_windows(mut w: Workspace, mut jobs: Vec<pty.Pty>, mut scratch: std.bytes.Bytes, now: u64)
+    needs { pty.PtySys, std.os.Libc }
+{
+    let i: u64 = 0
+    while i < jobs.len() {
+        if !pump(mut jobs[i], mut w.views[i], mut scratch, now, w.local_images) {
+            let ended = jobs.swap_remove(i) ?? { return }
+            let _ = pty.Pty.close(move ended)
+            remove_view(mut w, i)
+            continue
+        }
+        if i != w.active && scratch.len() > 0 && !w.views[i].unread {
+            w.views[i].unread = true
+            w.status_dirty = true
+        }
+        i += 1
+    }
+}
+
+/// One wait covers the console, libinput and each transport. Deadlines let Escape stand alone.
+priv fn wait_ready(w: Workspace, mut fds: std.os.PollBatch, n: u64, key_due: u64, now: u64, pointer: i32, pending: bool)
+    needs { std.os.Libc }
+{
+    let count = n
+    if pointer >= 0 {
+        fds.items[count] = std.os.PollFd { fd: pointer, events: std.os.POLLIN, revents: 0 }
+        count += 1
+    }
+    // The directory CLI runs with a separately polled pipe. Check it within
+    // a frame while a query is in flight, then resume the normal idle wait.
+    let ms: u64 = if pending { 0 } else if w.files.busy { 10 }
+        else if w.sidebar.busy || w.views.len() > REX_POLL_STREAMS { 16 } else { 100 }
+
+    let frame_due = w.graphics.deadline
+    if frame_due > now { ms = std.num.min(ms, (frame_due - now + 999999) / 1000000) }
+    if key_due != 0 {
+        ms = if key_due <= now { 0 } else { std.num.min(ms, (key_due - now + 999999) / 1000000) }
+    }
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), ms.to_i32()) ?? 0
+}
+
+priv struct Interface {
+    priv keyboard: Keyboard = Keyboard {},
+    priv buf: [u8; 8192] = [0u8; 8192],
+    priv out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384),
+}
+
+priv fn host_turn(mut host: terminal.Host, mut w: Workspace, mut keys: ConsoleKeys,
+    mut state: Interface, mut fds: std.os.PollBatch, count: u64, pending: bool) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, ConsoleSys, PointerSys }
+{
+    let now = host.now()
+    if paint(mut w, mut state.out, now) && !host.write(state.out.view_of()) { return false }
+    host.sync_input_deadline(state.keyboard.stream.deadline)
+    let pointer = if keys.active && w.mouse { PointerSys.fd(keys.seat) } else { -1 }
+    wait_ready(w, mut fds, count, state.keyboard.stream.deadline, host.now(), pointer, pending)
+    if keys.active && w.mouse {
+        let mods = console_mods(keys)
+        PointerSys.read(mut keys.seat, mut w, mods)
+    }
+    let got = host.read(host.now(), mut state.buf)
+    if got < 0 { w.done = true; return true }
+    if got > 0 && keys.active && !host.last_read_was_report() {
+        console_input(mut keys, mut w, state.buf[0..got.to_u64()])
+    } else if got > 0 || state.keyboard.stream.deadline != 0 {
+        input_bytes(mut state.keyboard, mut w, state.buf[0..got.to_u64()], host.last_read_was_report(), host.now())
+        if state.keyboard.modes.want != 0 && !host.apply(mut state.keyboard.modes) { w.done = true }
+    }
+    true
+}
+
+priv fn run_workspace(mut host: terminal.Host, mut w: Workspace, mut jobs: Vec<pty.Pty>, mut keys: ConsoleKeys, cwd: str) -> u8
+    needs { pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, ConsoleSys, PointerSys, std.sys.Env }
+{
+    let state = Interface {}
+    let scratch = std.bytes.Bytes.with_capacity(131072)
+    while host.is_tty() && !w.done {
+        if !sync_windows(mut w, mut jobs, cwd) { return 1 }
+        service_windows(mut w, mut jobs, mut scratch, host.now())
+        if w.done { break }
+        let fds = std.os.poll_batch(0, std.os.POLLIN)
+        for i in 0..jobs.len() {
+            let fd = jobs[i].wait_handle().as_raw_fd() ?? -1
+            let mask = if w.views[i].tx.len() > 0 { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+            fds.items[i + 1] = std.os.PollFd { fd, events: mask, revents: 0 }
+        }
+        if !host_turn(mut host, mut w, mut keys, mut state, mut fds, jobs.len() + 1, false) { return 1 }
+    }
+    0
+}

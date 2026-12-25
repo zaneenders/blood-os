@@ -1,0 +1,49 @@
+namespace blood_rex
+
+test "group headings add sessions and retain complete names for rename and search" {
+    let w = pane_fixture()?
+    w.session_id = "a"
+    w.sidebar = local_sidebar(true)
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Δ / Build"},{"session_id":"b","label":"tools/git"},{"session_id":"c","label":"Δ / Shell"}]"#)?
+    build_directory(mut w.sidebar, "a")
+    assert w.sidebar.entries[1].group == "Δ" && w.sidebar.entries[1].kind is .Heading
+    assert entry_name(w.sidebar.entries[2]) == "Build" && entry_name(w.sidebar.entries[3]) == "Shell"
+    assert w.sidebar.entries[4].label == "Other sessions" && w.sidebar.entries[5].label == "tools/git"
+    assert w.sidebar.selected == 2
+    rename_row(mut w, 2)
+    assert w.sidebar.rename.name == "Δ / Build"
+    cancel_rename(mut w)
+    set_query(mut w, "build")
+    assert w.sidebar.entries.len() == 2 && w.sidebar.entries[1].label == "Δ / Build"
+    set_query(mut w, "")
+    let col = w.cols-4
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, col, 2)
+    assert w.actions.menu.kind == .Argument && w.actions.menu.title == "New session in Δ"
+    handle_paste(mut w, "Logs")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.sidebar.target == .Some("") && w.sidebar.query == "Δ / Logs" && w.sidebar.keep_open
+    assert !actions_open(w) && !input_pending(w.views[w.active])
+}
+
+test "sidebar group and close controls are distinct and require explicit input" {
+    let w = pane_fixture()?
+    w.session_id = "a"
+    w.sidebar = local_sidebar(true)
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Main"}]"#)?
+    build_directory(mut w.sidebar, "a")
+    let right = w.cols
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 2, right-7, 3)
+    assert w.actions.menu.kind == .Context
+    handle_key(mut w, terminal.KEY_END, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_PAGE_DOWN, 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert pane_dialog(w) && dialog_menu(w).confirm == "Close all tabs for everyone" && !actions_open(w)
+    assert !pane_pending(w)
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !actions_open(w) && w.sidebar.target is .None
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, right-3, 1)
+    assert w.actions.menu.kind == .Argument && w.actions.menu.items[0].id == "group.new"
+    handle_paste(mut w, "Work")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.sidebar.query == "Work / Main" && w.sidebar.target == .Some("")
+}

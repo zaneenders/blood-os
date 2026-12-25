@@ -1,0 +1,194 @@
+/// Decode a Ghostty page into VT writes. A page has its own style and link
+/// tables, compact rows, then a sparse table of additional grapheme scalars.
+namespace blood_rex
+
+priv struct PageIndex {
+    priv styles: Map<u64, u64> = Map.new<u64, u64>(),
+    priv links: Map<u64, vt.Hyperlink> = Map.new<u64, vt.Hyperlink>(),
+    priv graphemes: Map<u64, u64> = Map.new<u64, u64>(),
+    priv rows: Vec<u64> = [],
+}
+
+/// Ghostty's implicit link id is a counter. Explicit ids and URIs are
+/// length-prefixed strings. Keep all three out of the VT input parser.
+priv fn snapshot_link(d: [u8], mut pos: u64) -> vt.Hyperlink fails { RexError } {
+    if pos + 5 > d.len { fail invalid_snapshot() }
+    let kind = d[pos]
+    pos += 1
+    let id = ""
+    if kind == 1 { pos += 4 }
+    else if kind == 2 { id = snapshot_text(d, mut pos)? }
+    else { fail invalid_snapshot() }
+    let uri = snapshot_text(d, mut pos)?
+    vt.Hyperlink { id, uri }
+}
+
+priv fn active_snapshot_link(mut t: vt.Terminal, move target: Option<vt.Hyperlink>) {
+    let valid: Option<vt.Hyperlink> = if target is .Some(link) && link.uri.is_empty() { .None } else { move target }
+    if t.is_alt_screen() {
+        t.alt.active_link = move valid
+        t.alt.invalidate_style_cache()
+    } else {
+        t.primary.active_link = move valid
+        t.primary.invalidate_style_cache()
+    }
+}
+
+priv fn snapshot_color(mut out: std.bytes.Bytes, d: [u8], i: u64, target: str) {
+    if d[i] == 0 { return }
+    out.push_str(target)
+    if d[i] == 1 {
+        out.push_str(";5;")
+        out.push_u64(d[i + 1].to_u64())
+    } else {
+        out.push_str(";2")
+        for n in 1..=3u64 { out.push_byte(';'); out.push_u64(d[i + n].to_u64()) }
+    }
+}
+
+priv fn snapshot_style(mut out: std.bytes.Bytes, d: [u8], i: u64) {
+    let flags = std.bytes.load_u16_le(d, i + 12)
+    out.push_str("\x1b[0")
+    if (flags & 1) != 0 { out.push_str(";1") }
+    if (flags & 2) != 0 { out.push_str(";3") }
+    if (flags & 4) != 0 { out.push_str(";2") }
+    if (flags & 8) != 0 { out.push_str(";5") }
+    if (flags & 16) != 0 { out.push_str(";7") }
+    if (flags & 32) != 0 { out.push_str(";8") }
+    if (flags & 64) != 0 { out.push_str(";9") }
+    if (flags & 128) != 0 { out.push_str(";53") }
+    if (flags & 1792) != 0 {
+        out.push_str(";4:")
+        out.push_u64(((flags >> 8) & 7).to_u64())
+    }
+    snapshot_color(mut out, d, i, ";38")
+    snapshot_color(mut out, d, i + 4, ";48")
+    snapshot_color(mut out, d, i + 8, ";58")
+    out.push_byte('m')
+}
+
+priv fn page_index(d: [u8], cols: u64, rows: u64) -> PageIndex fails { RexError } {
+    if d.len < 20 { fail invalid_snapshot() }
+    let result = PageIndex {}
+    let styles = std.bytes.load_u16_le(d, 4).to_u64()
+    let links = std.bytes.load_u16_le(d, 6).to_u64()
+    let pos = 20u64
+    if pos + styles * 18 > d.len { fail invalid_snapshot() }
+    for n in 0..styles {
+        result.styles.insert(std.bytes.load_u16_le(d, pos).to_u64(), pos + 2)
+        pos += 18
+    }
+    for n in 0..links {
+        if pos + 2 > d.len { fail invalid_snapshot() }
+        let id = std.bytes.load_u16_le(d, pos).to_u64()
+        pos += 2
+        if id == 0 || result.links.contains(id) { fail invalid_snapshot() }
+        result.links.insert(id, snapshot_link(d, mut pos)?)
+    }
+    for row in 0..rows {
+        if pos + 3 > d.len { fail invalid_snapshot() }
+        let count = std.bytes.load_u16_le(d, pos + 1).to_u64()
+        if count > cols { fail invalid_snapshot() }
+        result.rows.push(pos)
+        pos += 3 + count * (1u64 << ((d[pos] >> 4) & 3).to_u64())
+    }
+    if pos + 4 > d.len { fail invalid_snapshot() }
+    let count = std.bytes.load_u32_le(d, pos).to_u64()
+    pos += 4
+    if count > cols * rows { fail invalid_snapshot() }
+    for i in 0..count {
+        if pos + 6 > d.len { fail invalid_snapshot() }
+        let y = std.bytes.load_u16_le(d, pos).to_u64()
+        let x = std.bytes.load_u16_le(d, pos + 2).to_u64()
+        let n = std.bytes.load_u16_le(d, pos + 4).to_u64()
+        if x >= cols || y >= rows { fail invalid_snapshot() }
+        result.graphemes.insert(y * cols + x, pos + 4)
+        pos += 6 + 4 * n
+    }
+    if pos != d.len { fail invalid_snapshot() }
+    result
+}
+
+priv fn packed_cell(d: [u8], pos: u64, width: u64) -> u64 {
+    if width == 1 { return d[pos].to_u64() << 2 }
+    if width == 2 { return std.bytes.load_u16_le(d, pos).to_u64() << 2 }
+    if width == 4 { return std.bytes.load_u32_le(d, pos).to_u64() }
+    std.bytes.load_u64_le(d, pos)
+}
+
+priv fn snapshot_row(mut t: vt.Terminal, mut out: std.bytes.Bytes, d: [u8], index: PageIndex, row: u64, cols: u64) fails { RexError } {
+    let start = index.rows[row]
+    let width = 1u64 << ((d[start] >> 4) & 3).to_u64()
+    let count = std.bytes.load_u16_le(d, start + 1).to_u64()
+    let last = 0u64
+    let link = 0u64
+    for x in 0..count {
+        let cell = packed_cell(d, start + 3 + x * width, width)
+        let span = (cell >> 42) & 3
+        if span == 2 || span == 3 { continue }
+        let next = if (cell & (1u64 << 45)) != 0 { cell >> 48 } else { 0u64 }
+        if next != link {
+            t.feed(out.view_of())
+            out.clear()
+            let target = index.links.get_cloned(next)
+            if next != 0 && target is .None { fail invalid_snapshot() }
+            active_snapshot_link(mut t, move target)
+            link = next
+        }
+        let style = (cell >> 26) & 65535
+        let kind = cell & 3
+        let value = (cell >> 2) & 0xffffff
+        if kind >= 2 {
+            if kind == 2 { out.push_str("\x1b[0;48;5;"); out.push_u64(value & 255) }
+            else {
+                out.push_str("\x1b[0;48;2;")
+                out.push_u64(value & 255)
+                out.push_byte(';')
+                out.push_u64((value >> 8) & 255)
+                out.push_byte(';')
+                out.push_u64(value >> 16)
+            }
+            out.push_str("m ")
+            last = 65536
+            continue
+        }
+        if style != last {
+            if style == 0 { out.push_str("\x1b[0m") }
+            else {
+                let offset = index.styles.get_cloned(style) ?? fail invalid_snapshot()
+                snapshot_style(mut out, d, offset)
+            }
+            last = style
+        }
+        safe_scalar(mut out, value.to_u32())
+        if kind == 1 && index.graphemes.get_cloned(row * cols + x) is .Some(g) {
+            let n = std.bytes.load_u16_le(d, g).to_u64()
+            for k in 0..n { safe_scalar(mut out, std.bytes.load_u32_le(d, g + 2 + 4 * k)) }
+        }
+    }
+    if last != 0 { out.push_str("\x1b[0m") }
+    t.feed(out.view_of())
+    if link != 0 { active_snapshot_link(mut t, .None) }
+}
+
+@derive(Copy)
+priv struct RowState {
+    priv first: bool = true,
+    priv wrapped: bool = false,
+}
+
+priv fn restore_page(mut t: vt.Terminal, mut state: RowState, d: [u8]) fails { RexError } {
+    if d.len < 20 { fail invalid_snapshot() }
+    let cols = std.bytes.load_u16_le(d, 0).to_u64()
+    let rows = std.bytes.load_u16_le(d, 2).to_u64()
+    if cols == 0 || cols > 1024 || rows == 0 { fail invalid_snapshot() }
+    let index = page_index(d, cols, rows)?
+    let buf = std.bytes.Bytes.new()
+    for row in 0..rows {
+        buf.clear()
+        if !state.first && !state.wrapped { buf.push_str("\r\n") }
+        snapshot_row(mut t, mut buf, d, index, row, cols)?
+        state.first = false
+        state.wrapped = (d[index.rows[row]] & 1) != 0 && t.cursor().pending_wrap
+    }
+}

@@ -1,0 +1,26 @@
+namespace blood_rex_pty
+
+test "Kitty key transitions cross a real Rex connection and releases of shortcuts stay local" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        with_home(|home: str| {
+            let root = std.sys.Fs.resolve(".")?
+            let _ = std.sys.Fs.copy_file("$root/bin/blood-rex-probe", "$home/probe")?
+            with_server(home, |socket: str| {
+                let d = start(home, ["--new", "-s", "key-events"], Options { term: "xterm-256color", socket: socket.clone() })?
+                defer stop(move d)
+                d.expect("REX_READY>")?
+                // Announce Kitty support, then acknowledge the enabled flags.
+                d.send(b"\x1b[?0u")?
+                d.expect("\x1b[>7u")?
+                d.send(b"\x1b[?7uBLOOD_REX_TEST_PROBE=1 ./probe rex-keys\r")?
+                d.expect("WAIT_KEYS")?
+                d.send(b"\x1b[112;9u\x1b[112;1:3u")?
+                d.expect("Command Palette")?
+                d.send(b"\x1b[27u\x1b[27;1:3u\x1b[97;5u\x1b[97;5:2u\x1b[97;1:3u")?
+                d.expect("KEYS_OK")?
+                d.send(b"\x1d")?
+                d.finish(.Exited(0))?
+            })?
+        })?
+    }
+}

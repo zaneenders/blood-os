@@ -1,0 +1,123 @@
+/// The greeter and desktop are separate entry points. Sharing the display
+/// adapter keeps keyboard layout, VT restoration and pointer motion consistent.
+namespace desktop
+
+priv extern service WallClock {
+    fn now(result: u64) -> i64 = "time";
+    fn refresh() = "tzset";
+    fn utc(mut time: i64, @ptr mut out: [i64]) -> u64 = "gmtime_r";
+    fn local(mut time: i64, @ptr mut out: [i64]) -> u64 = "localtime_r";
+    fn format(mut dest: [u8], fmt: std.ffi.CStr, @ptr value: [i64]) -> u64 = "strftime";
+}
+
+priv fn date_label() -> str needs { WallClock } {
+    local_timestamp(c"%a, %b %e    %H:%M")
+}
+
+priv fn local_timestamp(format: std.ffi.CStr, zone: Option<time.TimeZone> = .None) -> str needs { WallClock } {
+    timestamp_at(format, WallClock.now(0), zone)
+}
+
+priv fn timestamp_at(format: std.ffi.CStr, seconds: i64, zone: Option<time.TimeZone>) -> str needs { WallClock } {
+    let stamp = seconds
+    let tm = [0i64; 16]
+    let text = [0u8; 80]
+    if zone is .Some(tz) {
+        stamp += tz.offset_at(seconds).offset_secs.to_i64()
+        if WallClock.utc(mut stamp, mut tm) == 0 { return "" }
+    } else {
+        // localtime_r can retain the old system zone across a settings change.
+        WallClock.refresh()
+        if WallClock.local(mut stamp, mut tm) == 0 { return "" }
+    }
+    let n = WallClock.format(mut text, format, tm)
+    std.text.from_utf8_slice(text[0..n]) ?? ""
+}
+
+priv fn preview_login(file: str, account: str, scale: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, linuxvt.Fonts, WallClock, std.Unsafe }
+    fails { std.sys.IoError, image.Error }
+{
+    if !valid_account(account) || std.sys.Fs.exists(file)? {
+        std.sys.Stdio.eprintln("Choose a new preview file and a local username.")
+        return 2
+    }
+    let s = sign_in(1280 * scale, 800 * scale, account)
+    let .Some(font) = open_font(true) else { fail std.sys.io(.Invalid, "login/assets/Figtree.ttf") }
+    defer linuxvt.Typeface.close(move font)
+    let wall = screen(s)
+    let frame = screen(s)
+    backdrop(mut wall)
+    paint(mut frame, wall, mut font, s, date_label())
+    save(frame, file)?
+    0
+}
+
+priv fn on_tty1() -> bool needs { AccountSys, std.os.Libc } {
+    if AccountSys.uid() != 0 || AccountSys.euid() != 0 { return false }
+    let st = std.sys.zero_stat()
+    for fd in 0..2u64 {
+        if (std.os.Libc.fstat(fd.to_i32(), mut st) ?? -1) != 0 ||
+            (std.sys.stat_mode(st) & 0xf000) != 0x2000 || device_major(std.sys.stat_rdev(st)) != 4 ||
+            device_minor(std.sys.stat_rdev(st)) != 1 { return false }
+    }
+    true
+}
+
+priv fn graphical_login() -> bool
+    needs { Display, ConsoleSys, Login, Pam, TerminalMode, linuxvt.Fonts, PrivateInput, LibInput, SignInInput,
+        WallClock, std.os.Libc, std.mem.Arena, std.Unsafe, AccountSys, std.sys.ProcSys, std.sys.Fs }
+{
+    if AccountSys.option(4, 0, 0, 0, 0) != 0 { // PR_SET_DUMPABLE
+        console_log(c"Blood Login: cannot disable process dumps")
+        return false
+    }
+    let local = std.sys.Fs.read_text("/etc/blood-login/account") ?? ""
+    if !valid_account(local.trim()) { console_log(c"Blood Login: invalid local account configuration"); return false }
+    let t = Transaction {}
+    defer end_transaction(mut t)
+    let .Some(user) = show_login(local.trim(), mut t) else { return false }
+    let finished = start_session(mut t, user)
+    if !finished { console_log(c"Blood Login: session startup or user program failed") }
+    finished || t.session_started
+}
+
+priv fn fallback() -> u8 needs { std.sys.ProcSys, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Switching to the standard tty1 login.")
+    let _ = std.sys.ProcSys.execve("/usr/bin/agetty",
+        ["/usr/bin/agetty", "--noreset", "--noclear", "--nonewline", "--nohostname",
+            "--issue-file", "/etc/blood-login/tty1.issue", "-", "linux"],
+        ["TERM=linux", "PATH=/usr/local/bin:/usr/bin"]) ?? -1
+    1
+}
+
+@export("desktop_greeter_main")
+pub fn greeter_main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, WallClock,
+        linuxvt.Native, Login, Pam, TerminalMode, PrivateInput, LibInput, SignInInput,
+        std.os.Libc, std.mem.Arena, AccountSys, std.sys.ProcSys } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver, NativeScreen } {
+                let args = std.os.args()
+                if args.len() == 2 && (args[0] == "--preview" || args[0] == "--preview-2x") {
+                    let user = std.sys.Env.var("USER") ?? "user"
+                    return try { preview_login(args[1], user, if args[0] == "--preview-2x" { 2 } else { 1 })? } catch {
+                        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not load or save $path"); 1u8 },
+                        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 1u8,
+                    }
+                }
+                if args.len() == 1 && args[0] == "--tty1" {
+                    if !on_tty1() {
+                        std.sys.Stdio.eprintln("Graphical login is restricted to the system tty1 service.")
+                        return 2
+                    }
+                    if graphical_login() { return 0 }
+                    console_log(c"Blood Login: handing tty1 to agetty")
+                    return fallback()
+                }
+                std.sys.Stdio.eprintln("blood-greeter --preview|--preview-2x FILE.png")
+                2u8
+            }
+        }
+    }
+}

@@ -1,0 +1,372 @@
+/// Resolve the active VT's image store into a clipped, z-ordered display list.
+/// Host commands are generated from this list. No child APC bytes are replayed.
+namespace blood_rex
+
+@derive(Eq)
+priv struct ImageDraw {
+    priv index: u64,
+    priv generation: u64,
+    priv col: u64,
+    priv row: u64,
+    priv cols: u64,
+    priv rows: u64,
+    priv x: u64,
+    priv y: u64,
+    priv width: u64,
+    priv height: u64,
+    priv dx: u64,
+    priv dy: u64,
+    priv z: i32,
+    priv pixel_width: u64,
+    priv pixel_height: u64,
+    priv set_cols: bool,
+    priv set_rows: bool,
+}
+
+priv struct Graphics {
+    priv refresh_pixels: bool = false,
+    // Empty means repaint the whole grid. Keep the previous cursor row
+    // because moving the cursor alone need not dirty any cells in the VT.
+    priv repaint: Vec<bool> = [],
+    priv last_cursor: Option<u64> = .None,
+    priv canvas: Canvas = Canvas {},
+    priv timers: Vec<FrameClock> = Vec.new<FrameClock>(),
+    priv deadline: u64 = 0,
+    priv uploads: Vec<u64> = Vec.new<u64>(),
+    priv virtuals: bool = false,
+    priv draws: Vec<ImageDraw> = Vec.new<ImageDraw>(),
+    priv revision: u64 = 0,
+    priv top: u64 = 0,
+    priv alt: bool = false,
+    priv owner: u64 = 0,
+}
+
+priv fn viewport_top(t: vt.Terminal) -> u64 {
+    if t.is_alt_screen() { 0 } else { t.primary.evicted_rows + t.primary.viewport_abs_row(0) }
+}
+
+priv fn frame_generation(img: vt.KittyImage) -> u64 {
+    if img.current_frame < 2 { img.root_gen } else { img.frames[img.current_frame.to_u64() - 2].data_gen }
+}
+
+priv fn placement_key(image_id: u32, placement_id: u32) -> u64 {
+    (image_id.to_u64() << 32) | placement_id.to_u64()
+}
+
+priv fn anchor(placements: [vt.KittyPlacement], parents: Map<u64, u64>, start: u64, top: u64,
+               runs: [vt.KittyVirtualRun], heads: [u64]) -> Option<(i64, i64)> {
+    let index = start
+    let x: i64 = 0
+    let y: i64 = 0
+    for depth in 0..9u64 {
+        let p = placements[index]
+        match p.anchor {
+            .Absolute { abs_row, col, .. } => return .Some((x + col.to_i64(), y + abs_row.to_i64() - top.to_i64())),
+            .Virtual => {
+                if heads[index] >= runs.len { return .None }
+                let run = runs[heads[index]]
+                return .Some((x + run.col.to_i64() - run.src_col.to_i64(), y + run.row.to_i64() - run.src_row.to_i64()))
+            },
+            .Relative { parent_image_id, parent_placement_id, offset_col, offset_row } => {
+                x += offset_col.to_i64()
+                y += offset_row.to_i64()
+                let key = placement_key(parent_image_id, parent_placement_id)
+                let .Some(parent) = parents.get_cloned(key) else { return .None }
+                index = parent
+            },
+        }
+    }
+    .None
+}
+
+/// Use wide multiplication for untrusted 32-bit cell counts and source sizes.
+priv fn scaled(value: u64, factor: u64, divisor: u64, round_up: bool) -> u64 {
+    let limit: u64 = 1u64 << 50
+    try {
+        let (q, rem) = std.u64.div_rem_wide(std.u64.mul_wide(value, factor), divisor)?
+        if q >= limit { limit } else if round_up && rem > 0 { q + 1 } else { q }
+    } catch {
+        std.DivByZero { .. } => 0,
+        std.Overflow { .. } => limit,
+    }
+}
+
+@derive(Copy)
+priv struct Axis {
+    priv cell: u64,
+    priv cells: u64,
+    priv offset: u64,
+    priv length: u64,
+    priv src: u64,
+    priv span: u64,
+    priv clipped: bool,
+}
+
+/// Clip in pixels before converting back to cells, including a partial final
+/// cell on a naturally sized image. Round source edges outwards.
+priv fn clip_axis(origin: i64, offset: u32, dst: u64, src: u64, unit: u64,
+                  low: u64, high: u64) -> Option<Axis> {
+    let start = origin * unit.to_i64() + offset.to_i64()
+    let stop = start + dst.to_i64()
+    let first = std.num.max(start, (low * unit).to_i64())
+    let last = std.num.min(stop, (high * unit).to_i64())
+    if first >= last { return .None }
+    let a = scaled((first - start).to_u64(), src, dst, false)
+    let b = scaled((last - start).to_u64(), src, dst, true)
+    if b <= a { return .None }
+    let cell = first.to_u64() / unit
+    .Some(Axis { cell, cells: (last.to_u64() + unit - 1) / unit - cell,
+        offset: first.to_u64() % unit, length: (last - first).to_u64(),
+        src: a, span: b - a, clipped: first != start || last != stop })
+}
+
+priv fn add_draw(mut draws: Vec<ImageDraw>, t: vt.Terminal, p: vt.KittyPlacement, idx: u64,
+                 col: i64, row: i64, clip_x: u64, clip_y: u64, clip_w: u64, clip_h: u64) {
+    let src_w = p.src_w.to_u64()
+    let src_h = p.src_h.to_u64()
+    if src_w == 0 || src_h == 0 { return }
+    let cw: u64 = 8
+    let ch: u64 = 16
+    if t.pixel_size() is .Some(px) {
+        cw = std.num.max(1u64, px.width.to_u64() / t.cols())
+        ch = std.num.max(1u64, px.height.to_u64() / t.rows())
+    }
+    let cols = if p.anchor is .Virtual { p.cols } else { p.req_cols }
+    let rows = if p.anchor is .Virtual { p.rows } else { p.req_rows }
+    if p.cell_x_off.to_u64() >= cw || p.cell_y_off.to_u64() >= ch { return }
+    let width = if cols != 0 { cols.to_u64() * cw - p.cell_x_off.to_u64() } else if rows != 0 {
+        scaled(rows.to_u64() * ch, src_w, src_h, true)
+    } else { src_w }
+    let height = if rows != 0 { rows.to_u64() * ch - p.cell_y_off.to_u64() } else if cols != 0 {
+        scaled(cols.to_u64() * cw, src_h, src_w, true)
+    } else { src_h }
+    let .Some(x) = clip_axis(col, p.cell_x_off, width, src_w, cw, clip_x, std.num.min(t.cols(), clip_x + clip_w)) else { return }
+    let .Some(y) = clip_axis(row, p.cell_y_off, height, src_h, ch, clip_y, std.num.min(t.rows(), clip_y + clip_h)) else { return }
+    let cropped_scale = (x.clipped || y.clipped) && (cols != 0 || rows != 0)
+    draws.push(ImageDraw {
+        index: idx, generation: frame_generation(t.sink.kitty.images[idx]),
+        col: x.cell, row: y.cell, cols: x.cells, rows: y.cells,
+        x: p.src_x.to_u64() + x.src, y: p.src_y.to_u64() + y.src, width: x.span, height: y.span,
+        dx: x.offset, dy: y.offset, z: p.z_index,
+        pixel_width: x.length, pixel_height: y.length,
+        set_cols: cols != 0 || cropped_scale, set_rows: rows != 0 || cropped_scale,
+    })
+}
+
+priv fn visible_images(t: vt.Terminal, top: u64) -> Vec<ImageDraw> {
+    let draws = Vec.new<ImageDraw>()
+    let placements = t.kitty_placements_sorted(t.is_alt_screen())
+    if placements.is_empty() { return draws }
+    let images = Map.new<u32, u64>()
+    for i in 0..t.sink.kitty.images.len() { images.insert(t.sink.kitty.images[i].id, i) }
+    let parents = Map.new<u64, u64>()
+    let virtuals = Map.new<u64, u64>()
+    let first = Map.new<u32, u64>()
+    for i in 0..placements.len() {
+        let p = placements[i]
+        if p.anchor is .Virtual {
+            virtuals.insert(placement_key(p.image_id, p.placement_id), i)
+            if !first.contains(p.image_id) { first.insert(p.image_id, i) }
+        }
+        parents.insert(placement_key(p.image_id, p.placement_id), i)
+    }
+    let runs = if !virtuals.is_empty() { t.kitty_viewport_placeholders() } else { Vec.new<vt.KittyVirtualRun>() }
+    // Link each run to exactly one placement. A missing ID can match the
+    // first virtual placement, but an exact match always wins.
+    let heads = Vec.filled<u64>(placements.len(), runs.len())
+    let next = Vec.filled<u64>(runs.len(), runs.len())
+    let j = runs.len()
+    while j > 0 {
+        j -= 1
+        let r = runs[j]
+        let owner = virtuals.get_cloned(placement_key(r.image_id, r.placement_id))
+        if owner is .None {
+            owner = if r.placement_id == 0 { first.get_cloned(r.image_id) }
+                else { virtuals.get_cloned(placement_key(r.image_id, 0)) }
+        }
+        if owner is .Some(k) {
+            next[j] = heads[k]
+            heads[k] = j
+        }
+    }
+    for i in 0..placements.len() {
+        let p = placements[i]
+        let .Some(idx) = images.get_cloned(p.image_id) else { continue }
+        if p.anchor is .Virtual {
+            let run = heads[i]
+            while run < runs.len() {
+                let r = runs[run]
+                run = next[run]
+                add_draw(mut draws, t, p, idx, r.col.to_i64() - r.src_col.to_i64(), r.row.to_i64() - r.src_row.to_i64(),
+                    r.col, r.row, r.width_cols.to_u64(), r.height_rows.to_u64())
+            }
+        } else if anchor(placements.view_of(), parents, i, top, runs.view_of(), heads.view_of()) is .Some((x, y)) {
+            add_draw(mut draws, t, p, idx, x, y, 0, 0, t.cols(), t.rows())
+        }
+    }
+    draws
+}
+
+/// Host IDs belong to Blood Rex's alternate screen. Child IDs can collide across
+/// windows and are never used as host deletion targets.
+priv const HOST_IMAGE_BASE: u64 = 0x53000000
+
+priv fn delete_host_image(mut out: std.bytes.Bytes, index: u64, free: bool) {
+    out.push_str(if free { "\x1b_Ga=d,d=I,q=2,i=" } else { "\x1b_Ga=d,d=i,q=2,i=" })
+    out.push_u64(HOST_IMAGE_BASE + index)
+    out.push_str("\x1b\\")
+}
+
+priv fn clear_host_images(mut out: std.bytes.Bytes, g: Graphics) {
+    for i in 0..g.uploads.len() {
+        if g.uploads[i] != 0 { delete_host_image(mut out, i, true) }
+    }
+}
+
+priv fn transmit(mut out: std.bytes.Bytes, bytes: [u8], format: u64, img: vt.KittyImage, id: u64) {
+    out.push_str("\x1b_Ga=t,t=d,q=2,i=")
+    out.push_u64(id)
+    out.push_str(",f=")
+    out.push_u64(format)
+    if format != 100 {
+        out.push_str(",s=")
+        out.push_u64(img.width.to_u64())
+        out.push_str(",v=")
+        out.push_u64(img.height.to_u64())
+    }
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let start: u64 = 0
+    while start < bytes.len {
+        let end = std.num.min(start + 3072, bytes.len)
+        if start > 0 { out.push_str("\x1b_Gq=2") }
+        out.push_str(if end == bytes.len { ",m=0;" } else { ",m=1;" })
+        let n = std.enc.base64_encode_into(bytes[start..end], .Standard, mut chunk)
+        out.push_bytes(chunk[0..n])
+        out.push_str("\x1b\\")
+        start = end
+    }
+}
+
+priv fn upload(mut out: std.bytes.Bytes, img: vt.KittyImage, data: vt.KittyImageData, id: u64) {
+    match data {
+        .Rgb(bytes) => transmit(mut out, bytes.view_of(), 24, img, id),
+        .Rgba(bytes) => transmit(mut out, bytes.view_of(), 32, img, id),
+        .Png { bytes, .. } => transmit(mut out, bytes.view_of(), 100, img, id),
+    }
+}
+
+priv fn place_image(mut out: std.bytes.Bytes, d: ImageDraw, placement: u64) {
+    position(mut out, d.row, d.col)
+    out.push_str("\x1b_Ga=p,q=2,C=1,i=")
+    out.push_u64(HOST_IMAGE_BASE + d.index)
+    out.push_str(",p=")
+    out.push_u64(placement)
+    out.push_str(",x=")
+    out.push_u64(d.x)
+    out.push_str(",y=")
+    out.push_u64(d.y)
+    out.push_str(",w=")
+    out.push_u64(d.width)
+    out.push_str(",h=")
+    out.push_u64(d.height)
+    if d.set_cols {
+        out.push_str(",c=")
+        out.push_u64(d.cols)
+    }
+    if d.set_rows {
+        out.push_str(",r=")
+        out.push_u64(d.rows)
+    }
+    out.push_str(",X=")
+    out.push_u64(d.dx)
+    out.push_str(",Y=")
+    out.push_u64(d.dy)
+    out.push_str(",z=")
+    out.push_i64(d.z.to_i64())
+    out.push_str("\x1b\\")
+}
+
+priv fn sync_images(mut out: std.bytes.Bytes, mut g: Graphics, t: vt.Terminal, reset: bool) {
+    let needed = Vec.filled<u64>(t.sink.kitty.images.len(), 0)
+    for d in g.draws { needed[d.index] = d.generation }
+    for i in 0..g.uploads.len() {
+        if g.uploads[i] == 0 { continue }
+        delete_host_image(mut out, i, reset || i >= needed.len() || g.uploads[i] != needed[i])
+    }
+    for i in 0..needed.len() {
+        if needed[i] == 0 || (!reset && i < g.uploads.len() && g.uploads[i] == needed[i]) { continue }
+        let img = t.sink.kitty.images[i]
+        if img.current_frame < 2 { upload(mut out, img, img.root, HOST_IMAGE_BASE + i) }
+        else { upload(mut out, img, img.frames[img.current_frame.to_u64() - 2].data, HOST_IMAGE_BASE + i) }
+    }
+    for i in 0..g.draws.len() { place_image(mut out, g.draws[i], i + 1) }
+    g.uploads = move needed
+}
+
+priv fn update_graphics(mut g: Graphics, t: vt.Terminal, reset: bool) -> bool {
+    if t.kitty_placement_count() == 0 && g.draws.is_empty() { return false }
+    let top = viewport_top(t)
+    let force = reset || g.owner != t.instance_id() || g.alt != t.is_alt_screen()
+    if !force && g.revision == t.kitty_revision() && g.top == top && !g.virtuals { return false }
+    let draws = visible_images(t, top)
+    if g.owner != t.instance_id() {
+        g.timers.clear()
+        g.deadline = 0
+    }
+    g.owner = t.instance_id()
+    g.alt = t.is_alt_screen()
+    g.revision = t.kitty_revision()
+    g.top = top
+    g.virtuals = false
+    for p in t.sink.kitty.placements {
+        if p.alt_screen == g.alt && p.anchor is .Virtual { g.virtuals = true; break }
+    }
+    if !force && g.draws == draws { return false }
+    if draws.is_empty() && !g.canvas.png.is_empty() {
+        g.canvas.png = Vec.new<u8>()
+        g.canvas.png_gen = 0
+    }
+    g.draws = move draws
+    true
+}
+
+@derive(Copy)
+priv struct FrameClock {
+    priv generation: u64 = 0,
+    priv due: u64 = 0,
+}
+
+/// Use the VT's composition and loop rules. Only visible images wake the poll loop.
+priv fn tick_images(mut g: Graphics, mut t: vt.Terminal, now: u64) -> bool {
+    g.deadline = 0
+    if g.draws.is_empty() || g.owner != t.instance_id() {
+        g.timers.clear()
+        return false
+    }
+    let changed = false
+    let store_len = t.sink.kitty.images.len()
+    if g.timers.len() != store_len { g.timers = Vec.filled<FrameClock>(store_len, FrameClock {}) }
+    for d in g.draws {
+        let i = d.index
+        if i >= store_len || t.sink.kitty.images[i].frames.is_empty()
+            || t.sink.kitty.images[i].anim_state is .Stopped { continue }
+        let gen = t.sink.kitty.images[i].anim_gen
+        if g.timers[i].generation != gen {
+            g.timers[i] = FrameClock { generation: gen }
+        } else if g.timers[i].due != 0 && g.timers[i].due <= now {
+            if t.sink.kitty.advance_frame_at(i) is .None {
+                g.timers[i].due = 0
+                continue
+            }
+            changed = true
+            g.timers[i].due = 0
+        }
+        if g.timers[i].due == 0 {
+            let img = t.sink.kitty.images[i]
+            let gap = if img.current_frame < 2 { img.root_gap_ms } else { img.frames[img.current_frame.to_u64() - 2].gap_ms }
+            g.timers[i].due = now + std.num.max(gap, 10i32).to_u64() * 1_000_000
+        }
+        if g.deadline == 0 || g.timers[i].due < g.deadline { g.deadline = g.timers[i].due }
+    }
+    changed
+}

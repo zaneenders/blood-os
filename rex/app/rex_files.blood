@@ -1,0 +1,145 @@
+/// Private copy buffer and explicit transfer requests. Only local UI actions
+/// queue these. Neither a terminal event nor a server command grants access.
+namespace blood_rex
+
+priv struct FileRequest {
+    priv command: str,
+    priv session: str,
+    priv block: str,
+    priv window: str = "",
+    priv source: str,
+    priv dest: str,
+    priv at: Option<(u64, u64)> = .None,
+    priv copy: CopyResult = CopyResult {},
+    priv streaming: bool = false,
+}
+
+priv struct RexFiles {
+    priv busy: bool = false,
+    priv request: Option<FileRequest> = .None,
+    priv clipboard: str = "",
+    priv published: bool = false,
+    priv clipboard_revision: u64 = 0,
+    priv info: TerminalInfo = TerminalInfo {},
+}
+
+priv fn file_error(message: str) -> RexError { RexError { message: message.clone(), rejected: true } }
+
+priv fn file_notice(mut w: Workspace, message: str) {
+    if w.notice == message || w.remote.paused || w.remote.offline { return }
+    w.notice = message.clone()
+    w.redraw = true
+    w.status_dirty = true
+}
+
+priv fn files_action(mut w: Workspace, command: str, arg: str, dest: str) {
+    if command == "cancel" {
+        if !w.files.busy { file_notice(mut w, "No transfer in progress"); return }
+        w.files.request = .None
+        return
+    }
+    if w.files.busy { file_notice(mut w, "Cancel the current transfer first"); return }
+    if !w.rex || w.done || previewing(w) || w.session_id.is_empty() || w.active >= w.views.len() ||
+        w.views[w.active].block_id.is_empty() {
+        file_notice(mut w, "Select an attached terminal")
+        return
+    }
+    // The clipboard is local. Queue its bytes before a following Enter in
+    // the same input batch, without waiting for the next control turn.
+    if command == "paste" {
+        if !action_available(w) || w.actions.waiting || sidebar_focused(w) {
+            file_notice(mut w, "Focus a terminal first")
+            return
+        }
+        paste_terminal(mut w, w.files.clipboard)
+        return
+    }
+    if terminal_operation(command) {
+        if !terminal_target(w) { file_notice(mut w, "Focus a terminal first"); return }
+        if !terminal_confirmed(command, arg) { file_notice(mut w, "Confirmation did not match. Cancelled"); return }
+    }
+    w.files.request = .Some(FileRequest { command: command.clone(), session: w.session_id.clone(), window: selected_window(w),
+        block: w.views[w.active].block_id.clone(), source: arg.clone(), dest: dest.clone() })
+    w.files.busy = true
+}
+
+/// For compositor file drops following a local user gesture. Position in cells
+/// is relative to the focused block. A palette attachment omits it entirely.
+pub fn Client.drop_file(mut c: Client, path: str, col: u64, row: u64) {
+    if c.state.files.busy { file_notice(mut c.state, "Cancel the current transfer first"); return }
+    files_action(mut c.state, "drop", path, "")
+    let .Some(req) = std.mem.replace(mut c.state.files.request, .None) else { return }
+    let t = c.state.views[c.state.active].term
+    if row >= t.rows() || col >= t.cols() {
+        c.state.files.busy = false
+        file_notice(mut c.state, "Drop outside terminal")
+        return
+    }
+    req.at = .Some((col, row))
+    c.state.files.request = .Some(move req)
+}
+
+pub fn Client.cancel_transfer(mut c: Client) { files_action(mut c.state, "cancel", "", "") }
+
+priv fn file_step(mut w: Workspace, mut c: RexControl, mut req: FileRequest) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if req.session != c.session || w.session_id != req.session || block_index(w, req.block) is .None {
+        fail file_error("Transfer cancelled, terminal changed")
+    }
+    if req.streaming { return transfer_step(mut w, mut c)? }
+    if req.command == "copy" || req.command == "scrollback" {
+        return copy_step(mut w, mut c, mut req)?
+    }
+    if terminal_operation(req.command) {
+        terminal_action(mut w, mut c, req)?
+    } else if req.command == "drop" || req.command == "upload" || req.command == "download" {
+        let job = start_transfer(mut c, req)?
+        let busy = job is .Some(_)
+        req.streaming = busy
+        close_transfer(std.mem.replace(mut c.transfer, move job))
+        file_notice(mut w, if busy { "Transferring file" } else { "Drop accepted" })
+        return busy
+    } else { fail file_error("Unknown terminal action") }
+    false
+}
+
+priv fn file_failure(command: str, message: str) -> str {
+    // Keep RPC error details (potentially paths and program data) private.
+    if !message.starts_with("Rex ") || !message.contains(" failed (") { return status_text(message) }
+    if command == "copy" { return "No recent program clipboard on this terminal" }
+    if command == "scrollback" { return "Cannot copy terminal scrollback" }
+    if terminal_operation(command) { return "Terminal command declined by Rex" }
+    if command == "download" { return "Cannot read file on the server" }
+    if command == "drop" { return "Pane declined the file drop" }
+    "Terminal declined the upload"
+}
+
+/// True requests another immediate turn. When the socket would block,
+/// files.busy keeps a short poll interval while other panes remain responsive.
+priv fn files_turn(mut w: Workspace, mut c: RexControl) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if !w.files.busy { return false }
+    w.files.busy = false
+    let .Some(req) = std.mem.replace(mut w.files.request, .None) else {
+        let sent = c.transfer is .Some(job) && !job.receiving && job.eof && job.pending.is_empty()
+        cancel_transfer(mut c)
+        file_notice(mut w, if sent { "Upload sent, result unknown" } else { "Transfer cancelled" })
+        return false
+    }
+    let pending = try { file_step(mut w, mut c, mut req)? } catch {
+        RexError { rejected: true, message, .. } => {
+            cancel_transfer(mut c)
+            file_notice(mut w, file_failure(req.command, message))
+            false
+        },
+        _ => ?,
+    }
+    if pending {
+        w.files.request = .Some(move req)
+        w.files.busy = true
+        if c.transfer is .Some(job) && job.waiting { return false }
+    }
+    pending
+}

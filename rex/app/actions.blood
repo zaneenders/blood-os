@@ -1,0 +1,196 @@
+/// Rex's client actions are the same commands used by the palette and the
+/// keymap. Local clipboard and file operations are deliberately kept separate.
+namespace blood_rex
+
+@derive(Copy, Eq)
+priv enum CommandKind { Local, File, Server, Choice }
+
+priv struct RexCommand {
+    priv id: str,
+    priv title: str,
+    priv shortcut: str = "",
+    priv prompt: str = "",
+    priv kind: CommandKind = .Local,
+    priv creator_action: bool = false,
+    priv disabled: bool = false,
+    priv detail: str = "",
+    priv keywords: str = "",
+    priv close_target: str = "",
+}
+
+priv struct RexActions {
+    priv keys: ActionMap = ActionMap {},
+    priv modes: Vec<ActiveMode> = [],
+    priv prefix: Vec<str> = [],
+    priv prefix_mode: str = "",
+    priv menu: ActionMenu = ActionMenu {},
+    priv waiting: bool = false,
+    priv outgoing: str = "",
+    priv block: str = "",
+    priv rename: str = "",
+    priv deferred: DeferredInput = DeferredInput {},
+    priv mouse_down: bool = false,
+    priv repeat_guard: Option<u32> = .None,
+}
+
+priv fn actions_open(w: Workspace) -> bool { w.actions.menu.kind != .Closed }
+
+priv fn action_available(w: Workspace) -> bool {
+    !actions_open(w) && !selecting_session(w.sidebar) && w.sidebar.rename.id.is_empty() &&
+        !previewing(w) && !w.done && !w.views.is_empty() && !remote_blocked(w) && !pane_pending(w) &&
+        w.panes.confirm.is_empty() && w.panes.drag is .None && !w.panes.empty
+}
+
+pub fn Client.actions_open(c: Client) -> bool { actions_open(c.state) }
+
+pub fn Client.action_shortcut(c: Client, code: u32, mods: u8, origin: KeyOrigin = KeyOrigin {}) -> bool {
+    action_shortcut(c.state, code, mods, origin)
+}
+
+priv fn action_notice(mut w: Workspace, message: str) {
+    w.notice = action_label(message)
+    w.redraw = true
+}
+
+priv fn palette_commands(mut items: Vec<RexCommand>, embedded: bool, hosts: bool = true) {
+    local_commands(mut items)
+    items.push(RexCommand { id: "session.switch", title: "Switch Session", shortcut: if embedded { "Super+K" } else { "Super+/" } })
+    if embedded {
+        if hosts { items.push(RexCommand { id: "session.new.on_host", title: "New Session on Host", shortcut: "Super+Alt+N" }) }
+        items.push(RexCommand { id: "client.sidebar.activity.toggle", title: "Toggle Activity", shortcut: "Super+." })
+        items.push(RexCommand { id: "client.sidebar.filter.focus", title: "Focus Tab Filter", shortcut: "Super+Alt+F" })
+    }
+    items.push(RexCommand { id: "session.rename", title: "Rename Session", shortcut: "Super+R", prompt: "New session name" })
+}
+
+priv fn file_commands(mut items: Vec<RexCommand>, terminal_pane: bool = true) {
+    if terminal_pane {
+        items.push(RexCommand { kind: .File, id: "terminal.theme.dark", title: "Apply Blood Dark Theme",
+            keywords: "terminal palette colors" })
+        items.push(RexCommand { kind: .File, id: "terminal.clear", title: "Clear Screen and Scrollback",
+            prompt: "Type clear to keep only the current line", keywords: "terminal history" })
+        items.push(RexCommand { kind: .File, id: "terminal.reset", title: "Reset Terminal",
+            prompt: "Type reset to erase screen and scrollback", keywords: "reset modes history" })
+    }
+    items.push(RexCommand { kind: .File, id: "copy", title: "Copy Program Clipboard" })
+    items.push(RexCommand { kind: .File, id: "scrollback", title: "Copy Terminal Scrollback" })
+    items.push(RexCommand { kind: .File, id: "paste", title: "Paste Copied Text" })
+    items.push(RexCommand { kind: .File, id: "upload", title: "Upload File", prompt: "Absolute path on this computer" })
+    items.push(RexCommand { kind: .File, id: "drop", title: "Drop File", prompt: "Absolute path on this computer" })
+    items.push(RexCommand { kind: .File, id: "download", title: "Download File", prompt: "Path on the server" })
+    items.push(RexCommand { kind: .File, id: "cancel", title: "Cancel Transfer" })
+}
+
+priv fn client_action_name(name: str, args: std.json.Value) -> str {
+    if name == "pane.split" || name == "pane.focus" || name == "pane.resize" {
+        let side = text_field(args, "direction")
+        if side == "left" || side == "right" || side == "up" || side == "down" { return "$name.$side" }
+        return ""
+    }
+    name.clone()
+}
+
+priv fn apply_command(mut w: Workspace, id: str, arg: str) -> bool {
+    if id.starts_with("block.add.") {
+        for item in w.sidebar.launchers {
+            if id != "block.add.${item.flavor}" { continue }
+            w.sidebar.launch = item.flavor.clone()
+            w.sidebar.keep_open = true
+            return true
+        }
+        return false
+    }
+    if id == "client.palette" { return open_palette(mut w) }
+    if w.embedded && id == "session.new.on_host" { return search_directory(mut w, true) }
+    if w.embedded && id == "client.sidebar.activity.toggle" { return toggle_activity_view(mut w) }
+    if w.embedded && id == "client.sidebar.filter.focus" { focus_search(mut w); return true }
+    if id == "session.switch" {
+        if w.embedded { return search_directory(mut w, false) }
+        else if !w.sidebar.open { toggle_sidebar(mut w) }
+        return true
+    }
+    if id == "session.rename" {
+        w.actions.rename = arg.trim()
+        return !w.actions.rename.is_empty()
+    }
+    local_command(mut w, id, arg)
+}
+
+/// Incoming client.perform payloads do not prove that the requested target is
+/// attached. Only perform non-destructive commands on the current attachment.
+/// In particular, a server cannot request a paste, local file access or close.
+priv fn run_client_action(mut w: Workspace, name: str, args: std.json.Value, from_key: bool) -> bool {
+    if !action_available(w) || w.actions.waiting { return false }
+    if name.starts_with("client.mode.") {
+        return from_key && change_action_mode(mut w, name, args)
+    }
+    let id = client_action_name(name, args)
+    if id.is_empty() { return false }
+    if !from_key && !(id == "client.palette" || id == "pane.zoom" || id.starts_with("pane.focus.") ||
+        id == "client.tab.next" || id == "client.tab.previous" || id == "session.switch") { return false }
+    if id == "client.palette" { return show_commands(mut w, from_key) }
+    let items = Vec.new<RexCommand>()
+    palette_commands(mut items, w.embedded)
+    for item in items {
+        if item.id != id { continue }
+        if id.starts_with("pane.resize.") && args.get_view("amount") is .Some(value) {
+            let amount = value.as_u64() ?? 0
+            if amount == 0 { return false }
+            return apply_command(mut w, id, "$amount")
+        }
+        if !item.prompt.is_empty() {
+            if !from_key { return false }
+            let label = text_field(args, "label")
+            if id.ends_with(".rename") && !label.is_empty() { return apply_command(mut w, id, label) }
+            return command_prompt(mut w, item, "")
+        }
+        return apply_command(mut w, id, "")
+    }
+    false
+}
+
+priv fn begin_server_action(mut w: Workspace, method: str, fields: str) {
+    let block = w.views[w.active].block_id.clone()
+    if block.is_empty() || w.session_id.is_empty() {
+        action_notice(mut w, "Waiting for a Rex pane")
+        return
+    }
+    release_mouse(mut w.views[w.active])
+    let sid = quoted(w.session_id)
+    let target = quoted(block)
+    w.actions.outgoing = "\"method\":\"$method\",\"payload\":{\"session_id\":$sid,\"block_id\":$target,$fields}"
+    w.actions.block = move block
+    w.actions.waiting = true
+}
+
+priv fn server_action(mut w: Workspace, id: str, args: std.json.Value, origin: str) {
+    let name = quoted(id)
+    let extra = if args.is_object() { ",\"args\":${args.encode()}" } else { "" }
+    begin_server_action(mut w, "client.action", "\"action\":$name,\"origin\":\"$origin\"$extra")
+}
+
+/// A reply or an external layout change can move focus. Never redirect text
+/// typed while the action was pending into a different terminal.
+priv fn replay_action_input(mut w: Workspace) {
+    let keys = std.mem.replace(mut w.actions.deferred, DeferredInput {})
+    if keys.overflow { action_notice(mut w, "Input too long. Batch dropped."); return }
+    if w.views.is_empty() || w.views[w.active].block_id != w.actions.block || pane_pending(w) ||
+        !w.panes.confirm.is_empty() || selecting_session(w.sidebar) {
+        action_notice(mut w, "Focus changed. Input discarded")
+        return
+    }
+    replay_input(mut w, keys.events)
+}
+
+priv fn action_paste(mut w: Workspace, text: str) -> bool {
+    if actions_open(w) {
+        if w.actions.menu.reply.is_empty() { menu_insert(mut w.actions.menu, text); w.redraw = true }
+        return true
+    }
+    if w.actions.waiting {
+        defer_input(mut w.actions.deferred, .Paste(text.clone()))
+        return true
+    }
+    false
+}
+

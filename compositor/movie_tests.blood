@@ -1,0 +1,39 @@
+namespace desktop
+
+test "recordings keep frame timing, full-size JPEGs and earlier files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("movies")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let frame = canvas(sample())
+        wallpaper(mut frame)
+        let movie = start_movie(frame, home, "test", 0)?
+        assert (try movie_frame(mut movie, frame, 0)).is_ok()
+        rect(mut frame, 0, 0, 80, 80, 0xffffffff)
+        assert (try movie_frame(mut movie, frame, 250_000_000)).is_ok()
+        let size = movie.samples[0].size.to_u64()
+        let second = movie.samples[1].size.to_u64()
+        assert close_movie(move movie, 2_000_000_000, true) == "Saved test.mov"
+        let root = "$home/Videos/Recordings"
+        let bytes = std.sys.Fs.read("$root/test.mov")?
+        let data = bytes.view_of()
+        assert std.bytes.load_u64_be(data, 28) == size + second + 16
+        let first = image.decode(data[36..36+size], image.Caps.default())?
+        let last = image.decode(data[36+size..36+size+second], image.Caps.default())?
+        assert first.w == 1280 && first.h == 800 && first.pixels[0] < 100 && last.pixels[0] > 245
+        let retry = start_movie(frame, home, "test", 0)?
+        assert retry.name == "test-1.mov"
+        assert close_movie(move retry, 0, false) == "Could not save recording"
+        assert std.sys.Fs.list(root)?.len() == 1
+        let timing = false
+        for i in (36+size+second)..(data.len-28) {
+            if std.bytes.eq(data[i..i+4], b"stts") {
+                assert std.bytes.load_u32_be(data, i+8) == 2
+                assert std.bytes.load_u32_be(data, i+16) == 250
+                assert std.bytes.load_u32_be(data, i+24) == 1750
+                timing = true
+            }
+        }
+        assert timing
+    }
+}

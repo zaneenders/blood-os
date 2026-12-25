@@ -1,0 +1,100 @@
+namespace blood_rex
+
+test "local close commands bind their confirmation to the original panes" {
+    let w = pane_fixture()?
+    w.session_id = "session:local"
+    assert !run_client_action(mut w, "session.close", .Null, false)
+    assert !run_client_action(mut w, "layer.close", .Null, false)
+    assert run_client_action(mut w, "client.palette", .Null, false)
+    for cmd in w.actions.menu.items {
+        assert cmd.id != "session.close" && cmd.id != "layer.close" && cmd.id != "session.move.up"
+    }
+    close_menu(mut w)
+    w.session_label = "Build"
+    choose_terminal_command(mut w, "Close This Session")
+    assert pane_dialog(w) && dialog_menu(w).title.contains("Build") && !actions_open(w)
+    handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert !pane_pending(w) && !pane_dialog(w) && w.panes.argument.is_empty()
+    choose_terminal_command(mut w, "Close This Session")
+    w.layout.windows[1].layers[0].nodes.push(RexNode { block: "new", rect: FractionRect {} })
+    handle_paste(mut w, "close")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !pane_pending(w) && w.notice.contains("target changed") && !actions_open(w)
+    assert !input_pending(w.views[w.active])
+    choose_terminal_command(mut w, "Close This Session")
+    let box = menu_geometry(w)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_RELEASE, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    assert w.panes.command == "session.close" && w.panes.argument == close_scope(w, "session.close")
+}
+
+test "reorder sessions in display order, confirm a layer close and undo a whole session without replacing its shells" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "session-controls")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let peer = connect_app(path)?
+        defer close_control(move peer)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(115, 33, 10, 18)
+        try {
+            let opts = RexOptions { create: true, selection: "Shared", cwd: home.clone() }
+            begin_session(mut c, mut w, opts)?
+            sync_rex(mut c, mut w, mut streams, home)?
+            let first = c.session.clone()
+            let block = active_block(w)
+            let proc = terminal_rpc(mut c, block, "process", "{}")?
+            let pid = number_field(field(proc, "child"), "pid")
+            assert pid != 0
+            let other = Workspace {}
+            let _ = attach_rex(mut peer, mut other, opts)?
+            assert local_sessions(rex_sessions(mut peer)?)[0].id == peer.session
+            w.sidebar = local_sidebar(true)
+            choose_terminal_command(mut w, "Move Session Down")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert c.sessions_changed && local_sessions(rex_sessions(mut peer)?)[0].id == first
+            choose_terminal_command(mut w, "Move Session Up")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert local_sessions(rex_sessions(mut peer)?)[1].id == first
+            w.embedded = false
+            move_session(mut c, false)?
+            w.embedded = true
+            assert local_sessions(rex_sessions(mut peer)?)[0].id == first
+            test_pane_command(mut c, mut w, mut streams, "layer.new", "")?
+            let floating = active_block(w)
+            choose_terminal_command(mut w, "Close Floating Layer")
+            assert w.actions.menu.hint.contains("No undo")
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert !pane_pending(w) && active_block(w) == floating
+            choose_terminal_command(mut w, "Close Floating Layer", "close")
+            handle_paste(mut w, "for the closed pane")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert active_block(w) == block && w.views.len() == 1 && !input_pending(w.views[w.active])
+            test_pane_command(mut c, mut w, mut streams, "pane.split.right", "")?
+            let split = active_block(w)
+            choose_terminal_command(mut w, "Close This Session")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            handle_paste(mut w, "for the closed session")
+            assert !service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.panes.closed_session && w.panes.empty && !w.done && streams.is_empty()
+            assert !input_pending(w.views[w.active]) && dialog_menu(w).title == "Session closed"
+            assert local_sessions(rex_sessions(mut peer)?).len() == 1
+            read_control_events(mut c)?
+            test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?
+            assert !w.panes.empty && !w.panes.closed_session && w.sidebar.open && w.sidebar.typing
+            assert w.views.len() == 2 && streams.len() == 2 && active_block(w) == split && c.session == first
+            assert local_sessions(rex_sessions(mut peer)?)[0].id == first
+            let after = terminal_rpc(mut c, block, "process", "{}")?
+            assert number_field(field(after, "child"), "pid") == pid
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}

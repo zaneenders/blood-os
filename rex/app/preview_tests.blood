@@ -1,0 +1,259 @@
+namespace blood_rex
+
+test "remote VT preserves colors, emphasis, blank cells and CRLF without executing other controls" {
+    let p = Preview {}
+    let data = b"\x1b[1;38;2;100;120;140mHello\x1b[0m\x1b[4Cworld\r\n\x1b[48;5;20mnext\x1b[0m\x1b[2J\x1b]2;bad title\x07\x1b[?1049h\x1b_Ga=q;AAAA\x1b\\\n"
+    preview_load(mut p, data, vt.GridSize.new(6, 40))
+    assert p.screen.row_text(0) == "Hello    world"
+    assert p.screen.style_at(0, 0).fg() == vt.Color.Rgb { r: 100, g: 120, b: 140 }
+    assert p.screen.style_at(0, 0).has_attr(vt.ATTR_BOLD)
+    assert !p.screen.style_at(0, 9).has_attr(vt.ATTR_BOLD)
+    assert p.screen.row_text(1) == "next" && p.screen.style_at(1, 0).bg() == vt.Color.Indexed(20)
+    assert p.screen.title().is_empty() && !p.screen.is_alt_screen()
+}
+
+test "embedded previews replace the local title, use every terminal row and leave local input alone" {
+    let c = Client.new(144, 51, 14, 29)
+    c.state.rex = true
+    c.state.session_id = "local"
+    c.state.session_label = "gentle-reef"
+    c.state.sidebar = Sidebar { open: true, embedded: true, host: "tower",
+        preview: Preview { session: "remote", label: "cosmic-willow", blocks: ["a", "b"] } }
+    let size = preview_size(c.state)
+    assert size.rows == 51 && size.cols == 120
+    assert c.label() == "tower / cosmic-willow" && c.session() == "local" && !c.can_add_tab()
+    preview_load(mut c.state.sidebar.preview, b"\x1b[48;2;10;20;30m \x1b[0m", size)
+    provide { TestGlyphs } {
+        assert c.render(1)
+        assert c.state.graphics.canvas.pixels[0] == 0xff0a141e
+    }
+    c.key('x', 0, terminal.KEY_PRESS, .None)
+    c.paste("unwanted input")
+    c.select_tab(2)
+    assert c.tab(2) == .Some((true, false)) && !c.state.sidebar.preview.loaded
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert c.label() == "gentle-reef" && c.sidebar_open() && c.take_input().is_empty()
+}
+
+test "named terminal rows switch windows without moving session and host targets" {
+    let w = pair()
+    w.rex = true
+    screen_size(mut w, 120, 38)
+    w.views[0].program = "bash"
+    w.views[1].term.feed_str("\x1b]2;Build log\x07")
+    toggle_sidebar(mut w)
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"one"},{"session_id":"b","label":"two"}]"#)?
+    w.sidebar.hosts = std.json.Value.parse(r#"[{"id":"host:1","label":"studio"}]"#)?
+    build_directory(mut w.sidebar, "a")
+    let prior = sidebar_hit(w, 103, 5)
+    assert prior == .Some(4)
+    list_tabs(mut w, "a")
+    assert w.sidebar.selected == 1 && w.sidebar.entries[5].label == "Windows"
+    assert w.sidebar.entries[6].label == "1   bash" && w.sidebar.entries[6].current
+    assert w.sidebar.entries[7].label == "2   Build log"
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 102, 8)
+    list_tabs(mut w, "a")
+    assert w.sidebar.open && w.active == 1 && w.sidebar.selected == 7
+    assert w.sidebar.entries[7].current && !w.sidebar.entries[6].current
+    assert sidebar_hit(w, 103, 5) == prior && w.sidebar.target is .None
+    sidebar_key(mut w, terminal.KEY_UP, 0, terminal.KEY_PRESS)
+    sidebar_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert w.sidebar.open && w.active == 0 && w.views[0].tx.is_empty()
+}
+
+test "the graphical preview names remote tabs and tab clicks cannot change the local shell" {
+    let w = pair()
+    w.rex = true
+    w.embedded = true
+    w.bar = false
+    screen_size(mut w, 120, 38)
+    toggle_sidebar(mut w)
+    w.sidebar.host = "studio"
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"work"}]"#)?
+    build_directory(mut w.sidebar, "local")
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 102, 4)
+    let data = std.json.Value.parse(r#"{"session_id":"s","active_window_id":"w","windows":[{"window_id":"w","focused_block_id":"a","layers":[{"blocks":[{"creator_name":"com.superlogical.terminal","block_id":"a","label":"editor"},{"creator_name":"com.superlogical.terminal","block_id":"b","label":"build\u001b[2J"}]}]}]}"#)?
+    assert preview_layout(mut w.sidebar.preview, data)
+    list_tabs(mut w, "local")
+    assert w.sidebar.entries[3].label == "1   editor" && w.sidebar.entries[4].label == "2   build?[2J"
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 102, 10)
+    assert previewing(w) && w.sidebar.preview.active == 1 && w.active == 0
+    assert w.views[0].tx.is_empty() && w.sidebar.refresh
+}
+
+test "a preview follows a reordered block but never shows its text on a replacement" {
+    let p = Preview { session: "s", blocks: ["a", "b"] }
+    let size = vt.GridSize.new(10, 40)
+    preview_load(mut p, b"original", size)
+    let reordered = std.json.Value.parse(r#"{"session_id":"s","windows":[{"layers":[{"blocks":[{"ui":["terminal"],"block_id":"b"},{"ui":["terminal"],"block_id":"a"}]}]}]}"#)?
+    assert preview_layout(mut p, reordered)
+    assert p.active == 1 && p.loaded && p.screen.row_text(0) == "original"
+    let remaining = std.json.Value.parse(r#"{"session_id":"s","windows":[{"layers":[{"blocks":[{"ui":["terminal"],"block_id":"b"}]}]}]}"#)?
+    assert preview_layout(mut p, remaining)
+    assert p.blocks[p.active] == "b" && !p.loaded && p.screen.row_text(0).is_empty()
+    preview_load(mut p, b"replacement", size)
+    let empty = std.json.Value.parse(r#"{"session_id":"s","windows":[]}"#)?
+    assert !preview_layout(mut p, empty)
+    assert !p.loaded && p.blocks.is_empty() && p.screen.row_text(0).is_empty()
+}
+
+test "a preview is separate from the shell and scrolls without forwarding input" {
+    let w = pair()
+    w.rex = true
+    receive_bytes(mut w.views[0], b"Local work", 0)
+    toggle_sidebar(mut w)
+    w.sidebar.host = "studio"
+    w.sidebar.host_id = "host:1"
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"s1","label":"work"}]"#)?
+    build_directory(mut w.sidebar, "s1")
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 65, 2)
+    assert previewing(w) && w.sidebar.open && w.sidebar.target is .None
+    let body = std.bytes.Bytes.new()
+    for i in 0..45u64 { body.push_str("line $i\n") }
+    body.push_str("Last line\x1b]0;title\x07\n")
+    let size = preview_size(w)
+    preview_load(mut w.sidebar.preview, body.view_of(), size)
+    assert w.sidebar.preview.screen.title() == ""
+    assert w.sidebar.preview.screen.row_text(21).starts_with("Last line")
+    let out = std.bytes.Bytes.new()
+    let host = vt.Terminal.new(24, 80)
+    paint(mut w, mut out, 1)
+    host.feed(out.view_of())
+    assert host.row_text(0).contains("studio / work") && host.row_text(0).contains("Read only")
+    assert host.row_text(22).contains("Last line") && host.row_text(2).contains("Viewing")
+    assert !host.modes().cursor_visible && host.title() == ""
+    let k = Keyboard {}
+    input_bytes(mut k, mut w, b"xyz\x1b[200~no input\x1b[201~\x1b[<64;4;4M", false, 2)
+    assert w.views[0].tx.is_empty() && w.views[0].term.viewport_offset() == 0
+    assert w.sidebar.preview.screen.viewport_offset() == 3
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 12, 9)
+    assert previewing(w) && w.views[0].tx.is_empty()
+    screen_size(mut w, 90, 30)
+    assert w.sidebar.preview.screen.cols() == 54 && w.sidebar.preview.screen.rows() == 28
+    screen_size(mut w, 80, 24)
+    sidebar_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    assert !previewing(w) && w.sidebar.open && w.sidebar.host.is_empty()
+    paint(mut w, mut out, 3)
+    host.feed(out.view_of())
+    assert host.row_text(0).starts_with("Local work") && !host.row_text(22).contains("Last line")
+    assert w.views[0].tx.is_empty()
+}
+
+test "the desktop sidebar keeps the session and host buttons beside search" {
+    let c = Client.new(160, 50, 8, 16)
+    c.state.rex = true
+    c.resume_sidebar(false)
+    assert c.sidebar_width() == 26
+    assert rail_action(c.state, 133, 49) == .None
+    assert rail_action(c.state, 134, 47) == .None
+    assert rail_action(c.state, 134, 48) == .Search
+    assert rail_action(c.state, 152, 48) == .New
+    assert rail_action(c.state, 156, 48) == .AddHost
+    sidebar_mouse(mut c.state, terminal.MOUSE_MOVE, 0, 152, 48)
+    assert c.state.sidebar.action == .New
+    sidebar_mouse(mut c.state, terminal.MOUSE_LEAVE, 0, 152, 48)
+    assert c.state.sidebar.action == .None
+    sidebar_mouse(mut c.state, terminal.MOUSE_PRESS, 0, 152, 48)
+    assert c.state.sidebar.keep_open && c.state.sidebar.target == .Some("")
+    assert c.take_input().is_empty()
+}
+
+test "sidebar labels clip at glyph boundaries and support the terminal fallback" {
+    let c = Canvas { width: 40, height: 4, cw: 10, pixels: Vec.filled<u32>(160, 0) }
+    let caption = Caption { title: "Fix parser | tools", codex: true }
+    assert program_title(c, caption, 15, false) == "Fix parser"
+    assert program_title(c, Caption { title: caption.title.clone() }, 15, false) == caption.title
+    for i in 0..3*LETTERS {
+        let dot = LetterPixel { x: 0, y: 0, alpha: 255 }
+        c.letters.push(Letter { advance: if i == letter_index('.', 0) { 1 } else { 5 }, dots: [dot] })
+    }
+    assert label_width(c, "test", 0) == 20
+    assert program_title(c, caption, 8, true) == "Fix parser"
+    assert program_title(c, caption, 9, true) == caption.title
+    put_label(mut c, 2, 0, 13, "long title", 0, RAIL_TEXT)
+    assert c.pixels[2] == RAIL_TEXT && c.pixels[7] == RAIL_TEXT
+    for i in 12..15u64 { assert c.pixels[i] == RAIL_TEXT }
+    for i in 15..40u64 { assert c.pixels[i] == 0 }
+}
+
+test "choosing an existing window while browsing never creates a new terminal" {
+    let w = pair()
+    w.rex = true
+    for p in mut w.views { receive_bytes(mut p, b"\x1b[?1004h", 0) }
+    toggle_sidebar(mut w)
+    w.views[0].tx.clear()
+    w.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"one"}]"#)?
+    build_directory(mut w.sidebar, "a")
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 15, 23, 0, 0, 0)
+    assert w.active == 1 && w.sidebar.open && w.views.len() == 2
+    handle_key(mut w, '9', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.active == 1 && w.views.len() == 2 && w.sidebar.open
+    handle_key(mut w, '1', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.active == 0 && w.sidebar.open && w.views.len() == 2
+    assert w.views[0].tx.is_empty() && w.views[1].tx.is_empty()
+}
+
+test "mouse scrolling pans the list independently of the selected session and the shell" {
+    let w = with_history()
+    w.rex = true
+    toggle_sidebar(mut w)
+    for i in 0..30u64 {
+        w.sidebar.entries.push(DirectoryEntry { kind: .Session, id: "$i", label: "term $i", current: i == 0 })
+    }
+    sidebar_mouse(mut w, terminal.MOUSE_MOVE, 0, 60, 2)
+    assert w.sidebar.hover == .Some(1) && w.sidebar.selected == 0
+    sidebar_mouse(mut w, terminal.MOUSE_SCROLL_DOWN, 0, 60, 2)
+    assert sidebar_first(w) == 1 && w.sidebar.hover == .Some(2) && w.sidebar.selected == 0
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 60, 2)
+    assert w.sidebar.keep_open && w.sidebar.target == .Some("2") && sidebar_first(w) == 1
+    sidebar_mouse(mut w, terminal.MOUSE_MOVE, 0, 10, 2)
+    assert w.sidebar.hover is .None
+    sidebar_mouse(mut w, terminal.MOUSE_SCROLL_UP, 0, 10, 3)
+    assert w.views[0].term.viewport_offset() == 3 && sidebar_first(w) == 1
+    sidebar_mouse(mut w, terminal.MOUSE_SCROLL_UP, 0, 60, 2)
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 60, 1)
+    assert w.sidebar.open && w.sidebar.target is .None && w.sidebar.selected == 0
+    sidebar_key(mut w, terminal.KEY_END, 0, terminal.KEY_PRESS)
+    assert sidebar_first(w) == 10
+    sidebar_key(mut w, terminal.KEY_UP, 0, terminal.KEY_PRESS)
+    assert sidebar_first(w) == 10 && w.sidebar.hover is .None
+}
+
+test "session IDs appear only for ambiguous visible names" {
+    let panel = Sidebar {}
+    panel.sessions = std.json.Value.parse(r#"[{"session_id":"one","label":"alpha"},{"session_id":"two","label":"beta"},{"session_id":"three","label":"alpha"}]"#)?
+    build_directory(mut panel, "")
+    assert panel.entries[1].detail == "one" && panel.entries[2].detail.is_empty()
+    assert panel.entries[3].detail == "three"
+}
+
+test "returning from a saved host keeps its selection while the home directory loads" {
+    let panel = Sidebar { open: true, host_id: "host:studio" }
+    panel.sessions = std.json.Value.parse(r#"[{"session_id":"desk","label":"desk"}]"#)?
+    panel.hosts = std.json.Value.parse("[]")?
+    build_directory(mut panel, "desk")
+    assert panel.selected == 1 && panel.host_id == "host:studio"
+    panel.hosts = std.json.Value.parse(r#"[{"host":{"id":"host:studio","label":"Studio"}}]"#)?
+    build_directory(mut panel, "desk")
+    assert panel.selected == 3 && panel.host_id.is_empty()
+    move_sidebar(mut panel, false, 1)
+    build_directory(mut panel, "desk")
+    assert panel.selected == 1
+}
+
+test "program name refresh rotates past the first two windows and skips labeled views" {
+    let w = pair()
+    w.rex = true
+    for slot in 3..=5u64 { add_view(mut w, slot) }
+    for p in mut w.views { p.program = "bash" }
+    w.sidebar.next_titles = 30
+    assert title_queries(w, 29).is_empty()
+    assert title_queries(w, 30) == [(1u64,0u64), (2u64,1u64)]
+    w.sidebar.title_offset = 2
+    w.views[3].block_label = "Tests"
+    assert title_queries(w, 30) == [(3u64,2u64), (5u64,4u64)]
+    w.sidebar.title_offset = 5
+    assert title_queries(w, 40) == [(1u64,0u64), (2u64,1u64)]
+    w.sidebar.host = "Other"
+    assert title_queries(w, 40).is_empty()
+}

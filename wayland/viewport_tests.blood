@@ -1,0 +1,70 @@
+namespace wayland
+
+test "viewport crop and destination affect presentation and pointer input at the same commit" {
+    provide { Linux, std.os.Libc } {
+        let c = peer(-1, 6, 2, 1)
+        defer close_peer(move c)
+        let seq = 0u64
+        create(mut c, 2, Object { kind: .Viewporter })?
+        test_surface(mut c, 3)?
+        c.surfaces[0].kind = .Top
+        sample(mut c, 3, 0xff000000, mut seq)?
+        c.surfaces[0].pixels = [0xff010101, 0xff020202, 0xff030303, 0xff040404]
+        test_request(mut c, 2, 1, [4, 3], mut seq)?
+        assert (try test_request(mut c, 2, 1, [5, 3], mut seq)) is .Err(_)
+        test_request(mut c, 2, 0, [], mut seq)?
+        test_request(mut c, 4, 1, [256, 0, 256, 512], mut seq)?
+        test_request(mut c, 4, 2, [5, 2], mut seq)?
+        assert logical_size(c.surfaces[0]) == (2u64, 2u64)
+        assert hit(c, seq, 4, 1).0 == 0
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert hit(c, seq, 4, 1) == (3u32, 4i64, 1i64)
+        assert hit(c, seq, 5, 1).0 == 0
+        let dst = Vec.filled<u32>(12, 0)
+        blit(mut dst, 6, 2, c.surfaces[0], Layer { index: 0, x: 0, y: 0, order: seq })
+        for i in 0..5u64 {
+            assert dst[i] == 0xff020202 && dst[6+i] == 0xff040404
+        }
+        assert dst[5] == 0 && dst[11] == 0
+        test_request(mut c, 4, 0, [], mut seq)?
+        assert logical_size(c.surfaces[0]) == (5u64, 2u64)
+        test_request(mut c, 3, 6, [], mut seq)?
+        assert logical_size(c.surfaces[0]) == (2u64, 2u64)
+    }
+}
+
+test "fractional viewport samples after rotation and scale and validates on apply" {
+    provide { Linux, std.os.Libc } {
+        let c = peer(-1, 6, 2, 1)
+        defer close_peer(move c)
+        let seq = 0u64
+        create(mut c, 2, Object { kind: .Viewporter })?
+        test_surface(mut c, 3)?
+        test_request(mut c, 2, 1, [4,3], mut seq)?
+        let s = Surface { id: 3, viewport: 4, front: Buffer { w: 6, h: 4 }, scale: 2, transform: 1 }
+        s.view = Viewport { x: 128, y: 256, w: 256, h: 128, dw: 2, dh: 1 }
+        check_viewport(s)?
+        assert pixel_at(s, 0, 0) == 14 && pixel_at(s, 1, 0) == 8
+        s.view.dw = 0
+        s.view.dh = 0
+        assert (try check_viewport(s)) is .Err(Invalid { id: 4, code: 1, .. })
+        s.view.h = 256
+        s.view.w = 512
+        assert (try check_viewport(s)) is .Err(Invalid { id: 4, code: 2, .. })
+        s.front = Buffer {}
+        check_viewport(s)?
+        assert logical_size(s) == (0u64, 0u64)
+        assert (try test_request(mut c, 4, 1, [0, 0, 12, 0], mut seq)) is .Err(_)
+        assert (try test_request(mut c, 4, 2, [bits(-1), 10], mut seq)) is .Err(_)
+        test_request(mut c, 4, 1, [128, 128, 128, 128], mut seq)?
+        test_request(mut c, 4, 1, [bits(-256), bits(-256), bits(-256), bits(-256)], mut seq)?
+        test_request(mut c, 4, 2, [bits(-1), bits(-1)], mut seq)?
+        sample(mut c, 3, 0xffeeeeee, mut seq)?
+        assert logical_size(c.surfaces[0]) == (2u64, 2u64)
+        test_request(mut c, 3, 0, [], mut seq)?
+        test_surface(mut c, 3)?
+        assert (try test_request(mut c, 4, 2, [2,2], mut seq)) is .Err(Invalid { id: 4, code: 3, .. })
+        test_request(mut c, 4, 0, [], mut seq)?
+        assert c.surfaces[0].viewport == 0
+    }
+}

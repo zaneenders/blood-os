@@ -1,0 +1,143 @@
+/// Linux LP64 prefixes from FT_FaceRec, FT_SizeRec and FT_GlyphSlotRec.
+/// Only the selected face owns the size and glyph slot.
+namespace linuxvt
+
+@derive(Copy)
+@repr(C)
+priv struct Face {
+    priv counts: [i64; 5], priv family: u64, priv style: u64,
+    priv fixed_count: i32, priv sizes: u64, priv map_count: i32, priv maps: u64,
+    priv generic: [u64; 2], priv bbox: [i64; 4], priv metrics: [i16; 8],
+    priv glyph: u64, priv size: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Size {
+    priv face: u64, priv generic: [u64; 2], priv ppem: [u16; 2],
+    priv scale: [i64; 2], priv ascender: i64, priv descender: i64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Slot {
+    priv library: u64, priv face: u64, priv next: u64, priv index: u32,
+    priv generic: [u64; 2], priv metrics: [i64; 8], priv linear: [i64; 2],
+    priv advance_x: i64, priv advance_y: i64, priv format: u32, priv padding: u32,
+    priv rows: u32, priv width: u32, priv pitch: i32, priv data: u64,
+    priv grays: u16, priv mode: u8, priv palette_mode: u8, priv palette: u64,
+    priv left: i32, priv top: i32,
+}
+
+pub extern service Fonts {
+    priv fn init(mut library: u64) -> i32 = "FT_Init_FreeType";
+    priv fn size(face: u64, width: u32, height: u32) -> i32 = "FT_Set_Pixel_Sizes";
+    priv fn load(face: u64, cp: u64, flags: i32) -> i32 = "FT_Load_Char";
+    priv fn bold(slot: u64) = "FT_GlyphSlot_Embolden";
+    priv fn italic(slot: u64) = "FT_GlyphSlot_Oblique";
+    priv fn render(slot: u64, mode: i32) -> i32 = "FT_Render_Glyph";
+    priv fn close(face: u64) -> i32 = "FT_Done_Face";
+    priv fn finish(library: u64) -> i32 = "FT_Done_FreeType";
+    priv fn parse(name: std.ffi.CStr) -> u64 = "FcNameParse";
+    priv fn configure(config: u64, pattern: u64, kind: i32) -> i32 = "FcConfigSubstitute";
+    priv fn defaults(pattern: u64) = "FcDefaultSubstitute";
+    priv fn find(config: u64, pattern: u64, mut result: i32) -> u64 = "FcFontMatch";
+    priv fn drop_pattern(pattern: u64) = "FcPatternDestroy";
+    priv fn index(pattern: u64, name: std.ffi.CStr, n: i32, mut index: i32) -> i32 = "FcPatternGetInteger";
+    priv fn file(pattern: u64, name: std.ffi.CStr, n: i32, mut path: u64) -> i32 = "FcPatternGetString";
+    priv fn open_path(library: u64, path: u64, index: i64, mut face: u64) -> i32 = "FT_New_Face";
+    priv fn weight(face: u64, count: u32, mut value: i64) -> i32 = "FT_Set_Var_Design_Coordinates";
+    priv fn add(config: u64, path: std.ffi.CStr) -> i32 = "FcConfigAppFontAddFile";
+    priv fn copy(@ptr mut pixels: [u8], data: u64, len: u64) -> u64 = "memcpy";
+}
+
+priv const PRINTABLE_ASCII: u64 = 95
+
+priv struct Font {
+    priv library: u64 = 0, priv face: u64 = 0, priv glyph: u64 = 0,
+    priv cw: u32 = 0, priv ch: u32 = 0, priv baseline: i64 = 0,
+    priv cache: Vec<Option<Glyph>> = [],
+}
+
+priv fn close_font(mut f: Font) needs { Fonts } {
+    if f.face != 0 { let _ = Fonts.close(f.face) }
+    if f.library != 0 { let _ = Fonts.finish(f.library) }
+    f = Font {}
+}
+
+priv fn open_font(mut f: Font, size: u32) -> bool needs { Fonts, std.Unsafe } {
+    if Fonts.init(mut f.library) != 0 { return false }
+    let pattern = Fonts.parse(c"monospace")
+    if pattern == 0 { return false }
+    defer Fonts.drop_pattern(pattern)
+    let _ = Fonts.configure(0, pattern, 0)
+    Fonts.defaults(pattern)
+    let result = 0i32
+    let font = Fonts.find(0, pattern, mut result)
+    if font == 0 { return false }
+    defer Fonts.drop_pattern(font)
+    let index = 0i32
+    let _ = Fonts.index(font, c"index", 0, mut index)
+    let path = 0u64
+    if Fonts.file(font, c"file", 0, mut path) != 0 || path == 0 ||
+        Fonts.open_path(f.library, path, index.to_i64(), mut f.face) != 0 ||
+        Fonts.size(f.face, 0, size) != 0 || Fonts.load(f.face, 77, 0) != 0 { return false }
+    let face = std.ffi.Ptr.from_raw<Face>(f.face).read()
+    if face.glyph == 0 || face.size == 0 { return false }
+    f.glyph = face.glyph
+    let metrics = std.ffi.Ptr.from_raw<Size>(face.size).read()
+    let slot = std.ffi.Ptr.from_raw<Slot>(face.glyph).read()
+    let width = (slot.advance_x + 32) / 64
+    f.baseline = (metrics.ascender + 63) / 64
+    let height = f.baseline + (63 - metrics.descender) / 64
+    if width < 4 || width > 128 || height < 8 || height > 256 { return false }
+    f.cw = width.to_u32()
+    f.ch = height.to_u32()
+    f.cache = Vec.filled<Option<Glyph>>(4 * PRINTABLE_ASCII, .None)
+    true
+}
+
+priv fn blend(fg: u32, bg: u32, alpha: u32) -> u32 {
+    let rgb = 0xff000000u32
+    for shift in [0u32, 8u32, 16u32] {
+        let value = ((fg >> shift) & 255) * alpha + ((bg >> shift) & 255) * (255 - alpha)
+        rgb = rgb | (((value + 127) / 255) << shift)
+    }
+    rgb
+}
+
+/// The face has a fixed size. Cache printable ASCII for each combination
+/// of bold and italic. Wide cells change clipping only.
+priv fn cell_glyph(mut f: Font, cp: u32, style: u32) -> Option<Glyph> needs { Fonts, std.Unsafe } {
+    if f.face == 0 { return .None }
+    let at = if cp >= 32 && cp <= 126 {
+        (style & 3).to_u64() * PRINTABLE_ASCII + (cp - 32).to_u64()
+    } else { f.cache.len() }
+    if at < f.cache.len() && f.cache[at] is .Some(g) { return .Some(g.clone()) }
+    if Fonts.load(f.face, cp.to_u64(), 0) != 0 { return .None }
+    if (style & 1) != 0 { Fonts.bold(f.glyph) }
+    if (style & 2) != 0 { Fonts.italic(f.glyph) }
+    if Fonts.render(f.glyph, 0) != 0 { return .None }
+    let .Some(g) = bitmap(f.glyph) else { return .None }
+    if at < f.cache.len() && g.pixels.len() <= 4096 { f.cache[at] = .Some(g.clone()) }
+    .Some(move g)
+}
+
+priv fn glyph_pixels(g: Glyph, mut pixels: [u32], stride: u32, x: u32, y: u32, fg: u32,
+    width: u32, height: u32, baseline: i64)
+{
+    if stride == 0 || x >= stride || width > stride - x ||
+        y.to_u64() + height.to_u64() > pixels.len / stride.to_u64() { return }
+    for row in 0..g.rows.to_u64() {
+        let dy = baseline - g.top.to_i64() + row.to_i64()
+        if dy < 0 || dy >= height.to_i64() { continue }
+        for col in 0..g.width.to_u64() {
+            let dx = g.left.to_i64() + col.to_i64()
+            if dx < 0 || dx >= width.to_i64() { continue }
+            let alpha = g.alpha(col, row).to_u32()
+            if alpha == 0 { continue }
+            let at = (y.to_u64() + dy.to_u64()) * stride.to_u64() + x.to_u64() + dx.to_u64()
+            pixels[at] = blend(fg, pixels[at], alpha)
+        }
+    }
+}

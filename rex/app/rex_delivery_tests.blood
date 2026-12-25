@@ -1,0 +1,152 @@
+namespace blood_rex
+
+test "failed pane and mouse RPCs keep delivery uncertain until explicit resume" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "delivery")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(112, 32, 8, 16)
+        t.attach(mut client, "delivery", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let session = client.session()
+        let block = active_block(client.state)
+        for pointer in [false, true] {
+            let now = std.perf.now_ns()
+            // Fail at RPC send time, after the command has been taken out of
+            // the local queue. An ordinary early socket close misses this race.
+            t.links[0].control.disconnected = true
+            if pointer {
+                let event = vt.MouseEvent { button: .Left, row: 1, col: 4 }
+                client.state.views[0].rex_mouse.push(RexMouse { at: client.state.views[0].sent, event })
+                let result = try write_rex(mut t.links[0].control, mut client.state.views[0])
+                assert result is .Err(_) && input_pending(client.state.views[0])
+            } else {
+                assert local_command(mut client.state, "pane.split.right", "")
+                client.paste("discard the entire split batch")
+                assert has_deferred(client.state.panes.deferred)
+                let result = try service_panes(mut t.links[0].control, mut client.state, mut t.links[0].streams, home, now)
+                assert result is .Err(_) && !pane_pending(client.state)
+            }
+            lose_connection(mut t.links[0].control, mut client.state, mut t.links[0].streams, mut t.links[0].directory, now)
+            assert client.state.remote.offline && client.state.remote.paused
+            assert !input_pending(client.state.views[0]) && !has_deferred(client.state.panes.deferred)
+            t.step(mut client, now + 1_000_000_000)?
+            assert client.session() == session && active_block(client.state) == block
+            assert !client.state.remote.offline && client.state.remote.paused
+            client.paste("still paused")
+            client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert !input_pending(client.state.views[0]) && !client.state.remote.paused
+        }
+    }
+}
+
+test "retained commands stop taking input and keep the same output and streams while a sibling runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "kept")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(112, 32, 8, 16)
+        t.attach(mut client, "kept", .Create)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let live = active_block(client.state)
+        for command in [r#"["/usr/bin/printf","FINAL_OUTPUT"]"#, r#"["/usr/bin/false"]"#] {
+            let options = "{\"shell\":\"none\",\"command\":$command,\"exit\":{\"on_completion\":false}}"
+            let layout = "{\"block\":{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":$options}}"
+            let _ = layout_rpc(mut t.links[0].control, "session.new_window", "\"focus\":false,\"layout\":$layout")?
+        }
+        let deadline = std.perf.now_ns() + 4_000_000_000
+        loop {
+            remote_step(mut t, mut client)?
+            assert !client.state.remote.offline && std.perf.now_ns() < deadline
+            if client.state.views.len() == 3 && client.tab_activity(2) == .Done && client.tab_activity(3) == .Error { break }
+            t.wait(client, -1, false)
+        }
+        let finished = client.state.views[1].block_id.clone()
+        let instance = client.state.views[1].term.instance_id()
+        let fd = rex_fd(t.links[0].streams[1].socket)
+        assert has_marker(client.state, finished, "FINAL_OUTPUT")
+        for i in 0..12u64 {
+            remote_step(mut t, mut client)?
+            assert t.links[0].streams.len() == 3 && client.state.views.len() == 3
+            assert rex_fd(t.links[0].streams[1].socket) == fd && client.state.views[1].term.instance_id() == instance
+        }
+        assert active_block(client.state) == live && !t.pending && !t.links[0].control.changed
+        choose(mut client.state, 2)
+        client.key('x', 0, terminal.KEY_PRESS, .None)
+        client.paste("never entered")
+        assert !input_pending(client.state.views[1]) && client.state.notice.contains("Exited with status 0")
+        remote_step(mut t, mut client)?
+        assert has_marker(client.state, finished, "FINAL_OUTPUT") && !client.state.remote.paused
+        choose(mut client.state, 1)
+        assert client.state.notice.is_empty()
+        client.paste("printf 'still-%s\\n' ready")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        wait_remote(mut t, mut client, "still-ready")?
+        assert active_block(client.state) == live && !client.state.remote.offline
+    }
+}
+
+test "event buffers reject count and aggregate byte overflow without partial insertion" {
+    let msg = std.json.Value.parse(r#"{"type":"event","payload":{"type":"client_call_requested"}}"#)?
+    let state = RexCommands {}
+    assert action_event(mut state, msg, REX_LIMIT)?
+    assert (try action_event(mut state, msg, 1)) is .Err(_)
+    assert state.events.len() == 1 && state.event_bytes == REX_LIMIT
+    state = RexCommands {}
+    for i in 0..COMMAND_LIMIT { assert action_event(mut state, msg, 100)? }
+    assert (try action_event(mut state, msg, 100)) is .Err(_)
+    assert state.events.len() == COMMAND_LIMIT && state.event_bytes == 100*COMMAND_LIMIT
+
+    let w = action_workspace()
+    server_action(mut w, "example", .Null, "key")
+    handle_paste(mut w, "never replay")
+    for i in 0..COMMAND_LIMIT { state.queued.push_back(.Null) }
+    state.response = std.json.Value.parse(r#"{"payload":{"client_actions":[{"action":"pane.zoom"}]}}"#)?
+    complete_action(mut state, mut w)
+    assert w.notice.contains("Batch discarded") && state.queued.is_empty()
+    assert !has_deferred(w.actions.deferred) && !w.actions.waiting && !pane_pending(w)
+}
+
+test "an already queued prompt cancellation wins even across a request budget boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys } {
+        let dir = std.test.TempDir.new_in("/tmp", "request-budget")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/server.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let c = connect_app(socket)?
+        defer close_control(move c)
+        let w = action_workspace()
+        server_action(mut w, "example", .Null, "key")
+        handle_paste(mut w, "never replay")
+        let prompt = std.json.Value.parse(r#"{"prompt":{"kind":"input"}}"#)?
+        assert show_prompt(mut w, "current", prompt)
+        w.actions.menu.reply = quoted("never submitted")
+        for i in 0..=REQUESTS_PER_TURN {
+            let id = if i == REQUESTS_PER_TURN { "current" } else { "other" }
+            let packet = "{\"type\":\"event\",\"payload\":{\"type\":\"client_prompt_ended\",\"payload\":{\"call_id\":\"$id\"}}}"
+            control_event(mut c, std.json.Value.parse(packet)?, packet.len())?
+        }
+        let before = c.seq
+        assert service_actions(mut c, mut w)?
+        assert c.seq == before && c.commands.events.len() == 1 && c.commands.event_bytes > 0
+        assert actions_open(w) && has_deferred(w.actions.deferred)
+        service_requests(mut c, mut w)?
+        assert c.seq == before && c.commands.events.is_empty() && c.commands.event_bytes == 0
+        assert !actions_open(w) && !has_deferred(w.actions.deferred) && !input_pending(w.views[0])
+    }
+}

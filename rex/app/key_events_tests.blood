@@ -1,0 +1,69 @@
+namespace blood_rex
+
+test "plain text from legacy hosts is not retained or replayed as synthetic releases on focus loss" {
+    let w = action_workspace()
+    let k = Keyboard {}
+    receive_bytes(mut w.views[0], b"\x1b[>3u", 1)
+    input_bytes(mut k, mut w, b"plain\x1b[?1u\x1b[97;5u", false, 2)
+    assert w.views[0].keys.is_empty()
+    focus_event(mut w.views[0], false)
+    assert (w.views[0].tx.to_str() ?? "") == "plain\x1b[97;5u"
+}
+
+test "Kitty event types survive a split input sequence and legacy applications get only the key bytes" {
+    let w = action_workspace()
+    let k = Keyboard {}
+    assert k.modes.kitty == 7
+    input_bytes(mut k, mut w, b"\x1b[?7u", false, 1)
+    for enabled in [true, false] {
+        if enabled { receive_bytes(mut w.views[0], b"\x1b[>3u", 2) }
+        else { receive_bytes(mut w.views[0], b"\x1b[<u", 3) }
+        input_bytes(mut k, mut w, b"\x1b[97;5:1u\x1b[97;5:", false, 4)
+        input_bytes(mut k, mut w, b"2u\x1b[97;5:3u", false, 5)
+        let expected = if enabled { "\x1b[97;5u\x1b[97;5:2u\x1b[97;5:3u" } else { "\x01\x01" }
+        assert (w.views[0].tx.to_str() ?? "") == expected
+        assert w.views[0].keys.is_empty()
+        w.views[0].tx.clear()
+    }
+}
+
+test "shifted punctuation preserves the Kitty logical key, alternate layout and associated text" {
+    let w = action_workspace()
+    let k = Keyboard {}
+    receive_bytes(mut w.views[0], b"\x1b[>31u", 1)
+    input_bytes(mut k, mut w, b"\x1b[49:33:50;2;33u\x1b[49::50;1:3u", false, 2)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[49:33:50;2;33u\x1b[49::50;1:3u"
+    assert w.views[0].keys.is_empty()
+}
+
+test "a view releases held keys on focus loss and shortcuts or later repeats cannot enter another pane" {
+    let w = pair()
+    w.rex = true
+    let k = Keyboard {}
+    for p in mut w.views { receive_bytes(mut p, b"\x1b[>3u", 1) }
+    input_bytes(mut k, mut w, b"\x1b[97;5u\x1b[50;9u", false, 2)
+    assert w.active == 1 && w.views[0].keys.is_empty()
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[97;5u\x1b[97;5:3u"
+    input_bytes(mut k, mut w, b"\x1b[97;5:2u\x1b[97;5:3u\x1b[50;1:3u", false, 3)
+    input_bytes(mut k, mut w, b"\x1b[112;9u\x1b[112;1:3u", false, 4)
+    assert actions_open(w)
+    input_bytes(mut k, mut w, b"\x1b[27u\x1b[27;1:3u", false, 5)
+    assert !actions_open(w) && w.views[1].tx.is_empty() && w.views[1].keys.is_empty()
+}
+
+test "deferred Kitty events stay ordered and a disabled mode drops a late release" {
+    let w = action_workspace()
+    let k = Keyboard {}
+    receive_bytes(mut w.views[0], b"\x1b[>3u", 1)
+    server_action(mut w, "test", .Null, "key")
+    input_bytes(mut k, mut w, b"\x1b[97;5u\x1b[97;5:3u", false, 2)
+    assert w.views[0].tx.is_empty() && w.actions.deferred.events.len() == 2
+    w.actions.waiting = false
+    replay_action_input(mut w)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[97;5u\x1b[97;5:3u"
+    input_bytes(mut k, mut w, b"\x1b[97;5u", false, 3)
+    w.views[0].tx.clear()
+    receive_bytes(mut w.views[0], b"\x1b[<u", 4)
+    input_bytes(mut k, mut w, b"\x1b[97;5:3u", false, 5)
+    assert w.views[0].tx.is_empty() && w.views[0].keys.is_empty()
+}

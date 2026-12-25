@@ -1,0 +1,70 @@
+namespace blood_login
+
+priv fn collect_until(mut child: pty.Pty, mut screen: vt.Terminal, target: str)
+    needs { std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.new()
+    let end = std.perf.now_ns() + 4_000_000_000
+    while std.perf.now_ns() < end {
+        buf.clear()
+        let n = try { child.read_within(mut buf, std.time.millis(200))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 { break }
+        screen.feed(buf.view_of())
+        for row in 0..screen.rows() {
+            if screen.row_text(row).contains(target) { return }
+        }
+    }
+    fail std.sys.io(.TimedOut, target)
+}
+
+test "a remote PTY cannot accidentally enter the tty1 session launcher" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let root = std.sys.Fs.resolve(".")?
+        for mode in ["--session", "--desktop"] {
+            let child = pty.Pty.spawn("$root/bin/blood-login", [mode.clone()], pty.SpawnOptions {})?
+            defer { let _ = pty.Pty.kill_and_close(move child) }
+            let screen = vt.Terminal.new(24, 80)
+            collect_until(mut child, mut screen, "only on tty1")?
+            assert !screen.is_alt_screen()
+        }
+    }
+}
+
+test "the system greeter refuses a Rex or SSH pseudo-terminal before opening the display" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let root = std.sys.Fs.resolve(".")?
+        let child = pty.Pty.spawn("$root/bin/blood-greeter", ["--tty1"], pty.SpawnOptions {})?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        let screen = vt.Terminal.new(24, 80)
+        collect_until(mut child, mut screen, "restricted to the system tty1 service")?
+        assert !screen.is_alt_screen()
+    }
+}
+
+test "standalone Blood Rex opens with a visible window bar and exits cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let dir = std.test.TempDir.with_prefix("terminal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.write_text("$home/.bashrc", "PS1='bare-ready> '\n")?
+        let path = std.sys.Fs.resolve("bin/blood-rex")?
+        let argv = client_args(path, false)
+        let env: Vec<(str, str)> = [("HOME", home.clone()), ("PATH", "/usr/bin"), ("TERM", "linux"), ("LANG", "C.UTF-8")]
+        let child = pty.Pty.spawn(path, argv.view_of()[1..argv.len()], pty.SpawnOptions {
+            size: pty.WinSize.new(24, 80), cwd: home.clone(), env: .Clear(move env)
+        })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        let screen = vt.Terminal.new(24, 80)
+        collect_until(mut child, mut screen, "bare-ready>")?
+        child.write_all(b"stty size\r")?
+        collect_until(mut child, mut screen, "23 80")?
+        assert screen.row_text(23).contains("BLOOD-REX")
+        child.write_all(b"exit\r")?
+        let end = std.perf.now_ns() + 4_000_000_000
+        while child.try_wait() is .None && std.perf.now_ns() < end { let _ = std.sys.SleepSys.usleep(5000) }
+        assert child.try_wait() is .Some(.Exited(0))
+    }
+}

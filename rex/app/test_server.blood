@@ -1,0 +1,32 @@
+/// Test-only Unix server. The caller supplies both paths from a fresh TempDir.
+namespace blood_rex
+
+priv fn stop_test_server(move server: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+    let sent = try { server.signal(.Terminate)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline = std.perf.now_ns() + 2_000_000_000
+    while sent && server.try_wait() is .None && std.perf.now_ns() < deadline {
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+    let _ = pty.Pty.kill_and_close(move server)
+}
+
+priv fn test_server(home: str, socket: str, restore: bool = false) -> pty.Pty
+    needs { std.sys.Env, std.sys.Fs, std.sys.SleepSys, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let exe = std.sys.which("rex", .BinaryOnly) ?? fail std.sys.io(.NotFound, "rex")
+    for path in ["$home/.bash_profile", "$home/.bashrc"] {
+        if !std.sys.Fs.exists(path)? { std.sys.write_text(path, "PS1='REX_READY> '\n")? }
+    }
+    let args: [str; 8] = ["server", "run", "--listen", "unix://$socket", "--state-dir", "$home/state",
+        if restore { "--restore=true" } else { "--restore=false" }, "--log-level=error"]
+    let env: Vec<(str, str)> = [("HOME", home.clone()), ("XDG_RUNTIME_DIR", home.clone()), ("LANG", "C.UTF-8"),
+        ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin"), ("SHELL", "/bin/bash")]
+    let server = pty.Pty.spawn(exe, args, pty.SpawnOptions { env: .Clear(move env), cwd: home.clone() })?
+    errdefer stop_test_server(move server)
+    let deadline = std.perf.now_ns() + 4_000_000_000
+    while !std.sys.Fs.exists(socket)? {
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, socket) }
+        let _ = std.sys.SleepSys.usleep(10000)
+    }
+    move server
+}

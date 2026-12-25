@@ -1,0 +1,76 @@
+namespace blood_rex
+
+/// VT's normal character extraction preserves graphemes, trims padding and
+/// joins soft wraps. A pane may show a narrower crop while another Rex client
+/// owns its dimensions. In that case copy just the visible columns of each
+/// row, omitting wide characters cut off at either edge.
+priv fn selection_text(s: vt.Screen, sel: vt.Selection, crop: CellRect) -> str fails { RexError } {
+    let (a, b) = sel.ordered()
+    if b.abs_row >= s.pages.total_rows || a.col >= s.cols || b.col >= s.cols ||
+        crop.cols == 0 || crop.x + crop.cols > s.cols { fail file_error("Selection changed") }
+    let clipped = crop.cols != s.cols
+    let text = std.bytes.Bytes.new()
+    let cells = 0u64
+    for row in a.abs_row..=b.abs_row {
+        let loc = s.pages.locate(row)
+        let page = s.pages.pages[loc.page_id.to_u64()]
+        if page.is_cold() { fail file_error("Selection unavailable") }
+        let lo = if row == a.abs_row { a.col } else { 0u64 }
+        let hi = if row == b.abs_row { b.col + 1 } else { s.cols }
+        if lo > 0 && vt.Cell.from_raw(std.buf.get<u64>(page.cells, loc.cell_off + lo)).width() is .WideTail { lo -= 1 }
+        if hi < s.cols && vt.Cell.from_raw(std.buf.get<u64>(page.cells, loc.cell_off + hi - 1)).width() is .Wide { hi += 1 }
+        if clipped {
+            if row != a.abs_row { text.push_byte(10) }
+            lo = std.num.max(lo, crop.x)
+            hi = std.num.min(hi, crop.x + crop.cols)
+            if lo >= hi { continue }
+            if vt.Cell.from_raw(std.buf.get<u64>(page.cells, loc.cell_off + lo)).width() is .WideTail { lo += 1 }
+            if vt.Cell.from_raw(std.buf.get<u64>(page.cells, loc.cell_off + hi - 1)).width() is .Wide { hi -= 1 }
+            if lo >= hi { continue }
+        }
+        // Bound allocation before extraction even for a screen filled with
+        // multi-scalar graphemes. The exact UTF-8 limit is checked below.
+        for x in lo..hi {
+            let cell = vt.Cell.from_raw(std.buf.get<u64>(page.cells, loc.cell_off + x))
+            if cell.style_id() != 0 && page.styles.get(cell.style_id()).has_attr(vt.ATTR_HIDDEN) {
+                fail file_error("Selection contains hidden text")
+            }
+            if cell.tag() is .Grapheme { cells += page.graphemes.get(cell.grapheme_index()).len() }
+            else { cells += 1 }
+        }
+        if cells > COPY_LIMIT { fail file_error("Copy exceeds 4 MiB") }
+        if clipped {
+            let line = vt.Selection { anchor: vt.AbsPoint.new(row, lo), focus: vt.AbsPoint.new(row, hi - 1), kind: .Char }
+            text.push_str(vt.selection_extract_text(s, line))
+            if text.len() > COPY_LIMIT { fail file_error("Copy exceeds 4 MiB") }
+        }
+    }
+    if clipped { text.to_str() ?? "" } else { vt.selection_extract_text(s, sel) }
+}
+
+priv fn copy_selection(mut w: Workspace) {
+    if w.files.busy { file_notice(mut w, "Cancel the current transfer first"); return }
+    let i = w.active
+    let .Some(sel) = w.views[i].term.selection() else { file_notice(mut w, "Select text first"); return }
+    let crop = CellRect { cols: w.views[i].term.cols(), rows: w.views[i].term.rows() }
+    if pane_mode(w) {
+        let .Some(area) = pane_area(pane_grid(w, selected_slot(w)), w.views[i].block_id) else {
+            file_notice(mut w, "Select a visible terminal")
+            return
+        }
+        crop = pane_source(w.views[i].term, area)
+    }
+    let text = try {
+        if w.views[i].term.is_alt_screen() { selection_text(w.views[i].term.alt, sel, crop)? }
+        else {
+            if w.views[i].term.primary.pages.cold_count != 0 { w.views[i].term.decompress_all_scrollback() }
+            selection_text(w.views[i].term.primary, sel, crop)?
+        }
+    } catch {
+        RexError { message, .. } => { file_notice(mut w, message); return },
+    }
+    if text.is_empty() { file_notice(mut w, "No text selected"); return }
+    if text.len() > COPY_LIMIT { file_notice(mut w, "Copy exceeds 4 MiB"); return }
+    copied(mut w, move text)
+    file_notice(mut w, "Copied ${w.files.clipboard.len()} bytes to Rex clipboard")
+}

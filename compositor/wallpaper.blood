@@ -1,0 +1,61 @@
+namespace desktop
+
+/// Render the same six ridges as the CPU fallback in render.blood.
+/// Row zero in the readback is the top of the desktop.
+priv const WALLPAPER: str = """
+#version 300 es
+precision highp float;
+uniform vec2 resolution;
+out vec4 color;
+const vec3 ridge[6] = vec3[6](
+    vec3(251,132,102), vec3(232,77,85), vec3(185,46,80),
+    vec3(115,30,70), vec3(68,27,59), vec3(32,24,46)
+);
+void main() {
+    vec2 uv = gl_FragCoord.xy / resolution;
+    vec3 sunset = vec3(181,58,82);
+    vec3 rgb = uv.y < 0.5 ? mix(vec3(33,24,49), sunset, uv.y*2.0)
+                          : mix(sunset, vec3(255,164,114), uv.y*2.0-1.0);
+    for (int i = 0; i < 6; ++i) {
+        float k = float(i);
+        float y = 0.44 + 0.083*k + 0.135*sin(uv.x*4.8 + k*0.55)
+                + 0.054*sin(uv.x*10.0 - k*0.48) + 0.025*sin(uv.x*17.0 + k);
+        float depth = uv.y - y;
+        float shade = clamp(depth*680.0, 0.0, 200.0) / 256.0;
+        vec3 hill = mix(ridge[i], vec3(19,14,36), shade);
+        rgb = mix(rgb, hill, clamp(depth*resolution.y + 0.5, 0.0, 1.0));
+    }
+    color = vec4(rgb.bgr / 255.0, 1.0);
+}
+"""
+
+priv fn gpu_wallpaper(mut wall: Canvas, verbose: bool) -> bool
+    needs { graphics.Gpu, std.mem.Arena, std.os.Libc, std.sys.Stdio }
+{
+    let renderer = try {
+        graphics.render_rgba(wall.width, wall.height, WALLPAPER, mut wall.pixels.view_of_mut())?
+    } catch {
+        graphics.Error.Shader(message) => {
+            if verbose { std.sys.Stdio.eprintln("Shader error: $message") }
+            return false
+        },
+        graphics.Error.InvalidSize => {
+            if verbose { std.sys.Stdio.eprintln("Invalid GPU wallpaper dimensions.") }
+            return false
+        },
+        graphics.Error.Unavailable => {
+            if verbose { std.sys.Stdio.eprintln("No hardware OpenGL ES 3 render node is available.") }
+            return false
+        },
+        graphics.Error.Framebuffer => {
+            if verbose { std.sys.Stdio.eprintln("Could not prepare the GPU framebuffer.") }
+            return false
+        },
+        graphics.Error.Readback => {
+            if verbose { std.sys.Stdio.eprintln("Could not read the rendered pixels.") }
+            return false
+        },
+    }
+    if verbose { std.sys.Stdio.eprintln(renderer) }
+    true
+}

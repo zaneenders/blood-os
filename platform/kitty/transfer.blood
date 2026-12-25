@@ -1,0 +1,96 @@
+/// Linux backend for the Kitty graphics protocol. The pinned Blood package
+/// supplies permission flags and path validation. The bytes go straight into
+/// their final Blood vector, with no token table or global transfer state.
+namespace kitty
+
+priv const O_NOCTTY: i32 = 0x100
+priv const S_IFMT: u16 = 0xf000
+priv const S_IFREG: u16 = 0x8000
+
+priv fn io_error(code: i32) -> vt.KittyTransferError {
+    if code == std.os.ENOENT { return .NotFound }
+    if code == std.os.EPERM || code == std.os.EACCES || code == std.os.ENOTDIR ||
+        code == std.os.EISDIR || code == std.os.ELOOP { return .AccessDenied }
+    if code == std.os.EINVAL || code == std.os.ENAMETOOLONG { return .InvalidPath }
+    .IoFailed
+}
+
+// Traverse from the root without following links, including intermediate
+// directory components. Keep only the current and next descriptors open.
+priv fn parent_dir(parts: Vec<str>) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow("/")?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    for i in 1..parts.len()-1 {
+        if parts[i].is_empty() { continue }
+        let next = dir.open_dir_at_nofollow(parts[i])?
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    move dir
+}
+
+priv fn payload(fd: std.os.Fd, size: u64, req: vt.KittyTransferRequest)
+    -> Result<Vec<u8>, vt.KittyTransferError> needs { std.os.Libc }
+{
+    if req.offset > size { return .Err(.InvalidOffset) }
+    let left = size-req.offset
+    let count = if req.size == 0 { left } else { req.size }
+    if count > left { return .Err(.InvalidOffset) }
+    if count > req.max_bytes || count > vt.KITTY_DEFAULT_MAX_BYTES { return .Err(.TooLarge) }
+    let bytes = Vec.filled<u8>(count, 0)
+    let off = 0u64
+    while off < count {
+        let n = try { fd.pread(mut bytes.items.slice_mut(off, count), req.offset+off)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Err(io_error(code))
+            },
+        }
+        if n == 0 { return .Err(.IoFailed) }
+        off += n
+    }
+    .Ok(move bytes)
+}
+
+priv fn same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_ino(a) == std.sys.stat_ino(b) && std.sys.stat_dev(a) == std.sys.stat_dev(b)
+}
+
+priv fn fetch(path: str, req: vt.KittyTransferRequest)
+    -> Result<Vec<u8>, vt.KittyTransferError> needs { std.os.Libc } fails { std.os.Errno }
+{
+    let parts = path.split("/")
+    if parts.len() < 2 || parts[parts.len()-1].is_empty() { return .Err(.InvalidPath) }
+    let leaf = parts[parts.len()-1]
+    let dir = parent_dir(parts)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let entry = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    if (std.sys.stat_mode(entry) & S_IFMT) != S_IFREG { return .Err(.AccessDenied) }
+    // O_NOCTTY | O_NONBLOCK prevents a replaced tty or FIFO blocking the UI.
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow() | O_NOCTTY
+    let fd = dir.open_at_bytes(leaf, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    if !same_file(entry, st) || (std.sys.stat_mode(st) & S_IFMT) != S_IFREG || std.sys.stat_size(st) < 0 {
+        return .Err(.AccessDenied)
+    }
+    if req.medium != .File && (std.os.current_euid() != .Some(std.sys.stat_uid(st)) || std.sys.stat_nlink(st) != 1) {
+        return .Err(.AccessDenied)
+    }
+    let result = payload(fd, std.sys.stat_size(st).to_u64(), req)
+    // A valid temporary file is disposable even after a size rejection.
+    // Shared memory remains available for a retry until a read succeeds.
+    if req.medium == .TempFile || (req.medium == .SharedMem && result is .Ok(_)) {
+        let current = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+        if !same_file(st, current) { return .Err(.AccessDenied) }
+        dir.unlink_at(leaf, 0)?
+    }
+    move result
+}
+
+pub fn load_kitty_transfer(req: vt.KittyTransferRequest, limits: ui.terminal.KittyTransferLimits)
+    -> Result<Vec<u8>, vt.KittyTransferError> needs { std.os.Libc }
+{
+    let path = ui.terminal.kitty_transfer_path(req, limits)?
+    try { fetch(path, req)? } catch { std.os.Errno { code } => .Err(io_error(code)), }
+}

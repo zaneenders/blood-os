@@ -1,0 +1,159 @@
+namespace blood_shell
+
+priv const HISTORY_LIMIT: u64 = 500
+
+priv struct Editor {
+    priv menu: Menu = Menu {},
+    priv color: bool = false,
+    priv failed: bool = false,
+    priv line: tui.TextInputState = tui.TextInputState.single_line(),
+    priv at: u64,
+    priv draft: str = "",
+    priv searching: bool = false,
+    priv query: tui.TextInputState = tui.TextInputState.single_line(),
+    priv found: Option<u64> = .None,
+}
+
+@derive(Copy)
+priv enum Edit {
+    Continue,
+    Submit,
+    Interrupt,
+    End,
+    ClearScreen,
+    Complete,
+}
+
+priv fn remember(mut history: Vec<str>, line: str) {
+    if line.trim().is_empty() || line.starts_with(" ") { return }
+    if history.len() == HISTORY_LIMIT { let _ = history.try_remove(0) }
+    history.push(line.clone())
+}
+
+priv fn browse(mut e: Editor, history: Vec<str>, older: bool) {
+    if older {
+        if e.at == 0 { return }
+        if e.at == history.len() { e.draft = e.line.text() }
+        e.at -= 1
+    } else {
+        if e.at == history.len() { return }
+        e.at += 1
+    }
+    e.line.set_text(if e.at == history.len() { e.draft.clone() } else { history[e.at].clone() })
+}
+
+priv fn search(mut e: Editor, history: Vec<str>, before: u64) {
+    let query = e.query.text()
+    let i = before
+    while i > 0 {
+        i -= 1
+        if history[i].contains(query) { e.found = .Some(i); return }
+    }
+    e.found = .None
+}
+
+priv fn paste(mut e: Editor, history: Vec<str>, text: str) {
+    commit_menu(mut e)
+    // Treat CR-only clipboard text as lines too. The single-line TUI
+    // handles tabs, newlines and control sequences in one paste edit.
+    let single = if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text }
+    if e.searching {
+        let _ = e.query.paste(single)
+        search(mut e, history, history.len())
+    } else { let _ = e.line.paste(single) }
+}
+
+priv fn commit_menu(mut e: Editor) {
+    if !e.menu.preview.is_empty() { let _ = e.line.insert(e.menu.preview) }
+    e.menu = Menu {}
+}
+
+priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
+    let tui.KeyEvent { code, mods, kind } = key
+    if kind == terminal.KEY_RELEASE { return .Continue }
+    if code >= 0x80 && terminal.is_term_hazard(code) { return .Continue }
+    let ctrl = mods == terminal.MOD_CTRL
+    if !e.searching && code == terminal.KEY_TAB && (mods == 0 || mods == terminal.MOD_SHIFT) {
+        return .Complete
+    }
+    if !e.menu.names.is_empty() {
+        if code == terminal.KEY_ESCAPE || (ctrl && code == 'g') {
+            e.menu = Menu {}
+            return .Continue
+        }
+        // The preview already includes its argument or directory separator.
+        let separator = mods == 0 && ((code == ' ' && e.menu.preview.ends_with(" ")) ||
+            (code == '/' && e.menu.preview.ends_with("/")))
+        commit_menu(mut e)
+        if separator { return .Continue }
+    }
+    if ctrl && code == 'c' { return .Interrupt }
+    if ctrl && code == 'l' { return .ClearScreen }
+    if ctrl && code == 'r' {
+        let before = if e.searching { e.found ?? history.len() } else { history.len() }
+        e.searching = true
+        search(mut e, history, before)
+        return .Continue
+    }
+    if e.searching {
+        if code == terminal.KEY_ESCAPE || (ctrl && code == 'g') {
+            e.searching = false
+            e.query.clear()
+            return .Continue
+        }
+        if code != terminal.KEY_ENTER && code != terminal.KEY_LEFT && code != terminal.KEY_RIGHT {
+            let _ = e.query.handle_key(key)
+            search(mut e, history, history.len())
+            return .Continue
+        }
+        let .Some(i) = e.found else { return .Continue }
+        if e.at == history.len() { e.draft = e.line.text() }
+        e.at = i
+        e.line.set_text(history[i].clone())
+        e.searching = false
+        e.query.clear()
+    }
+    if ctrl && code == 'd' {
+        if e.line.is_empty() { return .End }
+        let _ = e.line.handle_key(tui.KeyEvent { code: terminal.KEY_DELETE })
+    } else if code == terminal.KEY_UP || (ctrl && code == 'p') {
+        browse(mut e, history, true)
+    } else if code == terminal.KEY_DOWN || (ctrl && code == 'n') {
+        browse(mut e, history, false)
+    } else if (ctrl || mods == terminal.MOD_ALT) && (code == 'b' || code == 'f') {
+        let arrow = if code == 'b' { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }
+        let _ = e.line.handle_key(tui.KeyEvent { code: arrow, mods: if ctrl { 0u8 } else { mods } })
+    } else if e.line.handle_key(key) is .Submit { return .Submit }
+    .Continue
+}
+
+/// Render a one-line viewport. Trim only at grapheme boundaries and
+/// reserve the final cell so the terminal never wraps the prompt.
+priv fn frame(e: Editor, history: Vec<str>, label: str, columns: u64) -> str {
+    let width = if columns > 1 { columns - 1 } else { 0u64 }
+    let left: str = ""
+    let right: str = ""
+    if e.searching {
+        let query = e.query.text()
+        left = "(reverse-i-search) $query"
+        right = if e.found is .Some(i) { "  ${history[i]}" } else { "  [no match]" }
+    } else {
+        let text = e.line.text()
+        let at = e.line.caret()
+        left = "$label${text[0..at]}${e.menu.preview}"
+        right = text[at..text.len()].clone()
+    }
+    let head = ui.tokens.fit(left, width, .Left)
+    let cursor = ui.tokens.str_width_with(head, .Unicode)
+    let tail = ui.tokens.fit(right, width - cursor, .Right)
+    if e.color && !e.searching && width > 0 {
+        let prefix = if head == left { "" } else { "…" }
+        let suffix = if tail == right || tail.is_empty() { "" } else { "…" }
+        let start = left.len() + prefix.len() - head.len()
+        let end = left.len() - label.len() + tail.len() - suffix.len()
+        let text = "${left[label.len()..left.len()]}$right"
+        let colored = paint(label, text, start, end, e.failed)
+        return "\r$prefix$colored$suffix\x1b[K\x1b[${cursor+1}G"
+    }
+    "\r$head$tail\x1b[K\x1b[${cursor+1}G"
+}

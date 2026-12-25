@@ -1,0 +1,175 @@
+/// In a multi-pane window, each terminal has an independent image list and
+/// frame clock. Keep the native pane pixels until synchronized output ends.
+namespace blood_rex
+
+priv fn pane_source(t: vt.Terminal, area: CellRect) -> CellRect {
+    let cols = std.num.min(area.cols, t.cols())
+    let rows = std.num.min(area.rows, t.rows())
+    let cursor = t.cursor()
+    let x = if t.viewport_offset() != 0 { 0u64 } else { std.num.max(cols, cursor.col + 1) - cols }
+    let y = if t.viewport_offset() != 0 { 0u64 } else { std.num.max(rows, cursor.row + 1) - rows }
+    CellRect { x: std.num.min(x, t.cols() - cols), y: std.num.min(y, t.rows() - rows), cols, rows }
+}
+
+priv fn pane_name(p: View) -> str {
+    if !p.block_label.is_empty() { return p.block_label.clone() }
+    if !p.caption.title.is_empty() && p.caption.title != "Terminal" { return p.caption.title.clone() }
+    if !p.term.title().is_empty() { return action_label(p.term.title()) }
+    if !p.program.is_empty() { return p.program.clone() }
+    "Terminal"
+}
+
+priv fn layer_title(w: Workspace, layer: PaneLayer) -> str {
+    for p in layer.panes {
+        if block_index(w, p.block) is .Some(i) { return pane_name(w.views[i]) }
+    }
+    "Unavailable"
+}
+
+priv fn prepare_pane(mut p: View, now: u64, force: bool) -> bool {
+    let ready = p.hold_since == 0 || now >= p.hold_since + 1_000_000_000
+    if !ready && !force { p.pane_graphics.refresh_pixels = false; return false }
+    let draw = force || p.changed
+    if draw {
+        let _ = update_graphics(mut p.pane_graphics, p.term, force)
+    }
+    if draw || (p.pane_graphics.deadline != 0 && p.pane_graphics.deadline <= now) {
+        if tick_images(mut p.pane_graphics, mut p.term, now) { draw = true }
+    }
+    if draw {
+        p.changed = false
+        p.palette_changed = false
+        p.term.clear_dirty()
+    }
+    p.pane_graphics.refresh_pixels = draw
+    draw
+}
+
+priv fn text_fill(mut out: std.bytes.Bytes, r: CellRect, ch: u8) {
+    for row in 0..r.rows {
+        position(mut out, r.y + row, r.x)
+        for col in 0..r.cols { out.push_byte(ch) }
+    }
+}
+
+priv fn text_heading(mut out: std.bytes.Bytes, x: u64, y: u64, cols: u64, active: bool, title: str) {
+    out.push_str(if active { "\x1b[0;30;46m" } else { "\x1b[0;37;44m" })
+    text_fill(mut out, CellRect { x, y, cols }, ' ')
+    position(mut out, y, x)
+    clipped(mut out, title, cols)
+    out.push_str("\x1b[0m")
+}
+
+priv fn text_pane(mut out: std.bytes.Bytes, mut p: View, area: CellRect, console: bool) {
+    let src = pane_source(p.term, area)
+    if src.rows != area.rows || src.cols != area.cols { text_fill(mut out, area, ' ') }
+    for row in 0..src.rows {
+        paint_span(mut out, p.term, src.y + row, area.y + row, area.x, src.x, src.cols,
+            p.term.modes().reverse_video, console, false)
+    }
+    if p.pane_graphics.draws.is_empty() { return }
+    canvas_grid(mut p.pane_graphics.canvas, p.term, 1, 2, src.cols, src.rows, 0, 0)
+    p.pane_graphics.canvas.origin_x = src.x
+    p.pane_graphics.canvas.origin_y = src.y
+    for d in p.pane_graphics.draws { raster_image(mut p.pane_graphics.canvas, p.term, d, true) }
+    paint_blocks_at(mut out, p.pane_graphics.canvas, p.term, console, area.x, area.y)
+}
+
+priv fn text_layers(mut w: Workspace, mut out: std.bytes.Bytes, layers: Vec<PaneLayer>) {
+    for layer in layers {
+        if layer.floating && layer.area.rows > 1 {
+            text_heading(mut out, layer.area.x, layer.area.y, layer.area.cols, true, layer_title(w, layer))
+        }
+        for border in layer.borders {
+            out.push_str("\x1b[0;36m")
+            text_fill(mut out, border.area, if border.vertical { '-' } else { '|' })
+            out.push_str("\x1b[0m")
+        }
+        for place in layer.panes {
+            let r = place.area
+            let .Some(i) = block_index(w, place.block) else {
+                if place.heading { text_heading(mut out, r.x, r.y - 1, r.cols, false, "Unavailable") }
+                text_fill(mut out, r, ' ')
+                position(mut out, r.y, r.x)
+                clipped(mut out, "No terminal", r.cols)
+                continue
+            }
+            if place.heading {
+                let p = w.views[i]
+                let name = pane_name(p)
+                if p.activity != .None { name = "[${activity_text(p.activity, false)}] $name" }
+                text_heading(mut out, r.x, r.y - 1, r.cols, i == w.active, name)
+            }
+            text_pane(mut out, mut w.views[i], r, w.console)
+        }
+    }
+}
+
+priv fn visible_cursor(layers: Vec<PaneLayer>, p: View) -> Option<(u64, u64)> {
+    let cursor = p.term.cursor()
+    if !cursor.visible || !p.term.modes().cursor_visible || p.term.viewport_offset() != 0 { return .None }
+    let .Some(r) = pane_area(layers, p.block_id) else { return .None }
+    let src = pane_source(p.term, r)
+    if !covers(src, cursor.col, cursor.row) { return .None }
+    let x = r.x + cursor.col - src.x
+    let y = r.y + cursor.row - src.y
+    for i in 0..layers.len() {
+        let layer = layers[layers.len() - 1 - i]
+        if !covers(layer.area, x, y) { continue }
+        for place in layer.panes {
+            if place.block == p.block_id { return .Some((x, y)) }
+        }
+        break
+    }
+    .None
+}
+
+priv fn paint_panes(mut w: Workspace, mut out: std.bytes.Bytes, now: u64) -> bool {
+    let layers = pane_grid(w, selected_slot(w))
+    let draw = w.redraw || w.status_dirty || (!w.embedded && w.pointer.dirty)
+    let deadline = 0u64
+    for layer in layers {
+        for place in layer.panes {
+            let .Some(i) = block_index(w, place.block) else { continue }
+            if prepare_pane(mut w.views[i], now, w.redraw) { draw = true }
+            let due = w.views[i].pane_graphics.deadline
+            if due != 0 && (deadline == 0 || due < deadline) { deadline = due }
+        }
+    }
+    w.graphics.deadline = deadline
+    w.graphics.refresh_pixels = draw
+    if !draw { return false }
+    if !w.embedded {
+        out.push_str("\x1b[?25l")
+        if !w.graphics.uploads.is_empty() {
+            clear_host_images(mut out, w.graphics)
+            w.graphics.uploads.clear()
+        }
+        if w.redraw { out.push_str("\x1b[0m\x1b[2J") }
+        text_layers(mut w, mut out, layers)
+        if w.panes.guide is .Some(r) {
+            out.push_str("\x1b[1;36m")
+            text_fill(mut out, CellRect { rows: 1, ..r }, '-')
+            text_fill(mut out, CellRect { cols: 1, ..r }, '|')
+            if r.rows > 1 && r.cols > 1 {
+                text_fill(mut out, CellRect { rows: 1, y: r.y + r.rows - 1, ..r }, '-')
+                text_fill(mut out, CellRect { cols: 1, x: r.x + r.cols - 1, ..r }, '|')
+            }
+            out.push_str("\x1b[0m")
+        }
+        w.session_link = footer(mut out, w)
+        if w.sidebar.open && sidebar_cols(w) > 0 { draw_sidebar(mut out, w, w.cols - sidebar_cols(w)) }
+        paint_actions(mut out, w)
+        if w.native_keys && w.mouse {
+            text_pointer(mut out, mut w)
+            w.pointer.dirty = false
+        }
+        if !actions_open(w) && !pane_dialog(w) && !w.sidebar.open && visible_cursor(layers, w.views[w.active]) is .Some((x, y)) {
+            position(mut out, y, x)
+            out.push_str("\x1b[?25h")
+        }
+    }
+    w.redraw = false
+    w.status_dirty = false
+    true
+}

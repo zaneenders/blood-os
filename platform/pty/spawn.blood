@@ -1,0 +1,113 @@
+/// The public Pty handle, validation and I/O come from Blood's pty package.
+/// Use the standard process service to configure a new controlling terminal.
+/// No Blood code runs between a multithreaded fork and the child's exec.
+namespace pty
+
+priv fn check(code: i32, what: str) fails { std.sys.IoError } {
+    if code != 0 { fail std.sys.io_of(code, what) }
+}
+
+priv fn cstr(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.sys.IoError } {
+    std.ffi.CStr.from_str(value) ?? fail std.sys.io(.Invalid, "NUL in PTY launch argument")
+}
+
+priv fn environment(policy: EnvPolicy) -> std.sys.EnvMap needs { std.sys.Env } fails { std.sys.IoError } {
+    let env = if policy is .Clear(_) { std.sys.EnvMap.empty() } else { std.sys.Env.snapshot() }
+    match policy {
+        .Inherit => (),
+        .Overlay(entries) | .Clear(entries) => {
+            for (key, value) in entries {
+                env = std.sys.EnvMap.set(move env, key, value) ?? fail std.sys.io(.Invalid, "PTY environment")
+            }
+        },
+    }
+    env
+}
+
+priv fn start_child(program: str, args: [str], options: SpawnOptions, slave: str) -> i32
+    needs { PtySys, std.sys.ProcSys, std.mem.Arena, std.sys.Env } fails { std.os.Errno, std.sys.IoError }
+{
+    // Preserve raw inherited environment bytes. All C strings outlive the
+    // spawn operation in this arena, without touching the parent environment.
+    let argv = Vec.new<u64>()
+    argv.push(cstr(program)?.as_ptr())
+    for value in args { argv.push(cstr(value)?.as_ptr()) }
+    argv.push(0)
+    let env = environment(options.env)?
+    let envp = Vec.new<u64>()
+    for entry in env.entries_bytes() {
+        let word = std.bytes.Bytes.new()
+        word.push_bytes(entry.key.view_of())
+        word.push_byte('=')
+        word.push_bytes(entry.value.view_of())
+        let text = std.ffi.CStr.from_bytes(word.view_of()) ?? fail std.sys.io(.Invalid, "PTY environment")
+        envp.push(text.as_ptr())
+    }
+    envp.push(0)
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    check(std.sys.ProcSys.attrs_init(mut attrs), "spawn attributes")?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    check(std.sys.ProcSys.actions_init(mut actions), "spawn actions")?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    check(std.sys.ProcSys.attrs_sigmask(mut attrs, mut set), "signal mask")?
+    let _ = PtySys.fill(mut set)?
+    check(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut set), "signal defaults")?
+    let flags = std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF
+    check(std.sys.ProcSys.attrs_flags(mut attrs, flags), "new PTY session")?
+    // Opening the slave as session leader acquires it as the controlling tty.
+    check(std.sys.ProcSys.actions_open(mut actions, 0, slave, std.os.O_RDWR, 0), "PTY slave")?
+    for fd in [1i32,2i32] { check(std.sys.ProcSys.actions_dup(mut actions, 0, fd), "PTY stdio")? }
+    // Keep POSIX descriptor inheritance. The PTY master and private pipes
+    // use O_CLOEXEC. A caller can explicitly pass an inheritable descriptor.
+    if !options.cwd.is_empty() { check(std.sys.actions_dir(mut actions, options.cwd), options.cwd)? }
+    let pid = 0i32
+    let direct = program.contains("/")
+    let denied = false
+    let path = env.get("PATH") ?? "/bin:/usr/bin"
+    let dirs: Vec<str> = if direct { [""] } else { path.split(":") }
+    // Resolve using the child's PATH and working directory. posix_spawnp
+    // would search the parent's PATH for a bare command.
+    for dir in dirs {
+        let name = if dir.is_empty() { program } else { "$dir/$program" }
+        let result = PtySys.start(mut pid, cstr(name)?, actions, attrs, argv.view_of(), envp.view_of())
+        if result == 0 { return pid }
+        if direct { fail std.sys.io_of(result, name) }
+        if result == std.os.EACCES { denied = true }
+        else if result != std.os.ENOENT && result != std.os.ENOTDIR { fail std.sys.io_of(result, name) }
+    }
+    fail std.sys.io_of(if denied { std.os.EACCES } else { std.os.ENOENT }, program)
+}
+
+priv fn open_pty(program: str, args: [str], options: SpawnOptions) -> PtyBackend
+    needs { PtySys, std.os.Libc, std.sys.Env, std.sys.ProcSys, std.mem.Arena } fails { std.sys.IoError, std.os.Errno }
+{
+    // SIG_IGN or SA_NOCLDWAIT lets the kernel recycle an unreaped child's PID.
+    let old = std.os.LinuxSigaction { handler: 0, mask: [0u64;16], flags: 0, pad: 0, restorer: 0 }
+    let _ = std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .None, mut old)?
+    if old.handler == std.os.SIG_IGN || (old.flags & 2) != 0 { fail std.sys.io(.Invalid, "SIGCHLD") }
+    let raw = PtySys.open_pt(std.os.O_RDWR | std.os.O_CLOEXEC | O_NOCTTY)?
+    let master = std.os.from_raw(raw)
+    errdefer std.os.close_quiet(move master)
+    let _ = PtySys.grant(raw)?
+    let _ = PtySys.unlock(raw)?
+    let name = [0u8; 256]
+    check(PtySys.slave_name(raw, mut name), "ptsname_r")?
+    let n = std.bytes.find_byte_opt(name, 0) ?? fail std.sys.io(.Invalid, "PTY name")
+    let slave = std.text.from_utf8_slice(name[0..n]) ?? fail std.sys.io(.Invalid, "PTY path")
+    check(linux_resize(raw, options.size), "PTY size")?
+    let pid = start_child(program, args, options, slave)?
+    .Posix { fd: std.os.into_raw(move master), child_pid: pid }
+}
+
+priv fn posix_spawn(program: str, args: [str], options: SpawnOptions) -> PtyBackend
+    needs { PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError }
+{
+    provide { std.sys.ProcSys, std.mem.Arena } {
+        try { open_pty(program, args, options)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, program),
+            _ => ?,
+        }
+    }
+}

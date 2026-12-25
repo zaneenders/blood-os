@@ -1,0 +1,133 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum Capture { Idle, Toolbar, Screenshot, Recording }
+
+@derive(Copy, Eq)
+priv enum CaptureHit { None, Bar, Close, Screenshot, Record }
+
+priv fn capture_shortcut(code: u32, mods: u8) -> bool {
+    code == '5' && mods == (terminal.MOD_SUPER | terminal.MOD_SHIFT)
+}
+
+priv fn choose_capture(mut w: Workspace, action: Capture) {
+    reset_pointer(mut w)
+    w.capture = action
+    w.notice_until = 0
+    w.elapsed = 0
+    w.redraw = true
+}
+
+priv fn toggle_capture(mut w: Workspace) {
+    let action = if w.capture == .Idle { Capture.Toolbar } else { Capture.Idle }
+    choose_capture(mut w, action)
+}
+
+priv fn capture_bar_button(w: Workspace) -> Bounds {
+    let cw = w.cell_width
+    let right = tray_button(w, .Bluetooth).x
+    box(right - 4*cw, 0, 4*cw, 2*w.cell_height)
+}
+
+priv fn capture_toolbar(w: Workspace) -> Bounds {
+    let width = 38*w.cell_width
+    box((w.width - width)/2, w.height - 5*w.cell_height, width, 3*w.cell_height)
+}
+
+priv fn capture_control(w: Workspace, hit: CaptureHit) -> Bounds {
+    let b = capture_toolbar(w)
+    let cw = w.cell_width
+    let (x, width) = match hit {
+        .Screenshot => (5u64, 19u64),
+        .Record => (25u64, 12u64),
+        _ => (0u64, 5u64),
+    }
+    box(b.x + x*cw, b.y + w.cell_height/2, width*cw, 2*w.cell_height)
+}
+
+priv fn capture_hit(w: Workspace) -> CaptureHit {
+    if over_bounds(w, capture_bar_button(w)) { return .Bar }
+    if w.capture == .Toolbar {
+        for hit in [CaptureHit.Close, CaptureHit.Screenshot, CaptureHit.Record] {
+            if over_bounds(w, capture_control(w, hit)) { return hit }
+        }
+    }
+    .None
+}
+
+priv fn capture_click(mut w: Workspace) {
+    match capture_hit(w) {
+        .Bar => toggle_capture(mut w),
+        .Screenshot => choose_capture(mut w, .Screenshot),
+        .Record => choose_capture(mut w, .Recording),
+        .Close => choose_capture(mut w, .Idle),
+        .None => { if !over_bounds(w, capture_toolbar(w)) { choose_capture(mut w, .Idle) } },
+    }
+}
+
+priv fn record_icon(mut c: Canvas, x: u64, y: u64, size: u64, bg: u32, ink: u32, stop: bool) {
+    let edge = std.num.max(1u64, (size+5)/10)
+    if stop { rounded(mut c, box(x, y, size, size), size/2, 0xffff8591, 0xffff5266) }
+    else { pill(mut c, box(x, y, size, size), size/2, bg, BAR_FG, edge) }
+    let pad = size/4
+    let inner = size - 2*pad
+    let r = if stop { size/12 } else { inner/2 }
+    rounded(mut c, box(x+pad, y+pad, inner, inner), r, ink, ink)
+}
+
+priv fn draw_capture_bar(mut c: Canvas, w: Workspace, recording: bool) {
+    let b = capture_bar_button(w)
+    let size = std.num.min(c.ch, 2*c.cw)
+    let bg = if capture_hit(w) == .Bar || w.capture == .Toolbar { 0xff3c3b4du32 } else { BAR_BG }
+    rounded(mut c, box(b.x, c.ch/4, b.w, 3*c.ch/2), c.ch/3, bg, bg)
+    record_icon(mut c, b.x + (b.w-size)/2, c.ch-size/2, size, bg, if recording { BAR_BG } else { BAR_FG }, recording)
+}
+
+priv fn elapsed_label(seconds: u64) -> str {
+    let m = seconds/60
+    let s = seconds%60
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    "$mm:$ss"
+}
+
+priv fn draw_capture_toolbar(mut c: Canvas, w: Workspace) needs { Display } {
+    let b = capture_toolbar(w)
+    let cw = c.cw
+    let ch = c.ch
+    let edge = std.num.max(1u64, cw/8)
+    let r = 3*ch/4
+    let hover = capture_hit(w)
+    rounded(mut c, box(b.x, b.y + ch/5, b.w, b.h), r, 0xff17141f, 0xff100f18)
+    pill(mut c, b, r, 0xff292936, 0xff666478, edge)
+
+    let close = capture_control(w, .Close)
+    let size = std.num.min(ch, 2*cw)
+    let x = close.x + (close.w-size)/2
+    let y = close.y + ch-size/2
+    let bg = if hover == .Close { 0xff716d80u32 } else { 0xff494958u32 }
+    rounded(mut c, box(x, y, size, size), size/2, bg, bg)
+    for i in 0..size/2 {
+        rect(mut c, x + size/4 + i, y + size/4 + i, edge+1, edge+1, BAR_FG)
+        rect(mut c, x + size/4 + i, y + size/4 + size/2-1-i, edge+1, edge+1, BAR_FG)
+    }
+
+    let shot = capture_control(w, .Screenshot)
+    let fill = if hover == .Screenshot { 0xff5f6075u32 } else { 0xff454555u32 }
+    rounded(mut c, shot, ch/2, fill, fill)
+    let sy = shot.y + ch/2
+    pill(mut c, box(shot.x+cw, sy, 5*cw/2, ch*4/5), ch/6, fill, BAR_FG, edge+1)
+    rect(mut c, shot.x+2*cw, sy+ch*4/5, cw/2, ch/5, BAR_FG)
+    rect(mut c, shot.x+3*cw/2, sy+ch, 3*cw/2, edge+1, BAR_FG)
+    label(mut c, shot.x+4*cw, sy, "Capture", BAR_FG, 1)
+    rounded(mut c, box(shot.x+12*cw, sy-ch/8, 13*cw/2, 5*ch/4), ch/4, 0xff343444, 0xff343444)
+    label(mut c, shot.x+51*cw/4, sy, "Enter", 0xffdcdaea, 0)
+
+    let rec = capture_control(w, .Record)
+    let tint = if hover == .Record { 0xff704351u32 } else { 0xff292936u32 }
+    rounded(mut c, rec, ch/2, tint, tint)
+    record_icon(mut c, rec.x+cw/2, rec.y+ch-size/2, size, tint, 0xffff6876, false)
+    label(mut c, rec.x+3*cw, sy, "Record", BAR_FG, 1)
+    rounded(mut c, box(rec.x+19*cw/2, sy-ch/8, 2*cw, 5*ch/4), ch/4, 0xff503540, 0xff503540)
+    label(mut c, rec.x+10*cw, sy, "R", 0xffff95a3, 0)
+}

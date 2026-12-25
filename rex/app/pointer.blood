@@ -1,0 +1,141 @@
+/// The native pointer belongs to the console. A Rex session or a standalone
+/// terminal only receives events it requested, never the pointer graphic.
+namespace blood_rex
+
+priv struct Pointer {
+    priv placed: bool = false,
+    priv visible: bool = false,
+    priv x: f64 = 0.0,
+    priv y: f64 = 0.0,
+    priv held: [bool; 6] = [false; 6],
+    priv dirty: bool = false,
+    priv last_row: Option<u64> = .None,
+    priv wheel: f64 = 0.0,
+    priv finger: f64 = 0.0,
+    priv natural: bool = false,
+}
+
+priv fn held_button(p: Pointer) -> Option<u8> {
+    for i in 0..p.held.len { if p.held[i] { return .Some(i.to_u8()) } }
+    .None
+}
+
+priv fn hide_pointer(mut p: Pointer) {
+    if p.visible && held_button(p) is .None {
+        p.visible = false
+        p.dirty = true
+    }
+}
+
+priv fn reset_pointer(mut w: Workspace) {
+    if !w.views.is_empty() { release_mouse(mut w.views[w.active]) }
+    w.pointer.held = [false; 6]
+    w.pointer.finger = 0.0
+    w.pointer.wheel = 0.0
+    hide_pointer(mut w.pointer)
+}
+
+priv fn place_pointer(mut w: Workspace) {
+    if !w.pointer.placed {
+        w.pointer.x = (w.cols / 2 * w.cell_width + w.cell_width / 2).to_f64()
+        w.pointer.y = (content_rows(w) / 2 * w.cell_height + w.cell_height / 2).to_f64()
+        w.pointer.placed = true
+    }
+    let right = (w.cols * w.cell_width - 1).to_f64()
+    let bottom = (w.rows * w.cell_height - 1).to_f64()
+    w.pointer.x = std.num.clamp(w.pointer.x, 0.0, right)
+    w.pointer.y = std.num.clamp(w.pointer.y, 0.0, bottom)
+}
+
+priv fn show_pointer(mut w: Workspace) {
+    place_pointer(mut w)
+    if !w.pointer.visible { w.pointer.dirty = true }
+    w.pointer.visible = true
+}
+
+priv fn point_event(mut w: Workspace, kind: u8, button: u8, mods: u8) {
+    let x = w.pointer.x.to_u64()
+    let y = w.pointer.y.to_u64()
+    mouse_at(mut w, kind, button, x / w.cell_width, y / w.cell_height, mods,
+        x % w.cell_width, y % w.cell_height)
+}
+
+/// Keep subpixel deltas from libinput, even when an event doesn't move a
+/// whole pixel. Only SGR pixel tracking needs reports within the same cell.
+priv fn pointer_motion(mut w: Workspace, dx: f64, dy: f64, absolute: bool, mods: u8) {
+    if !w.mouse || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return }
+    show_pointer(mut w)
+    let x = w.pointer.x.to_u64()
+    let y = w.pointer.y.to_u64()
+    if absolute {
+        w.pointer.x = dx
+        w.pointer.y = dy
+    } else {
+        let scale = std.num.clamp(w.cell_height.to_f64() / 18.0, 1.0, 2.0)
+        w.pointer.x += dx * scale
+        w.pointer.y += dy * scale
+    }
+    place_pointer(mut w)
+    let px = w.pointer.x.to_u64()
+    let py = w.pointer.y.to_u64()
+    if px == x && py == y { return }
+    if px / w.cell_width == x / w.cell_width && py / w.cell_height == y / w.cell_height &&
+        !(w.views[w.active].term.modes().mouse_encoding is .SgrPixel) { return }
+    w.pointer.dirty = true
+    if held_button(w.pointer) is .Some(button) {
+        point_event(mut w, terminal.MOUSE_DRAG, button, mods)
+    } else { point_event(mut w, terminal.MOUSE_MOVE, 0, mods) }
+}
+
+priv fn pointer_button(mut w: Workspace, code: u32, down: bool, mods: u8) {
+    if !w.mouse { return }
+    // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE and BTN_EXTRA.
+    let button: u8 = match code {
+        0x110 => 0, 0x111 => 2, 0x112 => 1, 0x113 => 4, 0x114 => 5,
+        _ => return,
+    }
+    let i = button.to_u64()
+    if w.pointer.held[i] == down { return }
+    show_pointer(mut w)
+    w.pointer.held[i] = down
+    w.pointer.dirty = true
+    point_event(mut w, if down { terminal.MOUSE_PRESS } else { terminal.MOUSE_RELEASE }, button, mods)
+}
+
+/// Wheel detents are 120 v120 units. A finger lift ends the scroll gesture
+/// and discards its remainder, as does a reversal of direction.
+priv fn scroll_steps(mut rest: f64, delta: f64, unit: f64) -> i32 {
+    if !std.f64.is_finite(delta) || delta == 0.0 { rest = 0.0; return 0 }
+    if (rest < 0.0) != (delta < 0.0) { rest = 0.0 }
+    rest = std.num.clamp(rest + delta, -32.0 * unit, 32.0 * unit)
+    let n = (rest / unit).to_i32()
+    rest -= n.to_f64() * unit
+    -n
+}
+
+@derive(Copy)
+priv enum PointerReport {
+    Motion { x: f64, y: f64, absolute: bool },
+    Button { code: u32, down: bool },
+    Wheel(f64),
+    Scroll { value: f64, finger: bool },
+    Reset,
+}
+
+priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
+    if !w.mouse { return }
+    match event {
+        .Motion { x, y, absolute } => pointer_motion(mut w, x, y, absolute, mods),
+        .Button { code, down } => pointer_button(mut w, code, down, mods),
+        .Wheel(value) => {
+            let steps = scroll_steps(mut w.pointer.wheel, value, 120.0)
+            console_scroll(mut w, steps, mods)
+        },
+        .Scroll { value, finger } => {
+            let delta = if finger && w.pointer.natural { -value } else { value }
+            let steps = scroll_steps(mut w.pointer.finger, delta, 12.0)
+            console_scroll(mut w, steps, mods)
+        },
+        .Reset => reset_pointer(mut w),
+    }
+}

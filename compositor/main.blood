@@ -1,0 +1,347 @@
+namespace desktop
+
+priv const HELP: str = """
+blood-os                          Start a new Rex session with the sidebar open
+blood-os -s LABEL                 Attach to a Rex session
+blood-os --standalone             Use Blood Rex's local shells
+blood-os --nested [--standalone]  Run inside a Kitty graphics terminal (F12 exits)
+blood-os --preview FILE.png       Render a private, live Rex session offscreen
+blood-os --preview-panes FILE.png Render two Rex windows with a nested split
+blood-os --preview-activity FILE.png Show working and completed terminals
+blood-os --preview-session-menu FILE.png Show the sidebar context menu
+blood-os --preview-palette FILE.png  Show the Rex command palette over a split
+blood-os --preview-launcher FILE.png Show the desktop launcher over Rex
+blood-os --gpu-preview FILE.png   Render the desktop on the GPU without a VT
+blood-os --wayland-info           Query the current display from a new local shell
+blood-os --logs                   Show recent desktop events and crash times
+blood-os --mark                   Add an issue timestamp to the local journal
+blood-os --copy                   Copy UTF-8 text from stdin in a local desktop shell
+blood-os --paste                  Write the current desktop clipboard to stdout
+blood-os --wayland-preview FILE.png  Test Ladybird offscreen
+blood-os [--nested] --ladybird [URL]  Start the desktop with Ladybird open
+blood-os --nested --exec PROGRAM [ARGS...]  Run one app in a graphics terminal
+blood-os [--nested] --no-wayland [--standalone]  Skip the Wayland server
+blood-os [--nested] --wayland [--standalone]     Require the Wayland server
+
+Wayland starts by default. Run ladybird URL in a new local shell.
+New local terminals prefer ~/.local/bin/bsh. BLOOD_REX_SHELL overrides the path.
+Super+B opens Ladybird or toggles apps and Rex.
+Super+Tab cycles windows. Super+1–9 switches spaces. Alt+1–9 selects Rex tabs.
+
+Super+/ toggles the full Rex sidebar and keeps typing in the shell.
+Super+K searches sessions and terminal titles. Super+Alt+F edits the filter.
+Enter opens a session. Super+N creates one. Super+Alt+N chooses a saved host.
+Use the eye or Super+. for activity. Right-click a session for its menu.
+Super+R renames the current session or the selected search result.
+Super+P opens the command palette. Super+D or Super+E splits right. Add Shift to split down.
+Super+Alt+arrows focus panes, Super+Shift+arrows resize, Super+Z toggles zoom.
+Super+T opens a tab. Super+W closes a pane and Super+Shift+W closes a tab.
+Enter confirms a close. Esc cancels. Super+Shift+T undoes a close for 30 seconds.
+Drag or Super+C to copy. Super+V pastes desktop text in Rex and Wayland apps.
+Click a saved host to expand it. Its + starts a new remote session.
+Use Enter to save a rename or Esc to cancel it.
+Esc clears search and returns to the shell with the sidebar open.
+Super+Space opens the launcher. Super+Shift+Space switches views.
+Click the Wi-Fi, Bluetooth and battery icons or search for them in Settings.
+Super+Shift+5 opens screen capture. Enter saves a screenshot, R starts recording.
+Press Super+Shift+5 again to stop. Esc dismisses the toolbar.
+Captures go to ~/Pictures/Screenshots and ~/Videos/Recordings.
+Drag the title bar to move. Super+Enter or the square toggles maximize.
+Caps Lock acts as Left Ctrl on the native desktop.
+Ctrl+Alt+Esc returns to the console. Ctrl+] detaches from a Rex session.
+"""
+
+priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, opts: WayOptions) -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, ConsoleSys, PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+        graphics.Gpu, std.mem.Arena, std.sys.Stdio, std.sys.Env, std.sys.Fs, WallClock,
+        linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+{
+    w.diagnostics.enabled = diagnostics_enabled(true)
+    let width = w.width
+    let height = w.height
+    diagnose(mut w, .Started { width, height })
+    flush_diagnostics(mut w.diagnostics)
+    defer { diagnose(mut w, .Stopped); flush_workspace(mut w) }
+    let wall = canvas(w)
+    if gpu_wallpaper(mut wall, false) { console_log(c"Blood OS: GPU wallpaper ready") }
+    else {
+        console_log(c"Blood OS: using CPU wallpaper")
+        wallpaper(mut wall)
+    }
+    let frame = canvas(w)
+    let transport = blood_rex.Transport.new("", "")
+    defer blood_rex.Transport.close(move transport)
+    let spaces = Vec.new_linear<Space>()
+    defer close_spaces(move spaces)
+    let wl = start_way(mut w, opts.mode) ?? return 1
+    defer close_way(move wl)
+    try { prepare_way(mut wl, mut w, mut transport, opts)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    let input: [u8; 8192] = [0u8; 8192]
+    let clips = start_clipboard(mut w, mut transport)
+    defer close_clipboard(move clips)
+    let radios = Vec.new_linear<RadioJob>()
+    defer close_radios(move radios)
+    let movie: Option<Movie> = .None
+    defer finish_recording(move movie)
+    while !w.done && host.is_tty() {
+        let change = Display.poll()
+        if change < 0 { diagnose(mut w, .ScreenLost); return 1 }
+        if change > 0 {
+            resume_keyboard(mut keys, mut w)
+            frame.rex_space = 0
+            frame.last_pointer = .None
+            w.redraw = true
+        }
+        let start = host.now()
+        spaces_turn(mut spaces, mut w, mut transport, mut wl, opts.mode, start)
+        let active = host.now()
+        desktop_turn(mut w, mut transport, active)
+        let rendered = host.now()
+        way_turn(mut wl, mut w, rendered)
+        clipboard_turn(mut clips, mut w, mut wl, rendered)
+        radio_turn(mut radios, mut w, rendered)
+        let composed = host.now()
+        let presented = present_frame(mut w, mut frame, wall, mut movie)
+        if w.diagnostics.enabled {
+            let end = host.now()
+            if slow_frame(mut w.diagnostics, start, active, rendered, composed, end) is .Some(event) {
+                diagnose(mut w, event)
+            }
+            if account_frame(mut w.diagnostics.frames, start, active, rendered, composed, end, presented) is .Some(period) {
+                diagnose(mut w, .Busy(period))
+            }
+        }
+        flush_desktop(mut w, mut spaces)
+        wait_way(wl, transport, w, PointerSys.fd(keys.seat), 0, clips)
+        if !read_desktop(mut w, mut keys, mut host, mut input) { break }
+    }
+    0
+}
+
+// A key held at the switch may have been released on another VT.
+priv fn resume_keyboard(mut keys: ConsoleKeys, mut w: Workspace) {
+    reset_console_keys(mut keys, mut w)
+    if w.way.enabled { w.way.events.push(.ReleaseKeys) }
+}
+
+priv fn read_desktop(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, mut input: [u8]) -> bool
+    needs { PointerSys, ConsoleSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let mods = console_mods(keys)
+    PointerSys.read(mut keys.seat, mut w, mods)
+    let n = host.read(host.now(), mut input)
+    if n > 0 && !host.last_read_was_report() { desktop_console_input(mut keys, mut w, input[0..n.to_u64()]) }
+    n >= 0
+}
+
+priv fn present_frame(mut w: Workspace, mut frame: Canvas, wall: Canvas, mut movie: Option<Movie>) -> bool
+    needs { Display, std.sys.Env, std.sys.Fs, WallClock }
+{
+    update_frame(mut w, mut frame, wall, mut movie)
+    if !w.redraw && !w.pointer_dirty { return false }
+    paint_pointer(mut frame, w)
+    let regions = changed_regions(mut frame, w)
+    if regions.is_empty() { Display.present(frame.pixels.view_of(), frame.width.to_u32()) }
+    else { Display.present_regions(frame.pixels.view_of(), frame.width.to_u32(), regions.view_of()) }
+    restore_pointer(mut frame, w)
+    w.redraw = false
+    w.pointer_dirty = false
+    true
+}
+
+// The software arrow is temporarily painted into the composed image.
+// Refresh both locations so moving it cannot leave a trail on scanout.
+// External clients can supply arbitrary cursor offsets and use full frames.
+priv fn changed_regions(mut frame: Canvas, w: Workspace) -> Vec<Bounds> {
+    let last = std.mem.replace(mut frame.last_pointer, .None)
+    if !w.native_desktop || w.way.shown { return [] }
+    let size = frame.ch*3/2
+    let here = box(w.px.to_u64(), w.py.to_u64(), size, size)
+    frame.last_pointer = .Some(here)
+    let .Some(old) = last else { return [] }
+    if !w.redraw { return [old, here] }
+    let .Some(area) = frame.rex_damage else { return [] }
+    [box(0, 0, frame.width, client_bounds(w).y), area, old, here]
+}
+
+priv fn paint_pointer(mut frame: Canvas, w: Workspace) {
+    if !w.native_desktop { return }
+    let x = w.px.to_u64()
+    let y = w.py.to_u64()
+    if w.way.shown && !w.launcher.open && w.capture != .Toolbar && w.way.cursor is .Some(sprite) {
+        sprite.draw(mut frame.pixels, mut frame.under, frame.width, x, y, false)
+        return
+    }
+    let size = frame.ch * 3 / 2
+    let right = std.num.min(frame.width, x + size)
+    let bottom = std.num.min(frame.height, y + size)
+    frame.under.clear()
+    for j in y..bottom {
+        for i in x..right { frame.under.push(frame.pixels[j * frame.width + i]) }
+    }
+    arrow(mut frame, x, y)
+}
+
+priv fn restore_pointer(mut frame: Canvas, w: Workspace) {
+    if !w.native_desktop { return }
+    let x = w.px.to_u64()
+    let y = w.py.to_u64()
+    if w.way.shown && !w.launcher.open && w.capture != .Toolbar && w.way.cursor is .Some(sprite) {
+        sprite.draw(mut frame.pixels, mut frame.under, frame.width, x, y, true)
+        return
+    }
+    let size = frame.ch * 3 / 2
+    let right = std.num.min(frame.width, x + size)
+    let bottom = std.num.min(frame.height, y + size)
+    for j in y..bottom {
+        for i in x..right { frame.pixels[j * frame.width + i] = frame.under[(j - y) * (right - x) + i - x] }
+    }
+}
+
+priv fn native(rex: bool, selection: str, opts: WayOptions) -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, ConsoleSys, PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+        graphics.Gpu, std.mem.Arena, std.sys.Stdio, std.sys.Env, std.sys.Fs, WallClock,
+        linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+{
+    let keys = ConsoleKeys { caps_as_ctrl: true }
+    let flags = ConsoleSys.prepare(mut keys.layout)
+    if flags < 0 {
+        std.sys.Stdio.eprintln("Start blood-os from a foreground Linux text console, or use --preview FILE.png.")
+        return 2
+    }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let grid: [u32; 4] = [0u32; 4]
+    let deadline = std.perf.now_ns() + 2_000_000_000
+    let opened = false
+    while host.is_tty() {
+        opened = Display.open(mut grid, 0) == 1
+        if opened || !retry_console(deadline) { break }
+    }
+    if !opened {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("Could not acquire a DRM output and font. Check seat access.")
+        return 1
+    }
+    keys.leds = flags.to_u8()
+    keys.active = enter_console(mut keys, true)
+    let ok = keys.active && grid[0] / grid[2] >= 40 && grid[1] / grid[3] >= 15 && Display.start() == 1
+    let status = 1u8
+    if ok {
+        let w = layout(grid[0].to_u64(), grid[1].to_u64(), grid[2].to_u64(), grid[3].to_u64(), rex)
+        load_interface_font(mut w.client)
+        start_workspace(mut w, selection, true)
+        status = live(mut w, mut keys, mut host, opts)
+    }
+    Display.close()
+    let restored = !keys.active || leave_console(mut keys)
+    let code = terminal.Host.close(move host)
+    if !restored || code != 0 { std.sys.Stdio.eprintln("Console restoration failed."); return 1 }
+    if !ok { std.sys.Stdio.eprintln("Unable to start graphics on this VT.") }
+    else if status != 0 { std.sys.Stdio.eprintln("Blood Rex or its display exited with an error. Check rex ls or try --standalone.") }
+    status
+}
+
+priv fn run() -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, ConsoleSys, PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys, graphics.Gpu, std.mem.Arena, WallClock,
+        linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+    fails { std.sys.IoError, image.Error }
+{
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--copy" || args[0] == "--paste") { return clipboard_cli(args[0] == "--copy")? }
+    if args.len() == 1 && args[0] == "--logs" { return show_logs()? }
+    if args.len() == 1 && args[0] == "--mark" {
+        if std.sys.Env.var("BLOOD_OS_LOG") == .Some("0") {
+            std.sys.Stdio.eprintln("Logging is disabled by BLOOD_OS_LOG=0.")
+            return 1
+        }
+        if !send_diagnostic("space=0 Issue marked source=command", true) {
+            std.sys.Stdio.eprintln("Could not send a log marker.")
+            return 1
+        }
+        std.sys.Stdio.write_out("Issue marked. Run blood-os --logs to review recent events.\n")?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--wayland-info" { return display_info()? }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.eprintln(HELP); return 0 }
+    if args.len() == 2 && (args[0] == "--preview" || args[0] == "--preview-panes" ||
+        args[0] == "--preview-activity" || args[0] == "--preview-session-menu" ||
+        args[0] == "--preview-palette" || args[0] == "--preview-launcher" || args[0] == "--gpu-preview" || args[0] == "--wayland-preview") {
+        if std.sys.Fs.exists(args[1])? { std.sys.Stdio.eprintln("Choose a new preview filename."); return 2 }
+        let grid: [u32; 4] = [0u32; 4]
+        if Display.open(mut grid, 1) != 1 { fail std.sys.io(.Invalid, "monospace font") }
+        defer Display.close()
+        let w = layout(grid[0].to_u64(), grid[1].to_u64(), grid[2].to_u64(), grid[3].to_u64(), true)
+        load_interface_font(mut w.client)
+        w.native_desktop = true
+        update_zone(mut w)
+        refresh_status(mut w, std.perf.now_ns())
+        if args[0] == "--wayland-preview" {
+            w.diagnostics.enabled = diagnostics_enabled(false)
+            w.diagnostics.source = .Preview
+            defer flush_diagnostics(mut w.diagnostics)
+            return way_preview(mut w, args[1])?
+        }
+        if args[0] == "--gpu-preview" {
+            w.home = true
+            w.way.enabled = true
+            let wall = canvas(w)
+            let frame = canvas(w)
+            if !gpu_wallpaper(mut wall, true) { return 1 }
+            compose(mut frame, wall, w)
+            save(frame, args[1])?
+            return 0
+        }
+        let scene = if args[0] == "--preview-panes" { RexScene.Panes }
+            else if args[0] == "--preview-activity" { RexScene.Activity }
+            else if args[0] == "--preview-session-menu" { RexScene.SessionMenu }
+            else if args[0] == "--preview-palette" { RexScene.Palette }
+            else if args[0] == "--preview-launcher" { RexScene.Launcher } else { RexScene.Terminal }
+        preview(mut w, args[1], scene)?
+        return 0
+    }
+    let remote = !args.is_empty() && args[0] == "--nested"
+    let start = if remote { 1u64 } else { 0u64 }
+    if remote && args.len() >= 3 && args[1] == "--exec" && !args[2].starts_with("-") {
+        return nested(false, "", WayOptions { mode: .Required, command: args.slice(2, args.len()) })?
+    }
+    let way = WayOptions {}
+    if start < args.len() {
+        if args[start] == "--wayland" { way.mode = .Required; start += 1 }
+        else if args[start] == "--no-wayland" { way.mode = .Disabled; start += 1 }
+    }
+    if start < args.len() && args[start] == "--ladybird" && way.mode != .Disabled {
+        way.mode = .Required
+        start += 1
+        let url = ""
+        if start < args.len() && !args[start].starts_with("-") { url = args[start].clone(); start += 1 }
+        way.browser = .Some(move url)
+    }
+    let opts = args.view_of()[start..args.len()]
+    let standalone = opts.len == 1 && opts[0] == "--standalone"
+    let selection = ""
+    if opts.len == 2 && opts[0] == "-s" && !opts[1].starts_with("-") && !opts[1].is_empty() {
+        selection = opts[1].clone()
+    } else if opts.len != 0 && !standalone { std.sys.Stdio.eprintln(HELP); return 2 }
+    if remote { return nested(!standalone, selection, way)? }
+    native(!standalone, selection, way)
+}
+
+pub fn main() -> u8 {
+    provide { DesktopJournal, wayland.Linux, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.sys.SystemFs, graphics.Gpu, std.mem.Arena,
+        std.sys.SleepSys, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, Login, LibInput, std.Unsafe, WallClock, linuxvt.Native, std.os.ExitCleanup, terminal.HostSys, pty.PtySys } {
+        std.sys.Process.ignore_sigpipe()
+        provide { linuxvt.Driver } {
+            provide { LinuxPointer, KeyboardDriver, NativeScreen } {
+                try { run()? } catch {
+                    std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Blood OS failed at $path ($kind)"); 1u8 },
+                    image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                        std.sys.Stdio.eprintln("Failed to encode preview"); 1u8
+                    },
+                }
+            }
+        }
+    }
+}

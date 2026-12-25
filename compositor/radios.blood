@@ -1,0 +1,197 @@
+/// Status snapshots are shared by all spaces. Only validated device
+/// addresses can be used as command arguments. Labels are display text.
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum Control { None, Wifi, Bluetooth, Battery }
+
+@derive(Copy, Eq, std.Show)
+priv enum RadioOp {
+    Idle, WifiStatus, WifiList, BlueStatus, WifiOn, WifiOff, WifiScan, Join,
+    BlueOn, BlueOff, BlueScan, Pair, Connect, Disconnect,
+}
+
+@derive(Eq)
+priv struct AccessPoint {
+    priv id: str, priv name: str, priv active: bool = false,
+    priv signal: u64 = 0, priv security: str = "",
+}
+
+@derive(Eq)
+priv struct Wifi {
+    priv known: bool = false, priv powered: bool = false, priv blocked: bool = false,
+    priv connectivity: str = "", priv networks: Vec<AccessPoint> = [],
+}
+
+@derive(Eq)
+priv struct BlueDevice {
+    priv id: str, priv name: str, priv connected: bool = false, priv paired: bool = false,
+    priv battery: Option<u64> = .None,
+}
+
+@derive(Eq)
+priv struct Bluetooth {
+    priv known: bool = false, priv powered: bool = false, priv scanning: bool = false,
+    priv devices: Vec<BlueDevice> = [],
+}
+
+priv struct RadioRequest {
+    priv op: RadioOp, priv id: str = "", priv password: str = "",
+}
+
+priv struct Radios {
+    priv wifi: Wifi = Wifi {}, priv blue: Bluetooth = Bluetooth {},
+    priv wifi_due: u64 = 0, priv blue_due: u64 = 0, priv list: bool = false,
+    priv pending: Option<RadioRequest> = .None, priv busy: RadioOp = .Idle,
+    priv notice: str = "", priv notice_for: Control = .None, priv until: u64 = 0,
+    priv code: str = "", priv answer: Option<bool> = .None,
+}
+
+priv fn radio_control(op: RadioOp) -> Control {
+    match op {
+        .WifiStatus | .WifiList | .WifiOn | .WifiOff | .WifiScan | .Join => .Wifi,
+        .Idle => .None,
+        _ => .Bluetooth,
+    }
+}
+
+priv fn radio_address(id: str) -> bool {
+    if id.len() != 17 { return false }
+    for i in 0..17u64 {
+        let ch = id.byte(i)
+        if i%3 == 2 {
+            if ch != 58 { return false }
+        } else if !((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)) { return false }
+    }
+    true
+}
+
+priv fn radio_label(raw: str) -> str {
+    let name = ""
+    for cp in raw.chars() {
+        if name.len() >= 128 { break }
+        if cp < 32 || (cp >= 127 && cp < 160) || (cp >= 0x2028 && cp <= 0x202e) ||
+            (cp >= 0x2066 && cp <= 0x2069) { continue }
+        std.text.push_char(mut name, cp)
+    }
+    name.trim()
+}
+
+// nmcli -t -e yes escapes both colons and backslashes within a field.
+priv fn wifi_columns(line: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let field = ""
+    let escaped = false
+    for cp in line.chars() {
+        if !escaped && cp == '\\' { escaped = true; continue }
+        if !escaped && cp == ':' {
+            result.push(std.mem.take(mut field))
+            if result.len() > 5 { return [] }
+        } else { std.text.push_char(mut field, cp) }
+        escaped = false
+    }
+    if escaped { return [] }
+    result.push(move field)
+    result
+}
+
+priv fn wifi_status(raw: str) -> Wifi {
+    let cols = wifi_columns(raw.trim())
+    if cols.len() != 3 || (cols[0] != "enabled" && cols[0] != "disabled") ||
+        (cols[1] != "enabled" && cols[1] != "disabled") { return Wifi {} }
+    Wifi { known: true, blocked: cols[0] == "disabled", powered: cols[0] == "enabled" && cols[1] == "enabled",
+        connectivity: cols[2].clone() }
+}
+
+priv fn wifi_networks(raw: str) -> Vec<AccessPoint> {
+    let aps = Vec.new<AccessPoint>()
+    for line in raw.split("\n") {
+        if line.is_empty() || line.len() > 512 { continue }
+        let cols = wifi_columns(line)
+        if cols.len() != 5 || !radio_address(cols[1]) { continue }
+        let name = radio_label(cols[2])
+        let active = cols[0] == "*"
+        let signal = std.num.parse_u64(cols[3]) ?? continue
+        if signal > 100 || (name.is_empty() && !active) { continue }
+        if name.is_empty() { name = "Hidden network" }
+        let security = if cols[4] == "--" { "" } else { radio_label(cols[4]) }
+        let ap = AccessPoint { id: cols[1].clone(), name, active, signal, security }
+        let found = for i in 0..aps.len() {
+            if aps[i].name == ap.name && aps[i].security == ap.security { break i }
+        } else { aps.len() }
+        // Show the connected BSSID, otherwise the strongest per network.
+        let index = found
+        if found < aps.len() {
+            if aps[found].active || (!active && aps[found].signal >= signal) { continue }
+            aps[found] = move ap
+        } else if aps.len() < 128 { aps.push(move ap) }
+        else if active { index = aps.len()-1; aps[index] = move ap }
+        else { continue }
+        while index > 0 && !aps[index-1].active && (active || aps[index-1].signal < signal) {
+            aps.swap(index-1, index)
+            index -= 1
+        }
+    }
+    aps
+}
+
+priv fn blue_flag(obj: std.json.Value, key: str) -> bool {
+    let p = obj.get_view(key) ?? return false
+    let d = p.get_view("data") ?? return false
+    d.as_bool() ?? false
+}
+
+priv fn blue_name(obj: std.json.Value, key: str) -> str {
+    let p = obj.get_view(key) ?? return ""
+    let value = p.get_view("data") ?? return ""
+    value.as_str() ?? ""
+}
+
+priv fn blue_charge(obj: std.json.Value) -> Option<u64> {
+    let b = obj.get_view("org.bluez.Battery1") ?? return .None
+    let p = b.get_view("Percentage") ?? return .None
+    let d = p.get_view("data") ?? return .None
+    let n = d.as_u64() ?? return .None
+    if n > 100 { .None } else { .Some(n) }
+}
+
+priv fn blue_status(raw: str) -> Bluetooth {
+    let json = std.json.Value.parse(raw) ?? return Bluetooth {}
+    let data = json.get_view("data") ?? return Bluetooth {}
+    let objects = data.at_view(0) ?? return Bluetooth {}
+    let .Object { keys, values } = objects else { return Bluetooth {} }
+    let out = Bluetooth {}
+    let adapter = ""
+    for i in 0..values.len() {
+        let device = values.get(i).get_view("org.bluez.Adapter1") ?? continue
+        if out.known && !blue_flag(device, "Powered") { continue }
+        out.known = true
+        adapter = keys.get(i).clone()
+        out.powered = blue_flag(device, "Powered")
+        out.scanning = blue_flag(device, "Discovering")
+        if out.powered { break }
+    }
+    if !out.powered { return out }
+    for i in 0..values.len() {
+        let entry = values.get(i)
+        let d = entry.get_view("org.bluez.Device1") ?? continue
+        if blue_name(d, "Adapter") != adapter { continue }
+        let id = blue_name(d, "Address")
+        if !radio_address(id) { continue }
+        let device = BlueDevice { id, name: radio_label(blue_name(d, "Alias")),
+            paired: blue_flag(d, "Paired"), connected: blue_flag(d, "Connected"), battery: blue_charge(entry) }
+        if device.name.is_empty() { device.name = radio_label(blue_name(d, "Name")) }
+        if device.name.is_empty() { device.name = "Device ${device.id[12..17]}" }
+        let index = out.devices.len()
+        if index >= 128 { break }
+        out.devices.push(move device)
+        while index > 0 {
+            let before = out.devices[index-1]
+            let current = out.devices[index]
+            if before.connected || (!current.connected && (before.paired || !current.paired)) { break }
+            out.devices.swap(index-1, index)
+            index -= 1
+        }
+    }
+    out
+}

@@ -1,0 +1,39 @@
+/// The desktop and greeter own the display and its keyboard recovery guard.
+namespace desktop
+
+priv service Display {
+    fn open(mut grid: [u32], preview: u32) -> i32;
+    fn start() -> i32;
+    fn poll() -> i32;
+    fn close();
+    fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32);
+    fn present(pixels: [u32], stride: u32);
+    fn present_regions(pixels: [u32], stride: u32, regions: [Bounds]);
+}
+
+priv layer NativeScreen: Display needs { linuxvt.Console } {
+    fn open(mut grid: [u32], preview: u32) -> i32 {
+        let ok = if preview == 0 { linuxvt.Console.open(mut grid) }
+            else { linuxvt.Console.offscreen(mut grid, 1280, 800, 16) }
+        if ok { 1 } else { 0 }
+    }
+    fn start() -> i32 { if linuxvt.Console.start() { 1 } else { 0 } }
+    fn poll() -> i32 { linuxvt.Console.poll() }
+    fn close() { linuxvt.Console.close() }
+    fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32) {
+        linuxvt.Console.glyph(mut pixels, stride, x, y, cp, fg, style)
+    }
+    fn present(pixels: [u32], stride: u32) { linuxvt.Console.present(pixels, stride) }
+    fn present_regions(pixels: [u32], stride: u32, regions: [Bounds]) {
+        for area in regions { linuxvt.Console.present_region(pixels, stride, area.x, area.y, area.w, area.h) }
+    }
+}
+
+priv layer KeyboardDriver: ConsoleSys needs { linuxvt.Console } {
+    fn prepare(mut layout: [u16]) -> i32 { linuxvt.Console.prepare(mut layout) }
+    fn enter() -> i32 { if linuxvt.Console.enter() { 1 } else { 0 } }
+    fn leave() -> i32 { if linuxvt.Console.leave() { 1 } else { 0 } }
+    fn activate(number: u32) -> i32 { linuxvt.Console.activate(number) }
+    fn leds(flags: u8) -> i32 { linuxvt.Console.leds(flags) }
+    fn journal(message: std.ffi.CStr) { linuxvt.Console.journal(message) }
+}

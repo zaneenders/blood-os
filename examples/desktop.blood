@@ -1,0 +1,44 @@
+/// Report the current terminal's display environment and tool versions.
+/// A live connection still needs a server listening on the reported path.
+namespace desktop_report
+
+priv fn report() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    if std.sys.Env.var("WAYLAND_SOCKET").is_some() {
+        std.sys.Stdio.write_out("Wayland socket descriptor supplied by environment\n")?
+    } else if !display.starts_with("/") && runtime.is_empty() {
+        std.sys.Stdio.write_out("Cannot resolve a Wayland socket without XDG_RUNTIME_DIR\n")?
+    } else {
+        let socket = if display.starts_with("/") { display } else { "$runtime/$display" }
+        let present = std.sys.Fs.exists(socket)?
+        std.sys.Stdio.write_out("Wayland path $socket exists = $present\n")?
+    }
+    for tool in ["blood", "bsh", "blood-os", "ladybird", "blood-bird"] {
+        let .Some(path) = std.sys.which(tool, .BinaryOnly) else {
+            std.sys.Stdio.write_out("$tool missing from PATH\n")?
+            continue
+        }
+        std.sys.Stdio.write_out("$tool  $path\n")?
+        if tool == "blood" || tool == "ladybird" {
+            let cmd = std.sys.command(path)
+            cmd.args = if tool == "blood" { ["-V"] } else { ["--headless=text", "--version"] }
+            cmd.timeout_ns = 10_000_000_000
+            let out = std.sys.Process.run_status(cmd)?
+            if out.status is .Code { code: 0 } {
+                let version = if out.stdout.is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+                std.sys.Stdio.write_out("  $version\n")?
+            } else { std.sys.Stdio.eprintln("  version check ended with ${out.status}") }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { report()?; 0u8 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ($kind)"); 1u8 },
+        }
+    }
+}
