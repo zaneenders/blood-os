@@ -180,7 +180,7 @@ priv fn draw_controls(mut c: Canvas, w: Workspace) needs { Display } {
         if toggle {
             control_switch(mut c, right-4*cw, y+ch/2, item.action == .Radio(.WifiOff) || item.action == .Radio(.BlueOff))
         } else {
-            let ink = if item.detail.starts_with("Connected") { CONTROL_ON } else if active { SESSION_ACCENT } else { 0xffafa7c2 }
+            let ink = if item.detail.starts_with("Connected") || item.detail == "Online" { CONTROL_ON } else if active { SESSION_ACCENT } else { 0xffafa7c2 }
             label(mut c, right-count*cw, y+ch/2, item.detail, ink, 0)
         }
     }

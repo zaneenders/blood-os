@@ -142,6 +142,10 @@ Press **Command+Shift+5** (**Super+Shift+5**) or click the circular button near 
 
 The desktop bar shows elapsed time while recording and briefly shows the filename or an error after capture. Captures stay local and include the native pointer. In nested mode the host pointer is outside the captured image. Movies use QuickTime Photo-JPEG with up to 20 changed frames per second. Long recordings with constant motion can use substantial disk space. To share feedback with Codex in this workspace, ask it to look at your latest screenshot.
 
+### Tailnet
+
+Open **Settings → Tailnet** or search for **WireGuard** to connect, confirm a disconnect or view peer names, addresses and online status. The optional [Blood tailnet service](tailnet/GUIDE.md) reuses an enrolled identity, restarts after failures and resolves peer names through MagicDNS. Install it before using the controls. Keep stock Tailscale on a separate network stack.
+
 ### Wi-Fi, Bluetooth and power
 
 Click the status icons beside the clock, or press **Super+Space** and search for **wifi**, **bluetooth** or **battery**. Settings contains the same controls on narrow screens. Use the arrow keys to move, **Enter** to choose and **Esc** to cancel. Each desktop controls the hardware of the machine running Blood OS.

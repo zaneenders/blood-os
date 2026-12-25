@@ -18,13 +18,15 @@ priv fn close_radios(move jobs: Vec<RadioJob>) needs { std.sys.Process } {
     }
 }
 
-priv fn radio_probe(op: RadioOp) -> bool { op == .WifiStatus || op == .WifiList || op == .BlueStatus }
+priv fn radio_probe(op: RadioOp) -> bool { op == .WifiStatus || op == .WifiList || op == .BlueStatus || op == .TailStatus }
 
 priv fn radio_output(op: RadioOp) -> bool { radio_probe(op) || op == .Pair || op == .BlueScan }
 
 priv fn radio_args(op: RadioOp, id: str, ask: bool) -> Vec<str> {
     if (op == .Join || op == .Pair || op == .Connect || op == .Disconnect) && !radio_address(id) { return [] }
     match op {
+        .TailStatus => ["blood-tailnet", "status"],
+        .TailStart | .TailStop => ["systemctl", "--no-ask-password", "--no-block", if op == .TailStart { "start" } else { "stop" }, "blood-tailnet.service"],
         .WifiStatus => ["nmcli", "-c", "no", "-t", "-e", "yes", "-f", "WIFI-HW,WIFI,CONNECTIVITY", "general", "status"],
         .WifiList => ["nmcli", "-c", "no", "-t", "-e", "yes", "-f", "IN-USE,BSSID,SSID,SIGNAL,SECURITY",
             "device", "wifi", "list", "--rescan", "no"],
@@ -65,7 +67,8 @@ priv fn start_radio(mut jobs: Vec<RadioJob>, move req: RadioRequest, now: u64, t
         password.contains("\x00")) { return false }
     let argv = radio_args(op, req.id, ask)
     if argv.is_empty() { return false }
-    let cmd = std.sys.command("$tools/${argv[0]}")
+    let dir = if op == .TailStatus && tools == "/usr/bin" { "/usr/local/bin" } else { tools.clone() }
+    let cmd = std.sys.command("$dir/${argv[0]}")
     cmd.args = argv.slice(1, argv.len())
     cmd.env = .Some(["LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "TERM=dumb", "NO_COLOR=1"])
     let options = std.sys.SpawnOptions {
@@ -178,13 +181,14 @@ priv fn pairing(mut w: Workspace, mut job: RadioJob) -> bool needs { std.sys.Pro
 priv fn radio_notice(op: RadioOp, pending: bool, success: bool) -> str {
     if pending {
         return match op {
-            .Pair => "Pairing device…", .Connect | .Join => "Connecting…", .Disconnect => "Disconnecting…",
+            .Pair => "Pairing device…", .Connect | .Join | .TailStart => "Connecting…", .Disconnect | .TailStop => "Disconnecting…",
             .WifiScan => "Scanning for networks…", .BlueScan => "Searching for devices…", _ => "Updating…",
         }
     }
     if success { return if op == .Pair { "Device paired" } else { "" } }
     match op {
         .Join => "Join failed. Check the password.",
+        .TailStart | .TailStop => "Check service and user permissions",
         .Pair => "Pairing failed or cancelled",
         .Connect => "Could not connect to device",
         .Disconnect => "Could not disconnect device",
@@ -195,7 +199,11 @@ priv fn radio_notice(op: RadioOp, pending: bool, success: bool) -> str {
 
 priv fn update_radio(mut w: Workspace, op: RadioOp, raw: str, success: bool, now: u64) {
     let kind = radio_control(op)
-    if op == .BlueStatus {
+    if op == .TailStatus {
+        let next = tail_status(if success { raw.clone() } else { "" })
+        if w.status.radios.tail == next { return }
+        w.status.radios.tail = move next
+    } else if op == .BlueStatus {
         let next = if success { blue_status(raw) } else { Bluetooth {} }
         if w.status.radios.blue == next { return }
         w.status.radios.blue = move next
@@ -217,7 +225,9 @@ priv fn update_radio(mut w: Workspace, op: RadioOp, raw: str, success: bool, now
         w.status.radios.notice_for = kind
         w.status.radios.notice = radio_notice(op, false, success)
         w.status.radios.until = now + 6_000_000_000
-        if kind == .Wifi { w.status.radios.wifi_due = 0 } else { w.status.radios.blue_due = 0 }
+        if kind == .Wifi { w.status.radios.wifi_due = 0 }
+        else if kind == .Tailnet { w.status.radios.tail_due = 0 }
+        else { w.status.radios.blue_due = 0 }
         diagnose(mut w, .Radio { op, success })
     }
     w.redraw = true
@@ -259,9 +269,15 @@ priv fn radio_turn(mut jobs: Vec<RadioJob>, mut w: Workspace, now: u64, tools: s
     if w.way.dedicated { return }
     let probing_wifi = false
     let probing_blue = false
+    let probing_tail = false
     for job in jobs {
+        if radio_control(job.op) == .Tailnet { probing_tail = true }
         if job.op == .WifiStatus || job.op == .WifiList { probing_wifi = true }
         if job.op == .BlueStatus { probing_blue = true }
+    }
+    if !probing_tail && panel == .Tailnet && now >= w.status.radios.tail_due {
+        w.status.radios.tail_due = now + 2_000_000_000
+        if !start_radio(mut jobs, RadioRequest { op: .TailStatus }, now, tools) { update_radio(mut w, .TailStatus, "", false, now) }
     }
     if !probing_wifi && (monitor || panel == .Wifi || w.status.radios.list) {
         if w.status.radios.list {

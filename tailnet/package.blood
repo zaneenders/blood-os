@@ -1,0 +1,1 @@
+Package { name: "blood_tailnet", entry: "blood_tailnet.main", src: "." }

@@ -3,7 +3,7 @@
 namespace desktop
 
 priv fn control_title(control: Control) -> str {
-    match control { .Wifi => "Wi-Fi", .Bluetooth => "Bluetooth", .Battery => "Battery", .None => "" }
+    match control { .Wifi => "Wi-Fi", .Bluetooth => "Bluetooth", .Battery => "Battery", .Tailnet => "Tailnet", .None => "" }
 }
 
 priv fn battery_line(b: Battery) -> str {
@@ -26,6 +26,7 @@ priv fn control_detail(w: Workspace) -> str {
     if !r.code.is_empty() && kind == .Bluetooth { return "Matching code on both devices?" }
     if w.launcher.confirm != .Idle { return w.launcher.subject.clone() }
     if r.notice_for == kind && !r.notice.is_empty() { return r.notice.clone() }
+    if kind == .Tailnet { return r.tail.detail.clone() }
     if kind == .Wifi {
         if !r.wifi.known { return if r.wifi_due == 0 { "Checking Wi-Fi…" } else { "NetworkManager unavailable" } }
         if r.wifi.blocked { return "Wi-Fi blocked by hardware" }
@@ -62,7 +63,7 @@ priv fn battery_items(b: Battery) -> Vec<LaunchItem> {
 
 priv fn confirm_action(op: RadioOp) -> str {
     match op {
-        .WifiOff => "Turn off Wi-Fi", .BlueOff => "Turn off Bluetooth",
+        .WifiOff => "Turn off Wi-Fi", .BlueOff => "Turn off Bluetooth", .TailStop => "Disconnect tailnet",
         .Pair => "Pair device", .Join => "Join network", .Disconnect => "Disconnect", _ => "Confirm",
     }
 }
@@ -83,6 +84,7 @@ priv fn control_items(w: Workspace) -> Vec<LaunchItem> {
             LaunchItem { action: .Cancel, name: "Cancel", detail: "Esc" }]
     }
     let items = Vec.new<LaunchItem>()
+    if panel.control == .Tailnet { return tail_items(r.tail) }
     if panel.control == .Wifi && r.wifi.known && !r.wifi.blocked {
         let on = r.wifi.powered
         items.push(LaunchItem { action: .Radio(if on { .WifiOff } else { .WifiOn }), name: "Wi-Fi" })
@@ -139,6 +141,7 @@ priv fn show_controls(mut w: Workspace, kind: Control, settings: bool = false) {
     std.text.zeroize(mut w.launcher.password)
     w.launcher = Launcher { open: true, control: kind, settings }
     if kind == .Wifi { w.status.radios.wifi_due = 0 }
+    if kind == .Tailnet { w.status.radios.tail_due = 0 }
     if kind == .Bluetooth { w.status.radios.blue_due = 0 }
     if kind == .Battery { w.status.next_battery = 0 }
     refresh_controls(mut w)
@@ -185,10 +188,11 @@ priv fn control_select(mut w: Workspace) {
         return
     }
     if w.status.radios.busy != .Idle { return }
-    if op == .WifiOff || op == .BlueOff || op == .Disconnect || op == .Pair || op == .Join {
+    if op == .WifiOff || op == .BlueOff || op == .Disconnect || op == .Pair || op == .Join || op == .TailStop {
         w.launcher.confirm = op
         w.launcher.target = item.terms.clone()
         w.launcher.subject = if op == .WifiOff { "This disconnects your network." }
+            else if op == .TailStop { "Remote sessions may lose connection." }
             else if op == .BlueOff { "This disconnects all devices." } else { item.name.clone() }
         if op == .Join {
             for ap in w.status.radios.wifi.networks {

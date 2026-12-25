@@ -1,0 +1,67 @@
+namespace desktop
+
+@derive(Eq)
+priv struct TailPeer { priv name: str, priv ip: str, priv state: str }
+
+@derive(Eq)
+priv struct TailStatus {
+    priv detail: str = "Checking tailnet…", priv op: RadioOp = .Idle,
+    priv peers: Vec<TailPeer> = [],
+}
+
+// The helper has a fixed invocation. Peer fields are display text only.
+priv fn tail_status(raw: str) -> TailStatus {
+    let unavailable = TailStatus { detail: "Tailnet service unavailable" }
+    match raw.trim() {
+        "conflict" => return TailStatus { detail: "Stock Tailscale is running" },
+        "stopped" => return TailStatus { detail: "Disconnected", op: .TailStart },
+        "failed" => return TailStatus { detail: "Check enrollment and service logs", op: .TailStart },
+        "connecting" => return TailStatus { detail: "Connecting…", op: .TailStop },
+        "stopping" => return TailStatus { detail: "Disconnecting…" },
+        "refreshing" => return TailStatus { detail: "Waiting for the network map", op: .TailStop },
+        _ => (),
+    }
+    let result = TailStatus { op: .TailStop }
+    let lines = raw.trim().split("\n")
+    if lines.len() > 4097 { return unavailable }
+    let online = 0u64
+    let own = ""
+    for i in 0..lines.len() {
+        let parts = lines[i].split("\t")
+        if parts.len() != 3 || (try std.sys.IpAddr.parse(parts[1])).is_err() { return unavailable }
+        if i == 0 {
+            if parts[0] != "local" { return unavailable }
+            own = parts[1].clone()
+            continue
+        }
+        let state = match parts[0] {
+            "online" => { online += 1; "Online" }
+            "offline" => "Offline"
+            "unknown" => "Unknown"
+            _ => return unavailable
+        }
+        let name = radio_label(parts[2].split(".")[0])
+        result.peers.push(TailPeer { name, ip: parts[1].clone(), state })
+    }
+    if own.is_empty() { return unavailable }
+    let count = result.peers.len()
+    result.detail = "$own  ·  $online/$count online"
+    result
+}
+
+priv fn tail_items(status: TailStatus) -> Vec<LaunchItem> {
+    if status.op == .Idle { return [LaunchItem { action: .Radio(.Idle), name: "Check again" }] }
+    let items: Vec<LaunchItem> = [LaunchItem { action: .Radio(status.op),
+        name: if status.op == .TailStart { "Connect tailnet" } else { "Disconnect tailnet" } }]
+    for state in ["Online", "Unknown", "Offline"] {
+        for peer in status.peers {
+            if peer.state == state {
+                let ip = peer.ip
+                let host = peer.name
+                let name = if host == "-" { ip.clone() } else { "$host  $ip" }
+                items.push(LaunchItem { action: .Info, name, terms: ip.clone(), detail: state.clone() })
+            }
+        }
+    }
+    items
+}

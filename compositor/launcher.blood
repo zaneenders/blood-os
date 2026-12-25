@@ -50,6 +50,7 @@ priv fn launch_items(w: Workspace, settings: bool, query: str) -> Vec<LaunchItem
         let current = if w.status.zone_name.is_empty() { "System" } else { w.status.zone_name.clone() }
         all.push(LaunchItem { action: .TimeZone, name: "Time zone", detail: ui_zone_label(current), terms: "clock timezone date" })
         all.push(LaunchItem { action: .Controls(.Wifi), name: "Wi-Fi", terms: "wifi wireless network internet" })
+        all.push(LaunchItem { action: .Controls(.Tailnet), name: "Tailnet", terms: "tailscale wireguard magicdns vpn network peers" })
         all.push(LaunchItem { action: .Controls(.Bluetooth), name: "Bluetooth", terms: "devices pair headphones" })
         all.push(LaunchItem { action: .Controls(.Battery), name: "Battery", terms: "power charge energy health" })
         if w.diagnostics.enabled {

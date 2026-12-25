@@ -1,0 +1,37 @@
+namespace desktop
+
+test "tailnet settings display presence without turning peer names into actions" {
+    let w = sample()
+    let query = launch_items(w, false, "tailnet")
+    assert query.len() == 1 && query[0].action == .Controls(.Tailnet)
+    show_controls(mut w, .Tailnet, true)
+    let text = "local\t100.64.0.1\there.zone.ts.net\noffline\t100.64.0.2\told.zone.ts.net\nonline\t100.64.0.3\ttower.zone.ts.net\nunknown\t100.64.0.4\tnew.zone.ts.net\n"
+    update_radio(mut w, .TailStatus, text, true, 0)
+    assert control_detail(w).contains("1/3 online")
+    assert w.launcher.items.len() == 4 && w.launcher.items[1].name.contains("tower")
+    assert w.launcher.items[1].detail == "Online" && w.launcher.items[3].detail == "Offline"
+    w.launcher.selected = 1
+    control_select(mut w)
+    assert w.status.radios.pending.is_none()
+    w.launcher.selected = 0
+    control_select(mut w)
+    assert w.launcher.confirm == .TailStop && w.status.radios.pending.is_none()
+    control_select(mut w)
+    assert w.status.radios.pending is .Some(req) && req.op == .TailStop
+    assert radio_args(.TailStop, "--all", false) == ["systemctl","--no-ask-password","--no-block","stop","blood-tailnet.service"]
+    assert radio_args(.TailStart, "", false)[3] == "start"
+}
+
+test "tailnet status fails closed on absent or malformed output and stock route conflict" {
+    for raw in ["", "local\tbad\there", "online\t100.64.0.1\tpeer", "conflict", "stopping"] {
+        assert tail_status(raw).op == .Idle
+    }
+    assert tail_status("refreshing").op == .TailStop
+    assert tail_status("connecting").op == .TailStop
+    assert tail_status("failed").op == .TailStart
+    let w = sample()
+    show_controls(mut w, .Tailnet)
+    update_radio(mut w, .TailStatus, "stopped\n", true, 0)
+    control_select(mut w)
+    assert w.status.radios.pending is .Some(req) && req.op == .TailStart
+}

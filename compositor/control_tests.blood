@@ -153,6 +153,7 @@ test "status menus fit narrow and wide displays and render masked password field
                     w.status.clock = "20:12"
                     w.status.radios.wifi = demo_wifi()
                     w.status.radios.blue = demo_blue()
+                    w.status.radios.tail = tail_status("local\t100.64.0.2\tdesktop.test.ts.net\nonline\t100.64.0.1\ttower.test.ts.net\noffline\t100.64.0.3\tlaptop.test.ts.net\nunknown\t100.64.0.4\tstudio.test.ts.net\n")
                     w.status.battery = .Some(Battery { percent: 81, charging: false, minutes: 94, capacity: 91,
                         cycles: .Some(185), milliwatts: 7200 })
                     w.home = true
@@ -160,7 +161,7 @@ test "status menus fit narrow and wide displays and render masked password field
                     let wall = canvas(w)
                     wallpaper(mut wall)
                     let frame = canvas(w)
-                    for kind in [Control.Wifi, Control.Bluetooth, Control.Battery, Control.Wifi] {
+                    for kind in [Control.Wifi, Control.Bluetooth, Control.Tailnet, Control.Battery, Control.Wifi] {
                         let secured = w.launcher.control == .Battery
                         show_controls(mut w, kind)
                         if secured {
@@ -283,7 +284,7 @@ test "status controls handle pointer, launcher, Esc, confirmed actions and priva
     assert w.launcher.control == .Battery && control_detail(w).contains("1h 34m")
     click_at(mut w, battery.x+1, 9)
     assert !w.launcher.open && w.way.shown && w.client.take_input().is_empty()
-    for name in ["wifi", "bluetooth", "battery"] {
+    for name in ["wifi", "bluetooth", "battery", "tailnet"] {
         toggle_launcher(mut w)
         desktop_paste(mut w, name)
         handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)

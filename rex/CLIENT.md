@@ -99,9 +99,9 @@ Saved hosts support absolute Unix socket paths, `unix:///path`, `ssh://[user@]ho
 
 The [blood-wireguard client](https://github.com/zaneenders/blood-wireguard/blob/main/TAILNET.md) can provide Linux routes for Rex. Use its `btail` login, peers and up commands in an isolated test VM with a disposable identity and no other tailnet daemon. Keep the tunnel running separately. The desktop and Rex need no tunnel keys or network administration privileges.
 
-Check `ip route get PEER_IP` for the tunnel interface before selecting a saved host. `btail` lacks MagicDNS. Use an HTTPS name that resolves to the peer IP through local DNS or a hosts entry and matches the trusted certificate. A literal IP requires a certificate covering that IP. For a peer running ordinary OpenSSH, a saved `ssh://user@PEER_IP` endpoint also works with a verified host key and non-interactive login.
+Check `ip route get PEER_IP` for the tunnel interface before selecting a saved host. The [Blood OS service](../tailnet/GUIDE.md) enables MagicDNS. For HTTPS use the full peer name matching the trusted certificate. A literal IP requires a certificate covering that IP. For a peer running ordinary OpenSSH, a saved `ssh://user@PEER_IP` endpoint also works with a verified host key and non-interactive login.
 
-The [isolated Rex integration test](tests/loopback.md#rex-over-a-blood-tailnet) uses local control and a stock Tailscale peer. A separate [hosted tunnel test](https://github.com/zaneenders/blood-wireguard/blob/main/TAILNET.md) verified browser enrollment and IP traffic. Rex sessions across physical machines on a hosted tailnet remain unverified.
+The [isolated Rex integration test](tests/loopback.md#rex-over-a-blood-tailnet) uses local control and a stock Tailscale peer. Separate hosted tests exercised HTTPS session discovery and interactive commands against a remote Linux Rex server.
 
 ## Copy, paste and files
 
