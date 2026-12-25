@@ -139,6 +139,10 @@ test "saved host preview requires a deliberate connect and returns to the origin
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
         std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live } {
         saved_host_probe("unix", "")?
+        if std.sys.Env.var("BLOOD_TAILNET_PEER_PID") is .Some(pid) {
+            saved_host_probe("tailnet", pid)?
+            std.sys.write_text("/run/rex-tailnet.ok", "verified")?
+        }
         // The optional loopback driver owns an isolated trust root and sshd.
         // Ordinary tests never open a TCP listener or need credentials.
         if std.sys.Env.var("BLOOD_REX_LOOPBACK") is .Some(root) {
@@ -212,7 +216,22 @@ priv fn saved_host_probe(protocol: str, root: str)
         let home = dir.path()
         let socket = "$home/home.sock"
         let peer = "$home/peer/peer.sock"
-        let address = if protocol == "unix" { "unix://$peer" } else {
+        // The blood-wireguard fixture owns both network namespaces and a
+        // private /run. Only its Blood node may use the stock peer's relay.
+        let relay: Option<std.sys.IoChild> = if protocol == "tailnet" {
+            let pid = std.num.parse_u64(root) ?? fail std.sys.io(.Invalid, "peer PID")
+            let pem = std.sys.Fs.read("/run/ca.crt")?
+            std.sys.TlsRoots.Test.set_pem(pem.view_of())
+            let command = std.sys.argv_command(["nsenter", "-t", "$pid", "-n", "socat",
+                "OPENSSL-LISTEN:7297,bind=100.64.0.1,range=100.64.0.2/32,reuseaddr,fork,cert=/run/derp.crt,key=/run/derp.key,verify=0",
+                "UNIX-CONNECT:$peer"])
+            Option.Some(std.sys.spawn_io(command, std.sys.SpawnOptions {
+                stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+            })?)
+        } else { .None }
+        defer close_tunnel(move relay)
+        let address = if protocol == "tailnet" { "https://100.64.0.1:7297" }
+        else if protocol == "unix" { "unix://$peer" } else {
             let raw = std.sys.Fs.read_text("$root/$protocol.port")?
             let port = std.num.parse_u64(raw.trim()) ?? 0
             assert port > 1024 && port <= 65535
@@ -289,9 +308,9 @@ priv fn saved_host_probe(protocol: str, root: str)
         assert client.state.remote.address == address
         assert client.state.local_images is .None && client.state.sidebar.live_host == "peer"
         for entry in client.state.sidebar.entries { assert !(entry.kind is .Host) }
-        if protocol == "tls" {
+        if protocol == "tls" || protocol == "tailnet" {
             assert !link.links[0].control.socket.secure.is_empty() && !link.links[0].streams[0].socket.secure.is_empty()
-            // Keep the verified loopback address and CA but ask for a name
+            // Keep the verified address and CA but ask for a name
             // outside the leaf certificate. There must be no cleartext retry.
             let wrong = link.links[0].control.path.clone()
             wrong.server_name = "mismatch.invalid"

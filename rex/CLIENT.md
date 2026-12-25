@@ -95,6 +95,14 @@ A failed switch retains the old attachment. If a return to the local session fai
 
 Saved hosts support absolute Unix socket paths, `unix:///path`, `ssh://[user@]host[:port][/path]` and HTTPS. SSH uses the installed Rex helper in non-interactive mode, so authentication and host verification must already work. Bare names try HTTPS on ports 443 and 7297. Tailscale names need working DNS, access and trusted certificates. Only an explicit `http://` address permits unencrypted network transport. Blood's bundled TLS library is experimental. See the [local transport checks](tests/loopback.md) for tested configurations.
 
+### Experimental Blood WireGuard tunnel
+
+The [blood-wireguard client](https://github.com/zaneenders/blood-wireguard/blob/main/TAILNET.md) can provide Linux routes for Rex. Use its `btail` login, peers and up commands in an isolated test VM with a disposable identity and no other tailnet daemon. Keep the tunnel running separately. The desktop and Rex need no tunnel keys or network administration privileges.
+
+Check `ip route get PEER_IP` for the tunnel interface before selecting a saved host. `btail` lacks MagicDNS. Use an HTTPS name that resolves to the peer IP through local DNS or a hosts entry and matches the trusted certificate. A literal IP requires a certificate covering that IP. For a peer running ordinary OpenSSH, a saved `ssh://user@PEER_IP` endpoint also works with a verified host key and non-interactive login.
+
+The [isolated integration test](tests/loopback.md#rex-over-a-blood-tailnet) uses local control and a stock Tailscale peer. Hosted enrollment, real tailnet policy and production deployment remain unverified.
+
 ## Copy, paste and files
 
 Drag to select and copy visible text. Hold Shift while dragging when the application tracks mouse events. **Super+C** copies the selection again. **Ctrl+click** copies an OSC 8 hyperlink target. **Super+V** or **Paste Copied Text** pastes into the focused terminal. Blood OS shares the [desktop clipboard](../GUIDE.md#clipboard-and-neovim) across attachments and spaces. The separate `blood-rex` client keeps an attachment-local clipboard. Selections containing hidden text are refused. Both incoming text and the Rex clipboard require bracketed paste mode for multiline input. Control sequences are refused. The limit is 4 MiB including paste delimiters.

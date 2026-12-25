@@ -17,3 +17,21 @@ The TLS case uses a TLS 1.3 proxy in front of the peer socket. Blood receives it
 The SSH case uses Rex's installed helper, OpenSSH and an unprivileged `sshd`. Some unprivileged SSH servers deny direct Unix socket forwarding. The test's SSH wrapper changes only the destination in the helper's forwarding argument to a loopback relay that connects to the peer socket. Both relays check the connecting user's ID.
 
 These checks leave native SSH server support for direct Unix forwarding, Tailscale policy, public certificates and external network conditions to deployment testing. The default `blood test rex/app/remote_tests.blood` exercises the Unix case without starting any TCP service.
+
+## Rex over a Blood tailnet
+
+Use Blood 0.0.21 and a sibling [blood-wireguard checkout](https://github.com/zaneenders/blood-wireguard/blob/main/PLAN.md#integration-tests). Follow its Linux tailnet prerequisites and build `.blood/interop`, `.blood/btail`, `.blood/tailcheck` and `.blood/ref/testcontrol` there. Run the following from Blood OS as your normal user with Rex on PATH.
+
+```sh
+export WG="$PWD/../blood-wireguard"
+unshare -Urnmpf --mount-proc sh -ec '
+    mount -t tmpfs tmpfs /run
+    "$WG/.blood/interop" --tailnet-probe "$WG/.blood/ref/testcontrol" \
+        "$WG/.blood/btail" "$WG/.blood/tailcheck" \
+        env SSL_CERT_FILE=/run/ca.crt NO_PROXY=* no_proxy=* BLOOD_NO_VERDICT_CACHE=1 \
+        blood test --release rex/app/remote_tests.blood -k "saved host preview" --timeout 180 --show-output
+    test -s /run/rex-tailnet.ok
+'
+```
+
+The harness starts a private control server, a Blood node and a stock Tailscale node. The test starts a TLS relay on the stock node at `100.64.0.1:7297` that accepts only the Blood node at `100.64.0.2`. The relay forwards to a temporary Rex Unix socket. Both Rex clients use the fixture CA. Expect a certificate alert from the deliberate hostname mismatch and disconnect messages during reconnect testing. The final marker confirms the tailnet case ran even if Blood had a cached Unix verdict.
