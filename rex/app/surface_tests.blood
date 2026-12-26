@@ -92,9 +92,11 @@ test "desktop Mac shortcuts search, toggle activity and split without detaching"
     assert c.state.active == 1
     c.key(terminal.KEY_TAB, terminal.MOD_SHIFT | terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
     assert c.state.active == 0 && c.take_input().is_empty()
-    for mods in [terminal.MOD_SUPER, terminal.MOD_ALT | terminal.MOD_SUPER] {
+    for (mods, action) in [(terminal.MOD_SUPER, "pane.close"),
+        (terminal.MOD_SHIFT | terminal.MOD_SUPER, "client.tab.close"),
+        (terminal.MOD_ALT | terminal.MOD_SUPER, "client.tab.close")] {
         c.key('w', mods, terminal.KEY_PRESS, .None)
-        assert c.state.panes.confirm == "client.tab.close" && !pane_pending(c.state)
+        assert c.state.panes.confirm == action && !pane_pending(c.state)
         c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
         assert c.state.panes.confirm.is_empty() && c.state.views.len() == 2
     }

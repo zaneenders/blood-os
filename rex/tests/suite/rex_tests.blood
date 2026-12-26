@@ -259,7 +259,7 @@ test "split, focus, window close, last pane undo and detach route a single read 
     }
 }
 
-test "opening a tab, typing and detaching in one read preserves the new shell and input" {
+test "opening a tab, typing and quitting with Command Q preserves both shells and input" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
         with_home(|home: str| {
             with_server(home, |socket: str| {
@@ -269,7 +269,7 @@ test "opening a tab, typing and detaching in one read preserves the new shell an
                 d.expect("REX_READY>")?
                 d.send(b"this_tab=first\r")?
                 d.expect("REX_READY>")?
-                d.send(b"\x1b[50;9uqueued-text\x1d")?
+                d.send(b"\x1b[50;9uqueued-text\x1b[113;9u")?
                 d.finish(.Exited(0))?
                 let resumed = start(home, ["-s", "batch"], opts)?
                 defer stop(move resumed)

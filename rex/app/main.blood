@@ -14,7 +14,8 @@ Start a fresh terminal session in your home directory on the local Rex server.
 Pass a directory for new shells, or . to use the current directory.
 Use --list to see existing sessions and -s LABEL or --session ID to resume one.
 Use --new -s LABEL to name a new session.
-Ctrl+] or Command+D detaches. --standalone opens a local shell.
+Command+Q, Ctrl+] or Command+D quits the client and leaves server sessions running.
+--standalone opens a local shell.
 New local terminals prefer ~/.local/bin/bsh when installed.
 Set BLOOD_REX_SHELL to an absolute shell path for new terminals.
 

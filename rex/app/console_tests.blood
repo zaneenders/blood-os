@@ -38,6 +38,32 @@ test "native detach preserves earlier keys and ignores the rest of the read" {
     }
 }
 
+test "physical Command+Q detaches the whole Rex client even during a pane prompt" {
+    provide { vtinput.Native, std.os.Libc } {
+        provide { KeyboardDriver } {
+            let k = test_console()
+            k.layout[16] = 'q'
+            k.layout[17] = 'w'
+            let w = action_workspace()
+            console.input(mut k, mut w, b"\x7d\x11\x91")
+            assert !w.done && w.panes.confirm == "pane.close"
+            console.input(mut k, mut w, b"\x10\x90\xfd\x30\xb0")
+            assert w.done && w.detach_requested && !pane_pending(w) && w.views[0].tx.is_empty()
+        }
+    }
+}
+
+test "quit requires a fresh Command or Meta press and leaves plain Q and Ctrl+Q to the shell" {
+    let w = action_workspace()
+    handle_key(mut w, 'q', 0, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'q', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+    handle_key(mut w, 'q', terminal.MOD_SUPER, terminal.KEY_REPEAT, .None)
+    handle_key(mut w, 'q', terminal.MOD_SUPER, terminal.KEY_RELEASE, .None)
+    assert !w.done && !w.detach_requested && (w.views[0].tx.to_str() ?? "") == "q\x11"
+    handle_key(mut w, 'Q', KEYBOARD_META, terminal.KEY_PRESS, .None)
+    assert w.done && w.detach_requested && (w.views[0].tx.to_str() ?? "") == "q\x11"
+}
+
 test "physical Command+0 toggles once in a Kitty application, leaving plain zero intact" {
     let k = test_console()
     let w = pair()

@@ -53,8 +53,8 @@ priv fn launch_items(w: Workspace, settings: bool, query: str) -> Vec<LaunchItem
             all.push(LaunchItem { action: .Tool(.SplitRight), name: "Split pane right", detail: "⌘E", terms: "terminal" })
             all.push(LaunchItem { action: .Tool(.SplitDown), name: "Split pane below", detail: "⌘Shift E", terms: "terminal down" })
             all.push(LaunchItem { action: .Tool(.Palette), name: "Rex commands", detail: "⌘P", terms: "palette" })
-            all.push(LaunchItem { action: .Tool(.ClosePane), name: "Close pane", detail: "⌃⌘W" })
-            all.push(LaunchItem { action: .Tool(.CloseTab), name: "Close tab", detail: "⌘W", terms: "window" })
+            all.push(LaunchItem { action: .Tool(.ClosePane), name: "Close pane", detail: "⌘W" })
+            all.push(LaunchItem { action: .Tool(.CloseTab), name: "Close tab", detail: "⇧⌘W", terms: "window" })
             all.push(LaunchItem { action: .Tool(.CloseSession), name: "Close session", detail: "All tabs" })
         }
         all.push(LaunchItem { action: .Desktop, name: "Show desktop", detail: "⌘Shift Space" })

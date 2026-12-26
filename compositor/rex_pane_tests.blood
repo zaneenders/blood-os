@@ -1,5 +1,49 @@
 namespace desktop
 
+test "Command W removes one split and Command Q detaches with surviving panes intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            provide { KeyboardDriver } {
+                let dir = std.test.TempDir.new_in("/tmp", "rex-close-keys")?
+                defer std.test.TempDir.close_quiet(move dir)
+                let home = dir.path()
+                let socket = "$home/rex.sock"
+                let server = private_server(home, socket)?
+                defer stop_server(move server)
+                let w = sample()
+                let t = blood_rex.Transport.new(socket, home)
+                defer blood_rex.Transport.close(move t)
+                t.attach(mut w.client, "splits", .Create)?
+                expect(mut w, mut t, "blood-os >")?
+                let session = w.client.session()
+                let keys = console.Keys {}
+                keys.layout[16] = 'q'
+                keys.layout[17] = 'w'
+                keys.layout[32] = 'd'
+                // One tab with two terminals. Holding W must not close its sibling.
+                desktop_console_input(mut keys, mut w, b"\x7d\x20\xa0\xfd")
+                expect(mut w, mut t, "blood-os >")?
+                assert w.client.can_float_pane() && w.client.tab(2).is_none()
+                desktop_console_input(mut keys, mut w, b"\x7d\x11\x11\x91\xfd")
+                expect(mut w, mut t, "blood-os >")?
+                assert !w.home && !w.client.pane_modal() && !w.client.can_float_pane()
+                assert w.client.session() == session && w.client.tab(1).is_some()
+                // Quit with a split still open. Both panes must be there on reattach.
+                desktop_console_input(mut keys, mut w, b"\x7d\x20\xa0\xfd")
+                expect(mut w, mut t, "blood-os >")?
+                assert w.client.can_float_pane()
+                desktop_console_input(mut keys, mut w, b"\x7d\x10\x90\xfd")
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                assert w.home && !w.done && !t.active() && !w.picker.open && t.sessions()?.len() == 1
+                t.attach(mut w.client, session, .Open)?
+                expect(mut w, mut t, "blood-os >")?
+                assert w.client.session() == session && w.client.can_float_pane()
+            }
+        }
+    }
+}
+
 test "desktop title buttons split, zoom and open the palette without sending actions to the terminal" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {

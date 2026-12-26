@@ -62,8 +62,13 @@ priv fn replay_deferred(mut w: Workspace, move q: DeferredInput) {
     replay_input(mut w, q.events)
 }
 
+priv fn quit_shortcut(code: u32, mods: u8) -> bool {
+    (mods == terminal.MOD_SUPER || mods == KEYBOARD_META) && (code == 'q' || code == 'Q')
+}
+
 priv fn owns_shortcut(w: Workspace, code: u32, mods: u8, origin: KeyOrigin = KeyOrigin {}) -> bool {
-    w.rex && (console.sidebar_shortcut(code, mods) || pane_binding(code, mods) || action_shortcut(w, code, mods, origin))
+    w.rex && (quit_shortcut(code, mods) || console.sidebar_shortcut(code, mods) ||
+        pane_binding(code, mods) || action_shortcut(w, code, mods, origin))
 }
 
 priv fn selecting_session(panel: Sidebar) -> bool {
@@ -132,6 +137,14 @@ priv fn replay_input(mut w: Workspace, events: Vec<PendingInput>) {
 }
 
 priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin = KeyOrigin {}) {
+    // Quitting the client is independent of pane prompts and remote focus.
+    if w.rex && quit_shortcut(code, mods) {
+        if kind == terminal.KEY_PRESS {
+            w.detach_requested = true
+            w.done = true
+        }
+        return
+    }
     if kind == terminal.KEY_RELEASE { key_up(mut w, code, mods, shifted, origin); return }
     if w.sidebar.drag.is_some() {
         cancel_rail_drag(mut w)

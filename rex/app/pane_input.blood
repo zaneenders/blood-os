@@ -227,7 +227,7 @@ priv fn local_commands(mut items: Vec<RexCommand>, embedded: bool) {
     items.push(RexCommand { id: "layer.lower", title: "Lower Floating Layer" })
     items.push(RexCommand { id: "layer.minimize", title: "Minimize Floating Layer" })
     items.push(RexCommand { id: "layer.restore", title: "Restore Minimized Layer" })
-    items.push(RexCommand { id: "pane.close", title: "Close Pane", shortcut: if embedded { "Ctrl+Super+W" } else { "Super+W" } })
+    items.push(RexCommand { id: "pane.close", title: "Close Pane", shortcut: "Super+W" })
     items.push(RexCommand { id: "client.tab.close", title: "Close Tab", keywords: "close window", shortcut: "Super+Shift+W" })
     items.push(RexCommand { id: "client.undo_close", title: "Undo Close", shortcut: "Super+Shift+T" })
     for (dir, name) in [("left", "Left"), ("right", "Right"), ("up", "Up"), ("down", "Down")] {

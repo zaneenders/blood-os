@@ -114,7 +114,9 @@ If Ladybird appears inside a terminal, the installed wrapper may have selected t
 
 From a foreground Linux text console, run `bin/blood-os` as your login user. Graphical sign-in opens the desktop. Press **Enter** to open Rex with the sidebar visible. Rex resumes the newest listed session with a terminal. If none is running, click **New Session** or press **Super+N**. On Apple keyboards, **Command** is **Super**.
 
-Press **Command+W** to close the active tab. Rex asks for confirmation on the last tab. To close the window and leave your sessions running, click the red button at the upper left or press **Alt+F4**. Press **Enter** on the desktop to resume it. **Command+Q** detaches the client.
+Press **Command+W** to close the focused Rex pane. Other panes in the tab stay open. **Command+Shift+W** closes the whole tab. Rex asks before closing the final pane of the last tab.
+
+**Command+Q** quits the entire Rex client and leaves its server sessions running. Click the red button or press **Alt+F4** to hide the window while keeping the client attached. Press **Enter** on the desktop to resume Rex.
 
 **Command+/** toggles the right sidebar. **Local** and each saved host contain sessions. Each muted session name sits above its tabs. Click a host or session name to fold or unfold it. Click a tab with a terminal or app icon to focus it. The highlighted tab receives your typing. You can switch directly between tabs on different hosts while keeping the same sidebar open.
 
@@ -148,7 +150,7 @@ If **Waiting for shared Rex** appears when opening Rex, the desktop is waiting f
 | Float the focused split | With the sidebar open, click the overlapping windows between Split and Zoom | **Super+P**, search for **Float Current Pane** |
 | Zoom or restore | Click the diagonal arrows | **Super+Shift+Enter** or **Super+Z** |
 | Find a command | Click **⌘** at the top of the sidebar | **Super+P** |
-| Close a pane or tab | Hover over a terminal and click **×** to close that pane. The **×** on a numbered tab closes all its panes | **Ctrl+Super+W** closes a pane. **Super+W**, **Super+Alt+W** or **Super+Shift+W** closes a tab. When prompted, **Enter** confirms and **Esc** cancels |
+| Close a pane or tab | Hover over a terminal and click **×** to close that pane. The **×** on a numbered tab closes all its panes | **Super+W** or **Ctrl+Super+W** closes a pane. **Super+Shift+W** or **Super+Alt+W** closes a tab. When prompted, **Enter** confirms and **Esc** cancels |
 | Close a session | Hover over the session name, click **×** and confirm | **Command+Space**, choose **Close session**, then **Enter** to confirm or **Esc** to cancel |
 
 Closing a session closes every tab and disconnects peers. Use **Ctrl+]** to detach and leave the session running.

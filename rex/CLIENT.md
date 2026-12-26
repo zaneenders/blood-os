@@ -38,14 +38,18 @@ One numbered tab is one Rex window. A window can contain nested splits and float
 | Super+Alt+[ or Super+Alt+] | Cycle through panes in layout order |
 | Super+Shift+arrow | Move the divider |
 | Super+Z | Zoom the focused pane or restore the layout |
-| Super+W or Super+Shift+W | Close the pane or its window after Enter. Esc cancels |
+| Super+W | Close the focused pane |
+| Super+Shift+W | Close the tab and all its panes |
+| Super+Q | Quit the client and leave server sessions running |
 | Super+Shift+T | Undo a confirmed close within 30 seconds |
 | Shift+Page Up/Down | Scroll the focused terminal |
 | Esc | Return to live output or go back in the sidebar |
 
+The text client asks before closing a pane or tab. Press **Enter** to confirm or **Esc** to cancel. On the desktop, Rex asks before closing the final pane of the last tab.
+
 Command is Super on Apple keyboards. A terminal emulator may reserve some shortcuts. Both the graphical desktop and the foreground Linux text console can read physical keys. Use `--tty-keys` to keep the kernel keymap. The [optional text console keymap](linux/super.map) emits Kitty key sequences. Check its syntax with `loadkeys -b rex/linux/super.map >/dev/null` without installing it.
 
-The Blood OS desktop also accepts **Command+K** to search sessions, **Command+Option+F** to edit the current filter and **Command+.** to toggle activity. **Command+D** and **Command+Shift+D** split right and down. **Command+Shift+Enter** zooms or restores. Switch tabs with **Ctrl+Tab** and **Ctrl+Shift+Tab** or **Command+Shift+]** and **Command+Shift+[**. **Command+Option+W** asks to close the tab.
+The Blood OS desktop also accepts **Command+K** to search sessions, **Command+Option+F** to edit the current filter and **Command+.** to toggle activity. **Command+D** and **Command+Shift+D** split right and down. **Command+Shift+Enter** zooms or restores. Switch tabs with **Ctrl+Tab** and **Ctrl+Shift+Tab** or **Command+Shift+]** and **Command+Shift+[**. **Command+Option+W** also closes the tab.
 
 In Blood OS, click a program in the [desktop sidebar](../GUIDE.md#run) to focus its terminal. The eye button groups terminals by activity. Click a session name to fold or unfold its tabs. Hover over it and click the circled **+** to add a tab to that session. Hover over **Local** and click the stacked windows to start a local session even when a saved host is active. Pause over a clipped title to read it. The **×** on an unfocused, unsplit shell tab closes it in one click when Rex verifies the original shell is in the foreground with no reported program status. Other closes ask for confirmation. Right-click a session and choose **Close Session** to close all its tabs. The **+** menu at the top adds a block. The filter icon at the bottom left opens search. The stacked windows with a **+** at the bottom right start a session.
 
