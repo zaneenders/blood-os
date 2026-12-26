@@ -17,6 +17,10 @@ priv struct Editor {
     priv palette: Vec<str> = [],
     priv suggesting: bool = true,
     priv hint: str = "",
+    priv ranked: Option<Vec<str>> = .None,
+    priv accepted: u64 = 0,
+    priv saved: u64 = 0,
+    priv offered: u64 = 0,
     priv invalid: bool = false,
     priv aliases: Vec<str> = [],
     priv found: Option<u64> = .None,
@@ -104,6 +108,9 @@ priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
     if !e.searching && code == terminal.KEY_TAB && (mods == 0 || mods == terminal.MOD_SHIFT) {
         if mods == 0 && !hint.is_empty() {
             let _ = e.line.insert(hint)
+            e.accepted = bsh_tools.identity(e.line.text())
+            e.saved = 0
+            for _ in hint.chars() { e.saved += 1 }
             return .Continue
         }
         return .Complete
@@ -213,10 +220,11 @@ priv fn frame(mut e: Editor, history: Vec<str>, columns: u64) -> str {
         let text = "${left[label.len()..left.len()]}$right"
         let colored = paint(e.prompt, text, start, end, e.invalid)
         if e.suggesting && head == left && right.is_empty() && e.menu.names.is_empty() && cursor < width {
-            let hint = bsh_tools.suggestion(history, text)
+            let hint = if e.ranked is .Some(lines) { bsh_tools.suggestion(lines, text) } else { bsh_tools.suggestion(history, text) }
             let ghost = ui.tokens.fit(hint, width-cursor, .Right)
             if !ghost.is_empty() && (ghost != "…" || ghost == hint) {
                 colored.push("\x1b[90m$ghost$RESET")
+                e.offered = bsh_tools.identity("$text$hint")
                 e.hint = move hint
             }
         }

@@ -1,6 +1,15 @@
 Lock {
   deps: [
     LockedDep {
+      name: "ane"
+      url: "https://github.com/zaneenders/blood-ane.git"
+      version: "0.1.0"
+      commit: "9fd80b92e1ba8b81821333089c1bbf9b73dba533"
+      hash: "blake3:2df194065792313a55c680eba51c7e44bb1089ba5fc1379a156799e4d7d1b61a"
+      path: "pkg/ane"
+      caps: [.Fs, .Process]
+    }
+    LockedDep {
       name: "ansi"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

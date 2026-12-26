@@ -22,11 +22,12 @@ priv fn control_key(env: std.sys.EnvMap, name: str, fallback: u32) -> u32 {
     fallback
 }
 
-priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt) -> Option<str>
+priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt, move ranked: Option<Vec<str>>) -> Option<str>
     needs { std.sys.Process, std.os.Libc, std.sys.Fs, std.os.TermExitBridge, std.os.TermWaitBridge } fails { std.os.Errno }
 {
     let e = Editor { at: sh.history.len(), color: color_enabled(sh.env), prompt: move prompt }
     e.suggesting = sh.env.get("BSH_SUGGEST") != .Some("off")
+    e.ranked = move ranked
     e.search_key = control_key(sh.env, "BSH_SEARCH_KEY", 'r')
     e.palette_key = control_key(sh.env, "BSH_PALETTE_KEY", 't')
     for (key, _) in sh.aliases { e.aliases.push(key.clone()) }
@@ -50,6 +51,9 @@ priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt) -> O
                         let line = e.line.text().replace("\n", " ")
                         let shown = if e.color { paint(e.prompt, line, 0, line.len(), missing_command(e, sh.env)) } else { "${e.prompt.text}$line" }
                         std.os.write_raw_all(out, "\r\x1b[K$shown\r\n")?
+                        sh.predictor.accepted = e.accepted
+                        sh.predictor.saved = e.saved
+                        sh.predictor.offered = e.offered
                         save_history(mut sh, line)
                         return .Some(move line)
                     },
@@ -139,7 +143,9 @@ priv fn read_line(mut sh: Shell, out: i32) -> Option<str>
 {
     // Show literal escapes for terminal controls embedded in directory names.
     let raw = std.sys.cwd() ?? "?"
+    sh.predictor.directory = bsh_tools.identity(raw)
     let label = prompt_label(sh, raw)
+    let ranked = predictions(mut sh)
     provide { PromptTty } {
         let result = std.os.term_enter(0, out)
         if result != 0 { fail std.os.Errno { code: -result } }
@@ -150,7 +156,7 @@ priv fn read_line(mut sh: Shell, out: i32) -> Option<str>
         if enabled != 0 { fail std.os.Errno { code: enabled } }
         let title = rex_title(sh.env, raw)
         if !title.is_empty() { std.os.write_raw_all(out, title)? }
-        let line = read_prompt(mut sh, out, move label)?
+        let line = read_prompt(mut sh, out, move label, move ranked)?
         let restored = std.os.term_exit_finish_for(out, 1)
         if restored != 0 { fail std.os.Errno { code: restored } }
         move line

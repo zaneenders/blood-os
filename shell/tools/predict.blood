@@ -1,0 +1,128 @@
+namespace bsh_tools
+
+// The journal contains IDs, never a second copy of command arguments.
+// Hashes are identifiers, not protection against dictionary attacks.
+pub fn identity(text: str) -> u64 { std.hash.xxh64(text, 0) }
+
+pub fn eligible(line: str) -> bool {
+    if line.is_empty() || line.starts_with(" ") || line.len() > 512 { return false }
+    let lower = std.text.ascii_lower_str(line)
+    for marker in ["=", "token", "password", "passwd", "secret", "api-key", "api_key", "apikey", "authorization", "bearer ", "private_key", "://", "ghp_", "gho_", "sk-", "sudo -s", " -p ", "export ", "login ", "auth "] {
+        if lower.contains(marker) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct Observation {
+    command: u64, directory: u64, previous: u64, rejected: u64, reward: i32,
+    shown: bool = false, saved: u64 = 0
+}
+
+pub fn encode(o: Observation) -> str {
+    let shown: u64 = if o.shown { 1 } else { 0 }
+    "${o.command} ${o.directory} ${o.previous} ${o.rejected} ${o.reward} $shown ${o.saved}"
+}
+
+pub fn decode(line: str) -> Option<Observation> {
+    let a = line.split(" ")
+    if a.len() != 7 { return .None }
+    let shown = match a[5] { "1" => true, "0" => false, _ => return .None }
+    let saved = std.num.parse_u64(a[6]) ?? return .None
+    if saved > 512 || (!shown && saved != 0) { return .None }
+    let reward = match a[4] { "-1" => -1i32, "1" => 1i32, "2" => 2i32, _ => return .None }
+    .Some(Observation {
+        command: std.num.parse_u64(a[0]) ?? return .None,
+        directory: std.num.parse_u64(a[1]) ?? return .None,
+        previous: std.num.parse_u64(a[2]) ?? return .None,
+        rejected: std.num.parse_u64(a[3]) ?? return .None,
+        reward, shown, saved
+    })
+}
+
+// A sparse context vector activates a directory, previous command and pair.
+// Disjoint ranges keep the three kinds of feature separate.
+pub fn features(dir: u64, prev: u64) -> Vec<u64> {
+    let x: Vec<u64> = [dir%192]
+    if prev != 0 {
+        x.push(192 + prev%192)
+        x.push(384 + ((dir ^ (prev >> 7))%128))
+    }
+    move x
+}
+
+pub struct Model {
+    pub ids: Vec<u64>,
+    pub weights: Vec<f16>,
+}
+
+pub fn fit(history: Vec<str>, events: Vec<Observation>) -> Model {
+    let ids: Vec<u64> = []
+    let rows = Map.new<u64,u64>()
+    for line in history {
+        if ids.len() >= 512 { break }
+        if !eligible(line) { continue }
+        let id = identity(line)
+        rows.insert(id, ids.len())
+        ids.push(id)
+    }
+    let w: Vec<f16> = []
+    for _ in 0..262144 { w.push(0.0) }
+    for o in events {
+        for id in [o.command,o.rejected] {
+            if id == 0 { continue }
+            let row = rows.get(id) ?? continue
+            let delta = if id == o.command { o.reward } else { -1i32 }
+            for col in features(o.directory,o.previous) {
+                let i = row*512+col
+                let v = w[i].to_f32()+delta.to_f32()
+                w[i] = (if v > 8.0 { 8.0 } else if v < -8.0 { -8.0 } else { v }).to_f16()
+            }
+        }
+    }
+    Model { ids: move ids, weights: move w }
+}
+
+@derive(Copy)
+struct Ranked { index: u64, score: i64 }
+
+/// Return least likely first, preserving the editor's reverse prefix scan.
+pub fn ranked(history: Vec<str>, events: Vec<Observation>, dir: u64, prev: u64, bonus: Map<u64,i64>) -> Vec<str> {
+    let scores = Map.new<u64,i64>()
+    for i in 0..events.len() {
+        let o = events[i]
+        let age = (events.len()-1-i)/32
+        // Keep sub-unit weights for older observations across the full journal.
+        let weight = 32i64*32/(age.to_i64()+1)
+        let context = 1i64 + (if dir == o.directory { 2 } else { 0 }) + (if prev != 0 && prev == o.previous { 3 } else { 0 })
+        let s = (scores.get(o.command) ?? 0i64) + weight*context*o.reward.to_i64()
+        scores.insert(o.command, s)
+        if o.rejected != 0 {
+            scores.insert(o.rejected, (scores.get(o.rejected) ?? 0i64)-weight)
+        }
+    }
+    let order: Vec<Ranked> = []
+    for i in 0..history.len() {
+        if !eligible(history[i]) { continue }
+        let id = identity(history[i])
+        let score = (scores.get(id) ?? 0i64) + (bonus.get(id) ?? 0i64)*32
+        if score < 0 { continue }
+        order.push(Ranked { index: i, score: score*1024+i.to_i64() })
+    }
+    order.sort_by_key(|r: Ranked| -> i64 { r.score })
+    let result: Vec<str> = []
+    for r in order { result.push(history[r.index].clone()) }
+    move result
+}
+
+/// A single ASCII insertion, omission, substitution or transposition.
+pub fn typo(a: str, b: str) -> bool {
+    if a.len() < 3 || b.len() < 3 || a == b || !std.text.is_ascii(a) || !std.text.is_ascii(b) { return false }
+    if a.len() > b.len()+1 || b.len() > a.len()+1 { return false }
+    let i = 0u64
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
+    if a.len() < b.len() { return a[i..a.len()] == b[i+1..b.len()] }
+    if b.len() < a.len() { return a[i+1..a.len()] == b[i..b.len()] }
+    if a[i+1..a.len()] == b[i+1..b.len()] { return true }
+    i+1 < a.len() && a.byte(i) == b.byte(i+1) && a.byte(i+1) == b.byte(i) && a[i+2..a.len()] == b[i+2..b.len()]
+}

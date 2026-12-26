@@ -2,6 +2,7 @@ namespace blood_shell
 
 priv const HELP: str = """
 Blood Shell    bsh [-i] | bsh -c 'command' | bsh FILE.blood [args...]
+  bsh --predict-stats    Show local suggestion feedback
   cd [DIR|-]    pwd    export NAME=value    unset NAME    exit [0..255]
   command args | command < input > output 2> errors   (>> appends)
   &&  ||  ;  &    jobs    fg [%ID]    bg [%ID]    z QUERY
@@ -22,6 +23,7 @@ priv struct Shell {
     priv status: u8 = 0,
     priv done: bool = false,
     priv history: Vec<str> = [],
+    priv predictor: Predictor = Predictor {},
     priv visits: Vec<str> = [],
     priv jobs: Jobs = Jobs {},
     priv aliases: Vec<(str, str)> = [],
@@ -213,6 +215,10 @@ priv fn run() -> u8
         set_var(mut sh, "PATH", "$path:$tools")?
     }
     if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
+    if args.len() == 1 && args[0] == "--predict-stats" {
+        std.sys.Stdio.write_out(prediction_stats(sh.env))?
+        return 0
+    }
     if args.len() == 2 && args[0] == "-c" { evaluate(mut sh, args[1]); return sh.status }
     if !args.is_empty() && args[0].ends_with(".blood") {
         return pipeline([Stage { args: blood_args(args) }], sh.env)
@@ -250,6 +256,7 @@ priv fn run() -> u8
         let started = std.perf.now_ns()
         evaluate(mut sh, line)
         sh.seconds = (std.perf.now_ns() - started) / 1_000_000_000
+        learn(mut sh, line)
         if sh.status == 130 || sh.status == 131 { std.sys.Stdio.write_out("\n")? }
     }
     sh.status

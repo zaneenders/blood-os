@@ -4,6 +4,15 @@ Package {
     src: "."
     deps: [
         Dep { name: "bsh_tools" }
+        Dep {
+            name: "ane"
+            source: .Git {
+                url: "https://github.com/zaneenders/blood-ane.git"
+                rev: "9fd80b92e1ba8b81821333089c1bbf9b73dba533"
+                path: "pkg/ane"
+            }
+            caps: [.Fs, .Process]
+        }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

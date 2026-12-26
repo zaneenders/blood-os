@@ -92,7 +92,48 @@ pub fn main() {
 | `BSH_HOST` | auto (SSH), on or off |
 | `BSH_GIT=off` | Skip Git status |
 | `BSH_SUGGEST=off` | Hide inline suggestions. Plain terminals also omit them |
+| `BSH_PREDICT` | `auto` (default, M1 ANE with CPU fallback), `ane` (same as auto), `cpu`, or `off` (original completions) |
+| `BSH_ANE_BIN` | Optional absolute directory of trusted Aurora tools. Overrides automatic discovery. |
 | `BSH_SEARCH_KEY`, `BSH_PALETTE_KEY` | Lowercase Ctrl key letters (defaults r and t), or off |
+
+### Learning from commands
+
+The shell ranks history once per prompt. Successful repetitions, the current
+directory, the previous command and Tab acceptance raise a command's score.
+Failures and choosing another command lower it. Older feedback gradually loses
+weight. Up and Ctrl+R keep their chronological order. Tab menus promote matching
+candidates after computing the common prefix. If ordinary completion finds
+nothing, try Tab on `gti` or `git sttaus`. Press Tab again to preview a correction
+or Esc to dismiss it.
+
+Run `bsh --predict-stats` to see how many submitted lines showed a hint, how
+many kept an accepted hint unchanged, and how many characters Tab filled in.
+The last 10,000 eligible submissions are shared across shells in the private
+`learning` file next to `history`. It contains numeric command and directory
+identifiers, outcomes and feedback. These identifiers can be guessed. The
+ordinary history file still contains plain text. Learning skips common secret
+patterns on a best-effort basis. Start sensitive commands with a space.
+`BSH_HISTORY=off` disables learning as well as disk history. Set
+`BSH_PREDICT=off` to keep ordinary history without learning.
+
+On the base M1, bsh automatically uses [blood-ane](https://github.com/zaneenders/blood-ane)
+when it detects the device and both Aurora tools. It checks `/usr/bin` and then
+`$HOME/.local/lib/blood-ane/bin` for `mil-hwxc` and `omarchy-ane-run`.
+`bsh --predict-stats` reports detection. For a CPU-only session, run
+`env BSH_PREDICT=cpu bsh`.
+
+ANE mode adds a learned 512 × 512 FP16 matrix to CPU ranking. Each row scores
+a history candidate using directory, previous-command and combined features.
+The shell compiles the matrix on the first prompt with feedback and refreshes
+it after 32 more local observations. The Aurora runner launches once per
+scored prompt. No inference runs on individual keystrokes. If the compiler
+or accelerator fails, CPU ranking continues and bsh retries after 32 more
+eligible local commands. The matrix lives in memory. Each new shell rebuilds
+it from shared history and feedback when those records are available.
+The 10,000 observations help rank the 500 distinct commands still in history.
+Repeated uses count separately, and the oldest observation drops out when
+a new one arrives at capacity.
+The extra process and file operations can increase prompt latency.
 
 ### How fast is a prompt calculation?
 

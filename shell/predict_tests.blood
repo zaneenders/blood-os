@@ -1,0 +1,119 @@
+namespace blood_shell
+
+test "learning persists across prompts without duplicating command text or private input" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-learning")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let sh = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME",root.clone())])? }
+        sh.predictor.directory = 42
+        sh.predictor.accepted = bsh_tools.identity("git status")
+        sh.predictor.saved = 5
+        learn(mut sh, "git status")
+        learn(mut sh, " private")
+        learn(mut sh, "echo --password secret")
+        assert sh.predictor.previous == 0
+        let data = std.sys.Fs.read_text("$root/bsh/learning")?
+        assert !data.contains("git") && !data.contains("secret")
+        let .Some(event) = bsh_tools.decode(data.trim()) else { assert false; return }
+        assert event.reward == 2 && event.directory == 42
+        assert prediction_stats(sh.env).contains("Accepted 1 (100%)   Characters completed 5")
+        let st = std.os.stat_bytes("$root/bsh/learning")?
+        assert (std.sys.stat_mode(st) & 0o777) == 0o600
+        let other = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME",root.clone()), ("BSH_PREDICT","ane"), ("BSH_ANE_BIN","relative")])?, history: ["git status","git stash"] }
+        let lines = predictions(mut other) ?? []
+        assert ane_tools(other.env) is .None
+        assert bsh_tools.suggestion(lines,"git sta") == "tus"
+        sh.env = std.sys.EnvMap.from([("XDG_STATE_HOME",root.clone()), ("BSH_HISTORY","off")])?
+        learn(mut sh,"git stash")
+        assert std.sys.Fs.read_text("$root/bsh/learning")? == data
+        assert predictions(mut sh) is .None
+    }
+}
+
+test "Tab promotes real matches and previews corrections only after cycling" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let e = Editor { at: 0, ranked: .Some(["git switch main","git status"]) }
+        let env = std.sys.EnvMap.empty()
+        e.line.set_text("git s")
+        complete(mut e,env,0,false)
+        assert e.menu.names[0] == "status"
+        assert e.line.text() == "git s"
+        e.menu = Menu {}
+        e.line.set_text("git sttaus")
+        complete(mut e,env,0,false)
+        assert e.menu.names == ["status"]
+        assert e.menu.preview.is_empty()
+        complete(mut e,env,0,false)
+        assert e.menu.preview == "status "
+        assert e.line.text() == "git sttaus"
+        commit_menu(mut e)
+        assert e.line.text() == "git status "
+    }
+}
+
+test "a live prompt prefers a repeated command to a newer one and counts Tab" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-rank")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let path = std.sys.Fs.resolve("./bin/bsh")?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp", size: pty.WinSize.new(24, 160),
+            env: .Overlay([("XDG_STATE_HOME",root.clone()), ("BSH_HISTORY","on"), ("BSH_CONFIG","off"),
+                ("BSH_GIT","off"), ("BSH_PREDICT","cpu"), ("BSH_SUGGEST","on"), ("NO_COLOR",""), ("TERM","xterm")]) })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[?2004h")?
+        for word in ["alpha","alpha","beta"] {
+            child.write_all("echo $word\r")?
+            observe(mut child, "$word\r\n\x1b[?2004h")?
+        }
+        child.write_all("echo ")?
+        observe(mut child, "\x1b[90malpha")?
+        child.write_all("\t\r")?
+        observe(mut child, "alpha\r\n\x1b[?2004h")?
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME", root.clone())])?
+        assert prediction_stats(env).contains("Accepted 1 (100%)   Characters completed 5")
+    }
+}
+
+test "ANE discovery defaults to trusted user tools and respects overrides" {
+    provide { std.sys.MemFs } {
+        let node = "/sys/class/accel/accel0/device"
+        let bin = "/home/test/.local/lib/blood-ane/bin"
+        std.sys.Fs.make_dir_all(node)?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text("$node/uevent","OF_COMPATIBLE_0=apple,t8103-ane\n")?
+        let env = std.sys.EnvMap.from([("HOME","/home/test")])?
+        assert ane_tools(env) is .None
+        std.sys.write_text("$bin/mil-hwxc","")?
+        std.sys.write_text("$bin/omarchy-ane-run","")?
+        assert ane_tools(env) == .Some(bin.clone())
+        for mode in ["cpu","off"] {
+            assert ane_tools(std.sys.EnvMap.from([("HOME","/home/test"),("BSH_PREDICT",mode.clone())])?) is .None
+        }
+        assert ane_tools(std.sys.EnvMap.from([("HOME","/home/test"),("BSH_HISTORY","off")])?) is .None
+        std.sys.write_text("$node/uevent","OF_COMPATIBLE_0=other\n")?
+        assert ane_tools(env) is .None
+    }
+}
+
+test "the learning journal rolls over at ten thousand observations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-window")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME",tmp.path())])?
+        let dir = state_dir(env)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let seed = ""
+        for i in 0..10000 { seed.push("$i 2 3 0 1 0 0\n") }
+        let file = dir.open_at_bytes("learning", std.os.O_CREAT | std.os.O_WRONLY | std.os.O_EXCL, 0o600)?
+        let wrote = try std.os.write_all(file,seed)
+        std.os.close(move file)?
+        let _ = wrote?
+        let _ = persist(env,"learning","10000 2 3 0 1 0 0")?
+        let rows = load_records(dir,"learning")?
+        assert rows.len() == 10000
+        assert rows[0] == "1 2 3 0 1 0 0"
+        assert rows[9999] == "10000 2 3 0 1 0 0"
+    }
+}

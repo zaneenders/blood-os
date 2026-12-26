@@ -167,6 +167,10 @@ priv fn complete(mut e: Editor, env: std.sys.EnvMap, status: u8, backward: bool)
     let at_end = caret == text.len()
     if !e.menu.names.is_empty() { cycle(mut e.menu, backward, at_end); return }
     let menu = matches_for(text[0..caret], env, status, e.aliases)
+    if menu.names.is_empty() && at_end && e.ranked is .Some(lines) {
+        e.menu = corrections(text, lines, e.aliases)
+        return
+    }
     if menu.names.is_empty() { return }
     menu.names.sort()
     menu.names.dedup()
@@ -189,11 +193,15 @@ priv fn complete(mut e: Editor, env: std.sys.EnvMap, status: u8, backward: bool)
     let n = start
     while n < first.len() && n < last.len() && first.byte(n) == last.byte(n) { n += 1 }
     n = first.floor_char_boundary(n)
-    if backward { cycle(mut menu, true, at_end) }
+    if backward {
+        if e.ranked is .Some(lines) { promote(mut menu, text[0..caret], lines) }
+        cycle(mut menu, true, at_end)
+    }
     else if n > menu.base || (n == menu.base && menu.replace > 0) {
         let _ = e.line.replace_range(caret-menu.replace, caret, escape_suffix(first[start..n], menu.quote))
         return
     }
+    if !backward && e.ranked is .Some(lines) { promote(mut menu, text[0..caret], lines) }
     e.menu = move menu
 }
 
@@ -221,4 +229,54 @@ priv fn menu_row(menu: Menu, columns: u64, color: bool) -> str {
         row.push("  ")
     }
     row
+}
+
+// Only offer corrections to plain command names and known subcommands.
+// Keep them in the menu until the user deliberately cycles to a choice.
+priv fn corrections(text: str, history: Vec<str>, aliases: Vec<str>) -> Menu {
+    let parts = text.split(" ")
+    if parts.is_empty() || parts.len() > 2 || text.starts_with(" ") { return Menu {} }
+    let base = parts[parts.len()-1]
+    if !simple_word(base) { return Menu {} }
+    let names = if parts.len() == 1 { bsh_tools.builtins() } else { subcommands(parts[0]) }
+    if parts.len() == 1 {
+        for cmd in ["blood","git","rex"] { names.push(cmd.clone()) }
+        for alias in aliases { names.push(alias.clone()) }
+        for line in history { names.push(line.split(" ")[0].clone()) }
+    }
+    let menu = Menu { replace: base.len() }
+    for name in names {
+        if simple_word(name) && bsh_tools.typo(base,name) { menu.names.push(name.clone()) }
+    }
+    menu.names.sort()
+    menu.names.dedup()
+    move menu
+}
+
+priv fn simple_word(s: str) -> bool {
+    if s.len() < 3 || s.len() > 64 || s.starts_with("-") { return false }
+    for c in s.chars() {
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+// Compute the shared prefix before changing alphabetical order. Only
+// promote real candidates, never synthesize arguments from history here.
+priv fn promote(mut menu: Menu, text: str, history: Vec<str>) {
+    if menu.variable || menu.quote != 0 || menu.names.len() > 512 || menu.base > text.len() { return }
+    let offset = text.len()-menu.base
+    if !text.is_char_boundary(offset) { return }
+    let prefix = text[0..offset]
+    let priorities = Map.new<str,u64>()
+    for i in 0..history.len() {
+        let line = history[i]
+        if line.starts_with(prefix) {
+            let rest = line[offset..line.len()].clone()
+            let token = rest.split(" ")[0].clone()
+            priorities.insert(move token, history.len()-i)
+        }
+    }
+    menu.names.sort_by_key(|name: str| -> u64 { priorities.get(name) ?? std.u64.MAX })
 }

@@ -1,0 +1,120 @@
+namespace blood_shell
+
+priv struct Predictor {
+    priv directory: u64 = 0,
+    priv previous: u64 = 0,
+    priv accepted: u64 = 0,
+    priv saved: u64 = 0,
+    priv offered: u64 = 0,
+    priv program: Option<ane.Program> = .None,
+    priv ids: Vec<u64> = [],
+    priv updates: u64 = 0,
+    priv retry_after: u64 = 0,
+}
+
+priv fn learning(env: std.sys.EnvMap) -> bool {
+    env.get("BSH_PREDICT") != .Some("off") && env.get("BSH_HISTORY") != .Some("off")
+}
+
+priv fn learn(mut sh: Shell, line: str) needs { std.os.Libc } {
+    let prev = std.mem.replace(mut sh.predictor.previous, 0)
+    if !learning(sh.env) || !recordable(line) || !bsh_tools.eligible(line) { return }
+    let id = bsh_tools.identity(line)
+    let accepted = sh.predictor.accepted == id
+    let offered = if sh.predictor.accepted != 0 { sh.predictor.accepted } else { sh.predictor.offered }
+    let event = bsh_tools.Observation {
+        command: id, directory: sh.predictor.directory, previous: prev,
+        rejected: if offered == id { 0 } else { offered },
+        shown: offered != 0, saved: if accepted { sh.predictor.saved } else { 0 },
+        reward: if sh.status != 0 { -1 } else if accepted { 2 } else { 1 }
+    }
+    let _ = persist(sh.env, "learning", bsh_tools.encode(event)) ?? return
+    sh.predictor.previous = id
+    sh.predictor.updates += 1
+    if sh.predictor.retry_after > 0 { sh.predictor.retry_after -= 1 }
+}
+
+// Only use an explicit absolute path or known installation directories.
+// Never discover executables through PATH or the directory being completed.
+priv fn ane_tools(env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    if !learning(env) { return .None }
+    let mode = env.get("BSH_PREDICT") ?? "auto"
+    if mode != "auto" && mode != "ane" { return .None }
+    if env.get("BSH_ANE_BIN") is .Some(bin) {
+        if ane.available(bin) { return .Some(bin.clone()) }
+        return .None
+    }
+    if ane.available("/usr/bin") { return .Some("/usr/bin") }
+    let home = env.get("HOME") ?? return .None
+    if !home.starts_with("/") { return .None }
+    let local = "$home/.local/lib/blood-ane/bin"
+    if ane.available(local) { return .Some(move local) }
+    .None
+}
+
+// Optional accelerator pass before entering raw mode. Never launch a child
+// while editing. The per-command journal still updates between model builds.
+priv fn accelerator(mut p: Predictor, bin: str, history: Vec<str>, events: Vec<bsh_tools.Observation>) -> Map<u64,i64>
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed }
+{
+    if p.program is .None || p.updates >= 32 {
+        let model = bsh_tools.fit(history, events)
+        p.program = .Some(ane.compile(model.weights, bin)?)
+        p.ids = move model.ids
+        p.updates = 0
+    }
+    let scores = Map.new<u64,i64>()
+    if p.program is .Some(program) {
+        let x: Vec<f16> = []
+        for _ in 0..ane.WIDTH { x.push(0.0) }
+        for col in bsh_tools.features(p.directory,p.previous) { x[col] = 1.0 }
+        let y = program.infer(x)?
+        for i in 0..p.ids.len() {
+            let v = y[i].to_f32()
+            if v > 0.0 && v <= 24.0 { scores.insert(p.ids[i], v.to_i64()*8) }
+        }
+    }
+    move scores
+}
+
+priv fn predictions(mut sh: Shell) -> Option<Vec<str>> needs { std.os.Libc, std.sys.Process, std.sys.Fs } {
+    if !learning(sh.env) { return .None }
+    let events: Vec<bsh_tools.Observation> = []
+    if (try state_dir(sh.env)) is .Ok(dir) {
+        defer std.os.DirFd.close_quiet(move dir)
+        let rows = load_records(dir, "learning") ?? []
+        for row in rows {
+            if bsh_tools.decode(row) is .Some(event) { events.push(event) }
+        }
+    }
+    let scores = Map.new<u64,i64>()
+    if !events.is_empty() && sh.predictor.retry_after == 0 && ane_tools(sh.env) is .Some(bin) {
+        let accelerated: Option<Map<u64,i64>> = try accelerator(mut sh.predictor,bin,sh.history,events)
+        if accelerated is .Some(result) {
+            scores = move result
+        } else {
+            sh.predictor.program = .None
+            sh.predictor.retry_after = 32
+        }
+    }
+    .Some(bsh_tools.ranked(sh.history, events, sh.predictor.directory, sh.predictor.previous, scores))
+}
+
+priv fn prediction_stats(env: std.sys.EnvMap) -> str needs { std.os.Libc, std.sys.Fs } {
+    if !learning(env) { return "Prediction disabled\n" }
+    let dir = state_dir(env) ?? return "Private state directory unavailable\n"
+    defer std.os.DirFd.close_quiet(move dir)
+    let rows = load_records(dir, "learning") ?? return "Prediction history unavailable\n"
+    let shown = 0u64
+    let accepted = 0u64
+    let chars = 0u64
+    for row in rows {
+        if bsh_tools.decode(row) is .Some(event) {
+            if event.shown { shown += 1 }
+            if event.saved > 0 { accepted += 1; chars += event.saved }
+        }
+    }
+    let rate = if shown > 0 { "${100*accepted/shown}%" } else { "n/a" }
+    let backend = if ane_tools(env) is .Some(_) { "ANE detected (CPU fallback)" } else { "CPU" }
+    "Prediction $backend\nCommands ${rows.len()}   With hint $shown   Accepted $accepted ($rate)   Characters completed $chars\n"
+}

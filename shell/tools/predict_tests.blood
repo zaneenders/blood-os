@@ -1,0 +1,56 @@
+namespace bsh_tools
+
+test "feedback, directory and sequence change the winning suffix" {
+    let h: Vec<str> = ["git status", "git stash"]
+    let a = Observation { command: identity(h[0]), directory: 1, previous: 7, rejected: 0, reward: 1 }
+    let b = Observation { command: identity(h[1]), directory: 2, previous: 8, rejected: 0, reward: 1 }
+    let none = Map.new<u64,i64>()
+    assert suggestion(ranked(h,[a,b],1,0,none),"git sta") == "tus"
+    assert suggestion(ranked(h,[a,b],2,0,none),"git sta") == "sh"
+    assert suggestion(ranked(h,[a,b],2,7,none),"git sta") == "tus"
+    assert suggestion(ranked(h,[a,a,b],0,0,none),"git sta") == "tus"
+    let accept = Observation { command: b.command, directory: 2, previous: 8, rejected: a.command, reward: 2 }
+    assert suggestion(ranked(h,[a,a,accept],0,0,none),"git sta") == "sh"
+    let fail_event = Observation { command: a.command, directory: 1, previous: 0, rejected: 0, reward: -1 }
+    assert ranked(h,[fail_event],1,0,none) == ["git stash"]
+}
+
+test "training lays out context features in the correct ANE rows" {
+    let h: Vec<str> = ["git status", "git stash"]
+    let event = Observation { command: identity(h[1]), directory: 3, previous: 4, rejected: identity(h[0]), reward: 2 }
+    let model = fit(h,[event,event])
+    assert model.weights.len() == 512*512
+    assert model.ids[1] == event.command
+    for col in features(3,4) {
+        assert model.weights[col].to_f32() == -2.0
+        assert model.weights[512+col].to_f32() == 4.0
+    }
+    assert model.weights[512].to_f32() == 0.0
+    assert features(3,0).len() == 1
+}
+
+test "malformed journal entries and sensitive samples are excluded" {
+    for line in ["", "1 2", "1 2 3 4 5", "1 bad 0 0 2 0 0", "1 2 3 0 1 1 999", "1 1 1 1 -1 extra"] {
+        assert decode(line) is .None
+    }
+    for line in [" private", "export VAR=redacted", "cmd --token foo", "curl -H Authorization", "git clone https://example.org"] {
+        assert !eligible(line)
+    }
+}
+
+test "typo correction is bounded to one edit" {
+    assert typo("gti","git") && typo("blod","blood")
+    assert typo("statuus","status") && typo("stztus","status")
+    assert !typo("xx","git") && !typo("git","git") && !typo("stat","switch")
+}
+
+test "oldest observation in a full window still influences ranking" {
+    let h: Vec<str> = ["git status","git stash"]
+    let events: Vec<Observation> = []
+    events.push(Observation { command: identity(h[0]), directory: 1, previous: 0, rejected: 0, reward: 1 })
+    for _ in 1..10000 {
+        events.push(Observation { command: 42, directory: 2, previous: 0, rejected: 0, reward: 1 })
+    }
+    let order = ranked(h,events,1,0,Map.new<u64,i64>())
+    assert suggestion(order,"git sta") == "tus"
+}

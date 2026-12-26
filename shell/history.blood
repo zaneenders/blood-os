@@ -1,6 +1,7 @@
 namespace blood_shell
 
 priv const HISTORY_LIMIT: u64 = 500
+priv const LEARNING_LIMIT: u64 = 10_000
 priv const VISIT_LIMIT: u64 = 256
 priv const RECORD_LIMIT: u64 = 8192
 
@@ -67,13 +68,13 @@ priv fn load_records(dir: std.os.DirFd, name: str) -> Vec<str>
     let invalid = std.os.Errno { code: std.os.EINVAL }
     if (std.sys.stat_mode(st) & 0o170077) != 0o100000 || std.sys.stat_nlink(st) != 1 ||
         std.os.current_euid() != .Some(std.sys.stat_uid(st)) { fail invalid }
-    let limit = if name == "history" { HISTORY_LIMIT } else { VISIT_LIMIT }
+    let limit = if name == "history" { HISTORY_LIMIT } else if name == "learning" { LEARNING_LIMIT } else { VISIT_LIMIT }
     let raw = std.bytes.Bytes.new()
     let block = [0u8; 8192]
     loop {
         let n = file.read(mut block)?
         if n == 0 { break }
-        if raw.len() + n > limit * (RECORD_LIMIT + 1) { fail invalid }
+        if raw.len() + n > limit * (if name == "learning" { 96 } else { RECORD_LIMIT + 1 }) { fail invalid }
         raw.push_bytes(block[0..n])
     }
     let result = Vec.new<str>()
@@ -83,6 +84,8 @@ priv fn load_records(dir: std.os.DirFd, name: str) -> Vec<str>
         if !recordable(line) { continue }
         if name == "history" {
             if !seen.insert(line.clone()) { continue }
+        } else if name == "learning" {
+            if line.len() > 95 || bsh_tools.decode(line) is .None { continue }
         } else if !line.starts_with("/") { continue }
         if result.len() == limit { fail invalid }
         result.push(line.clone())
@@ -106,6 +109,10 @@ priv fn persist(env: std.sys.EnvMap, name: str, record: str) -> Vec<str>
     }
     let rows = load_records(dir, name)?
     if name == "history" { remember(mut rows, record) }
+    else if name == "learning" {
+        if rows.len() >= LEARNING_LIMIT { let _ = rows.try_remove(0) }
+        rows.push(record.clone())
+    }
     else { remember_visit(mut rows, record) }
     let tmp = ".$name.tmp"
     let _ = try dir.unlink_at(tmp, 0)
