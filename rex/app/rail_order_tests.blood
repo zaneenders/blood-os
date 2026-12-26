@@ -157,6 +157,37 @@ test "sidebar drag writes shared tab, session and named group order while split 
     }
 }
 
+// Stop between dispatching the first move and processing its reply. The
+// server can finish that request, but the second cannot have started yet.
+priv fn interrupt_group_move(mut t: Transport, mut c: Client, hide: bool)
+    needs { std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env, pty.PtySys,
+        std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    let deadline = std.perf.now_ns()+6_000_000_000
+    loop {
+        remote_step(mut t, mut c)?
+        let jobs = t.links[0].directory
+        if !jobs.is_empty() && jobs[0].order is .Some(batch) && batch.sent == 1 {
+            assert batch.shifts.len() == 2
+            break
+        }
+        if std.perf.now_ns() >= deadline { fail rex_error("Group move did not start") }
+        t.wait(c, -1, false)
+    }
+    if hide { toggle_sidebar(mut c.state) } else { c.state.sidebar.refresh = true }
+    while !t.links[0].directory.is_empty() && t.links[0].directory[0].order.is_some() {
+        if std.perf.now_ns() >= deadline { fail rex_error("Interrupted group move did not finish") }
+        t.wait(c, -1, false)
+        remote_step(mut t, mut c)?
+    }
+    if hide {
+        assert !c.state.sidebar.open && c.state.sidebar.entries.is_empty()
+        toggle_sidebar(mut c.state)
+    }
+    wait_order(mut t, mut c, "saved group")?
+    assert !c.state.sidebar.refresh
+}
+
 test "sidebar drag reorders cached tabs, sessions and groups at the exact server without following them" {
     provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
         std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
@@ -218,8 +249,13 @@ test "sidebar drag reorders cached tabs, sessions and groups at the exact server
             wait_order(mut t, mut c, "saved session")?
             assert listed_ids(mut owner.links[0].control)? == [review.clone(), work.clone(), docs.clone()]
             drag_between(mut c, .Group, "Work", "Studio")?
-            wait_order(mut t, mut c, "saved group")?
+            interrupt_group_move(mut t, mut c, true)?
             assert listed_ids(mut owner.links[0].control)? == [docs.clone(), review.clone(), work.clone()]
+            assert row_center(c, .Group, "Studio")? < row_center(c, .Group, "Work")?
+            drag_between(mut c, .Group, "Work", "Studio")?
+            interrupt_group_move(mut t, mut c, false)?
+            assert listed_ids(mut owner.links[0].control)? == [review.clone(), work.clone(), docs.clone()]
+            assert row_center(c, .Group, "Work")? < row_center(c, .Group, "Studio")?
             assert c.session() == here && active_block(c.state) == focus && c.state.remote.host.is_empty()
             assert listed_windows(mut t.links[0].control, here)? == [local1.clone(), local2.clone()]
             // Once attached to the other host, reorder the cached home

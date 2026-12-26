@@ -151,7 +151,7 @@ If **Waiting for shared Rex** appears when opening Rex, the desktop is waiting f
 | Zoom or restore | Click the diagonal arrows | **Super+Shift+Enter** or **Super+Z** |
 | Find a command | Click **⌘** at the top of the sidebar | **Super+P** |
 | Close a pane or tab | Hover over a terminal and click **×** to close that pane. The **×** on a numbered tab closes all its panes | **Super+W** or **Ctrl+Super+W** closes a pane. **Super+Shift+W** or **Super+Alt+W** closes a tab. When prompted, **Enter** confirms and **Esc** cancels |
-| Close a session | Hover over the session name, click **×** and confirm | **Command+Space**, choose **Close session**, then **Enter** to confirm or **Esc** to cancel |
+| Close a session | Right-click the session name, choose **Close Session** and confirm | **Command+Space**, choose **Close session**, then **Enter** to confirm or **Esc** to cancel |
 
 Closing a session closes every tab and disconnects peers. Use **Ctrl+]** to detach and leave the session running.
 

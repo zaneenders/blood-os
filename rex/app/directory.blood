@@ -417,6 +417,21 @@ priv fn update_directory(mut panel: Sidebar, mut jobs: Vec<DirectoryJob>, mut c:
     size: vt.GridSize, now: u64) -> bool
     needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
 {
+    // Once a write is sent, finish the batch before servicing a refresh.
+    // A closed sidebar still owns its cached host sections.
+    if !jobs.is_empty() && jobs[0].order is .Some(batch) {
+        if batch.sent == 0 && (!panel.open || panel.refresh || c.hosts_changed) {
+            cancel_query(mut jobs)
+        } else {
+            let .Some(ok) = query_complete(mut jobs[0], now) else { return false }
+            let job = jobs.swap_remove(0) ?? { return false }
+            let reply = if ok { std.json.Value.parse_bytes(job.output.view_of()) ?? .Null } else { std.json.Value.Null }
+            let order = std.mem.replace(mut job.order, .None)
+            abort_directory(move job)
+            if order is .Some(done) { finish_order_job(mut jobs, mut panel, move done, ok, reply, c.session, now) }
+            return panel.open
+        }
+    }
     if !panel.open {
         if !jobs.is_empty() { cancel_query(mut jobs) }
         return false
@@ -491,12 +506,6 @@ priv fn update_directory(mut panel: Sidebar, mut jobs: Vec<DirectoryJob>, mut c:
     }
     let .Some(ok) = query_complete(mut jobs[0], now) else { return changed }
     let job = jobs.swap_remove(0) ?? { return changed }
-    if std.mem.replace(mut job.order, .None) is .Some(batch) {
-        let reply = if ok { std.json.Value.parse_bytes(job.output.view_of()) ?? .Null } else { std.json.Value.Null }
-        abort_directory(move job)
-        finish_order_job(mut jobs, mut panel, move batch, ok, reply, c.session, now)
-        return true
-    }
     if !job.section.is_empty() {
         if local || preview_hosts(panel) { finish_section(mut panel, job, ok, c.session) }
         abort_directory(move job)

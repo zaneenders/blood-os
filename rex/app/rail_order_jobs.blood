@@ -9,13 +9,20 @@ priv struct OrderBatch {
     priv sent: u64 = 0,
 }
 
-priv fn order_endpoint(p: Sidebar, o: RailOrder) -> bool {
-    if !o.cached || !p.open || !p.host.is_empty() || !p.pending_host.is_empty() || o.address.is_empty() { return false }
+priv fn order_cache_current(p: Sidebar, o: RailOrder) -> bool {
+    if !o.cached || o.address.is_empty() { return false }
     if o.host.is_empty() { return !p.live_host.is_empty() && !p.home.hidden && o.address.starts_with("unix:///") }
     let i = section_index(p, o.host) ?? { return false }
     let g = p.expanded[i]
-    if g.hidden || g.failed || g.checking.is_some() || o.host == p.live_id || o.revision != g.revision ||
-        g.endpoint >= g.endpoints.len() || g.endpoints[g.endpoint] != o.address { return false }
+    !g.hidden && !g.failed && g.checking.is_none() && o.host != p.live_id && o.revision == g.revision &&
+        g.endpoint < g.endpoints.len() && g.endpoints[g.endpoint] == o.address
+}
+
+priv fn order_endpoint(p: Sidebar, o: RailOrder) -> bool {
+    if !p.open || !p.host.is_empty() || !p.pending_host.is_empty() || !order_cache_current(p, o) { return false }
+    if o.host.is_empty() { return true }
+    let i = section_index(p, o.host) ?? { return false }
+    let g = p.expanded[i]
     for row in p.entries {
         if row.kind is .Host && row.id == o.host && row.endpoints == g.endpoints { return true }
     }
@@ -26,7 +33,7 @@ priv fn start_order_job(mut jobs: Vec<DirectoryJob>, p: Sidebar, move batch: Ord
     needs { std.sys.Process }
 {
     let o = batch.order
-    if !jobs.is_empty() || !order_endpoint(p, o) { return false }
+    if !jobs.is_empty() || (batch.sent == 0 && !order_endpoint(p, o)) { return false }
     let cmd = std.sys.command("rex")
     cmd.args = ["--autostart=false", "--timeout=2s", "--color=never", "--server=${o.address}", "api", "call"]
     if batch.sent < batch.shifts.len() {
@@ -61,11 +68,17 @@ priv fn apply_order_reply(mut group: HostSection, o: RailOrder, rows: std.json.V
 priv fn finish_order_job(mut jobs: Vec<DirectoryJob>, mut p: Sidebar, move batch: OrderBatch, ok: bool,
     response: std.json.Value, current: str, now: u64) needs { std.sys.Process }
 {
-    if !order_endpoint(p, batch.order) { return }
+    // The validated plan pins every remaining write to the original address.
+    // Only publish results into a cache that still represents that endpoint.
+    if ok && batch.sent > 0 && batch.sent < batch.shifts.len() {
+        if !start_order_job(mut jobs, p, move batch, now) { p.message = "Could not move item" }
+        return
+    }
+    if !order_cache_current(p, batch.order) || (batch.sent == 0 && !order_endpoint(p, batch.order)) { return }
     if !ok {
         p.message = "Could not move item"
         if section_index(p, batch.order.host) is .Some(i) { recheck_section(mut p, i) }
-        build_directory(mut p, current)
+        if p.open { build_directory(mut p, current) }
         return
     }
     // A move may legitimately return no payload. Only list and view
@@ -83,7 +96,7 @@ priv fn finish_order_job(mut jobs: Vec<DirectoryJob>, mut p: Sidebar, move batch
         if steps.is_empty() {
             if o.host.is_empty() { apply_order_reply(mut p.home, o, rows) }
             else if section_index(p, o.host) is .Some(i) { apply_order_reply(mut p.expanded[i], o, rows) }
-            build_directory(mut p, current)
+            if p.open { build_directory(mut p, current) }
             return
         }
         batch.shifts = move steps
