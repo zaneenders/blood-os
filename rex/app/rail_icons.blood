@@ -129,13 +129,15 @@ priv fn plus_badge(mut c: Canvas, x: u64, y: u64, side: u64, ink: u32) {
 // Turn a single chevron through a quarter of a circle. Complete the turn
 // ahead of the sliding rows so the click gets immediate feedback.
 priv fn disclosure_arrow(mut c: Canvas, m: RailMotion, index: u64, folded: bool, cx: u64, cy: u64, ink: u32) {
-    if m.pixels.is_empty() || m.tab || m.index != index || m.step >= 6 {
-        rail_icon(mut c, if folded { .Next } else { .Down }, cx, cy, ink)
+    let side = std.num.min(2*c.cw, c.ch)*4/5
+    if m.pixels.is_empty() || m.tab || m.index != index || m.step >= 8 {
+        rail_icon(mut c, if folded { .Next } else { .Down }, cx, cy, ink, side)
         return
     }
-    let t = disclosure_progress(2*m.step).to_f64()/255.0
+    // Eight 16 ms ticks, ending at the exact angle of the static icon.
+    let phase = m.step.to_f64()/8.0
+    let t = phase*phase*(3.0-2.0*phase)
     let angle = (if folded { 1.0-t } else { t })*1.570796327
-    let side = std.num.min(2*c.cw, c.ch)
     let dx = std.f64.cos(angle)
     let dy = std.f64.sin(angle)
     let path = [0u8; 6]

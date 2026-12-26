@@ -11,10 +11,13 @@ h1{font-size:21px;letter-spacing:-.5px}h1 span,small,p{color:#bcb6cc;font-weight
 button,select,.pick{cursor:pointer;border:1px solid #494557;border-radius:8px;padding:8px 13px;background:#24222e;color:inherit;font:inherit}
 button:hover,.pick:hover{border-color:#c3a5fa}button[aria-pressed=true],#play{color:#231532;background:#d9c3ff}
 main{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin:12px 0}main.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
-figure{margin:0}figcaption{font-weight:600;margin:0 0 8px}
+figure{margin:0;min-width:0}figcaption{font-weight:600;margin:0 0 8px}.pair figcaption{min-height:36px}
+main:not(.pair) figure{width:min(100%,max(540px,(100vh - 290px)*1.6));justify-self:center}
 .stage{aspect-ratio:1.6;overflow:hidden;background:#09080d;border:1px solid #494557;border-radius:9px;display:grid;place-items:center}
-.stage img,.stage video{width:100%;height:100%;object-fit:contain;min-height:0}
-.stage.rail img{transform:scale(2.7);transform-origin:right top}
+.stage img,.stage video{width:100%;height:100%;object-fit:contain;min-height:0;min-width:0}
+.stage.rail{touch-action:none;cursor:grab;user-select:none}
+.stage.rail:active{cursor:grabbing}
+.stage.rail img,.stage.rail video{object-position:right top;transform:scale(2.25);transform-origin:right var(--position,0%);pointer-events:none}
 input[type=range]{flex:1;min-width:110px;accent-color:#ccb0ff}
 #play{min-width:80px}output{font-variant-numeric:tabular-nums}
 @media(max-width:780px){main.pair{grid-template-columns:1fr}}
@@ -35,7 +38,7 @@ input[type=range]{flex:1;min-width:110px;accent-color:#ccb0ff}
 <output id="count"></output>
 <select id="speed" aria-label="Playback speed"><option value="1">1×</option><option value=".5">½×</option><option selected value=".25">¼×</option><option value=".125">⅛×</option></select>
 <button id="zoom" aria-pressed="false">Sidebar detail</button></div>
-<p id="note"></p>
+<p id="note"></p><p id="pan" hidden>Drag either sidebar vertically to line up the rows. Turn off Sidebar detail to use the video controls.</p>
 <footer><small>1440 × 900 · Offscreen renderer · Arrow keys step · Space plays</small>
 <small>Reference files stay in this browser. No upload.</small></footer>
 <script>
@@ -43,13 +46,20 @@ const $=id=>document.getElementById(id);
 const still=(name,label,ms=850)=>({name,label,ms});
 const motion=(action,label,last=20)=>Array.from({length:last+1},(_,i)=>still(
   action==='minimize'&&i===4?'07-minimizing':action+'-'+i,label+' · '+i*16+' ms',i===last?700:16));
+const drag=(id,label)=>[still('drag-'+id+'-0',label+' · Grab',340),
+ ...motion('drag-'+id,label,12).slice(1),still('drag-'+id+'-drop',label+' · Released',600)];
 const scenes={
  'Session header':[still('header','Hover session'),...motion('collapse','Collapse'),...motion('expand','Expand')],
+ 'Hover controls':[still('expand-20','Session controls',400),...motion('hover','Move onto tab',8)],
+ 'Tab changes':[...motion('insert','Add tab'),...motion('close','Close tab')],
+ 'Drag to reorder':[...drag('tab','Move Workspace below the active tab'),...drag('session','Move Tools above Main'),...drag('group','Move Blood OS below Design')],
+ 'Saved host':[still('host-loading','First connection'),still('host-discover','Peer tabs loaded'),...motion('fold','Fold host'),...motion('reopen','Reopen from cache'),still('host-reopen','Refresh complete')],
+ 'Context menus':[still('session-menu','Session actions'),still('02-tab-menu','Tab actions')],
  'Tab rename':[still('01-hover','Hover tab'),still('02-tab-menu','Right-click'),still('03-rename','Enter a draft'),still('04-cleared','Escape · clear'),still('05-dismissed','Escape · dismiss')],
  'Floating pane':[still('06-floating','Floating terminal'),...motion('minimize','Minimize',8),still('08-chip','Chip'),still('09-restored','Click chip · restored')],
  'Window':[still('09-restored','Rex window'),still('10-minimized','Click yellow control'),still('11-window','Click the Rex icon beside the space number')]
 };
-let frames=[], index=0, tick=0, refURL='', video=null, offset=null;
+let frames=[], images=[], index=0, tick=0, refURL='', video=null, offset=null;
 function stop(){
  cancelAnimationFrame(tick); tick=0; $('play').textContent='Play';
  if(video&&offset!==null)video.pause();
@@ -86,15 +96,43 @@ function play(){
 }
 function select(name){
  stop();frames=scenes[name];offset=null;
+ // Frame the entire insertion line beneath the last group in detail view.
+ if(name==='Drag to reorder')$('stage').style.setProperty('--position','9%');
+ else $('stage').style.removeProperty('--position');
  for(const button of $('tabs').children)button.setAttribute('aria-pressed',button.textContent===name);
  $('seek').max=frames.length-1;
- $('note').textContent=(name==='Session header'||name==='Floating pane')?
+ $('note').textContent=frames.length>8?
  'Transitions use 16 ms renderer samples. Pauses between actions are staged. Live frame pacing may differ.':
  'These are action checkpoints with staged holds. No intermediate motion is simulated.';
  $('speed').value=frames.length>8?'.25':'1';
  zoom(false);show(0);
+ $('play').disabled=true;
+ const scene=frames;
+ // Only retain decoded frames for the current scene.
+ const loading=scene.map(f=>{const img=new Image();img.src=f.name+'.png';return img});
+ images=loading;
+ Promise.all(loading.map(img=>img.decode())).then(()=>{
+  if(images===loading)$('play').disabled=false
+ }).catch(()=>{if(images===loading)$('note').textContent='Missing capture. Keep index.html together with all PNGs.'});
 }
-function zoom(on){$('stage').classList.toggle('rail',on);$('zoom').setAttribute('aria-pressed',on)}
+function zoom(on){
+ for(const id of ['stage','reference'])$(id).classList.toggle('rail',on);
+ $('pan').hidden=!on;
+ $('zoom').setAttribute('aria-pressed',on)
+}
+for(const stage of document.querySelectorAll('.stage')){
+ let y=0,start=0;
+ stage.onpointerdown=e=>{
+  if(!stage.classList.contains('rail')||e.button!==0)return;
+  y=e.clientY;start=parseFloat(stage.style.getPropertyValue('--position'))||0;
+  stage.setPointerCapture(e.pointerId)
+ };
+ stage.onpointermove=e=>{
+  if(!stage.hasPointerCapture(e.pointerId))return;
+  const p=start+100*(y-e.clientY)/(1.25*stage.clientHeight);
+  stage.style.setProperty('--position',Math.max(0,Math.min(100,p))+'%')
+ };
+}
 for(const name of Object.keys(scenes)){
  const button=document.createElement('button');button.textContent=name;
  button.onclick=()=>select(name);$('tabs').append(button)
@@ -112,6 +150,7 @@ document.onkeydown=e=>{
 };
 function remove(){
  stop();if(video)video.pause();
+ $('reference').style.removeProperty('--position');
  $('reference').replaceChildren();$('ref').hidden=true;$('grid').classList.remove('pair');
  if(refURL)URL.revokeObjectURL(refURL);
  refURL='';video=null;offset=null;$('file').value=''
@@ -132,10 +171,6 @@ $('file').onchange=e=>{
  el.onerror=()=>{$('note').textContent='Unable to decode the reference. Try a PNG or browser-compatible MP4.'};
  refURL=URL.createObjectURL(f);el.src=refURL;$('reference').append(el)
 };
-select('Session header');
-const images=[...new Set(Object.values(scenes).flat().map(f=>f.name))].map(name=>{
- const img=new Image();img.src=name+'.png';return img
-});
-Promise.all(images.map(img=>img.decode())).then(()=>{$('play').disabled=false})
- .catch(()=>{$('note').textContent='Missing capture. Keep index.html together with all PNGs.'});
+if(location.hash==='#drag'){select('Drag to reorder');zoom(true);$('speed').value='.5'}
+else select('Session header');
 </script></html>

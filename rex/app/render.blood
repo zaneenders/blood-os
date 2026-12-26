@@ -183,8 +183,12 @@ priv fn bar_tab(w: Workspace, slot: u64) -> Option<(bool, bool)> {
         if w.sidebar.marked.contains(id) { return .Some((false, true)) }
         if w.sidebar.muted.contains(id) { return .Some((false, false)) }
     }
-    let unread = for p in w.views { if p.slot == slot && p.unread { break true } } else { false }
-    .Some((false, unread))
+    .Some((false, slot_unread(w.views, slot)))
+}
+
+priv fn slot_unread(views: Vec<View>, slot: u64) -> bool {
+    for p in views { if p.slot == slot && p.unread { return true } }
+    false
 }
 
 priv fn footer_slots(w: Workspace) -> (u64, u64) {

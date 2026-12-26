@@ -24,6 +24,10 @@ pub fn Client.saved_tab_at(c: Client, x: u64, y: u64) -> str {
     if item.kind is .Remote && !item.block.is_empty() { item.remote_session.clone() } else { "" }
 }
 
+pub fn Client.sidebar_pending(c: Client) -> bool {
+    c.state.sidebar.loading || c.state.sidebar.busy
+}
+
 pub fn Client.session_caption(c: Client, id: str) -> str {
     for item in c.state.sidebar.entries {
         if item.kind is .Session && item.id == id { return item.caption.title.clone() }
@@ -343,12 +347,21 @@ test "desktop launch stays empty, creates only on click, resumes idle shells and
         defer close_control(move peer)
         let _ = rpc(mut peer, "session.attach", "{\"session_id\":${quoted(group)}}")?
         let _ = rpc(mut peer, "session.attach", "{\"session_id\":${quoted(session)}}")?
-        let _ = rpc(mut peer, "session.destroy", "{\"session_id\":${quoted(group)}}")?
-        remote_step(mut t, mut client)?
-        assert client.session() == session && !client.done() && !client.pane_modal()
-        let _ = rpc(mut peer, "session.destroy", "{\"session_id\":${quoted(session)}}")?
-        remote_step(mut t, mut client)?
-        assert client.state.panes.empty && !client.done() && !client.pane_modal()
+        for removed in [group.clone(), session.clone()] {
+            let _ = rpc(mut peer, "session.destroy", "{\"session_id\":${quoted(removed)}}")?
+            // The peer's acknowledgement and the client's event travel
+            // over separate sockets. Wait for delivery on the desktop.
+            let deadline = std.perf.now_ns()+2_000_000_000
+            loop {
+                remote_step(mut t, mut client)?
+                assert !client.done() && !client.pane_modal() && !client.state.remote.offline
+                if client.state.panes.empty || client.session() != removed { break }
+                assert std.perf.now_ns() < deadline
+                t.wait(client, -1, false)
+            }
+            if removed == group { assert client.session() == session && !client.state.panes.empty }
+            else { assert client.state.panes.empty }
+        }
         assert client.sidebar_open() && t.sessions()?.is_empty()
     }
 }

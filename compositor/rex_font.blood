@@ -22,10 +22,11 @@ priv fn load_interface_font(mut client: blood_rex.Client) needs { linuxvt.Fonts,
     // One 32-point row contains a 13-point title, 12-point host label or
     // 11-point session heading. Keep the shell font out of the desktop UI.
     // The cache is built before maximizing and is shared across resizes.
-    let size = std.num.max(9u64, client.cell_height()*3/4)
+    let pitch = client.sidebar_pitch()
+    let size = std.num.max(9u64, (pitch*13+16)/32)
     let letters = Vec.with_capacity<blood_rex.Letter>(3*blood_rex.LETTERS)
     let menu = Map.new<u32, blood_rex.Letter>()
-    for height in [size, (size*12+6)/13, (size*11+6)/13] {
+    for height in [size, std.num.max(8u64, (pitch*12+16)/32), std.num.max(8u64, (pitch*11+16)/32)] {
         let heading = !letters.is_empty()
         let .Some(face) = linuxvt.Typeface.interface(height, heading) else { return }
         defer linuxvt.Typeface.close(move face)

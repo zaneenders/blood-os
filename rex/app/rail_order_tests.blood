@@ -1,0 +1,258 @@
+namespace blood_rex
+
+pub fn Client.reorder_guide(c: Client) -> bool {
+    c.state.sidebar.drag is .Some(d) && d.active && d.line.is_some()
+}
+
+pub fn Client.sidebar_windows(c: Client) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for e in c.state.sidebar.entries {
+        if e.kind is .Session && e.id == c.state.session_id && !e.window.is_empty() { ids.push(e.window.clone()) }
+    }
+    move ids
+}
+
+pub fn Client.sidebar_sessions(c: Client) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for e in c.state.sidebar.entries {
+        if e.kind is .Session && !e.continued { ids.push(e.id.clone()) }
+    }
+    move ids
+}
+
+// Locate the actual rendered header or tab. The first live window shares
+// a directory entry with the session, a saved host uses two entries.
+priv fn row_center(c: Client, kind: RailKind, id: str) -> u64 fails { RexError } {
+    let w = c.state
+    let layout = rail_layout(w)
+    for i in sidebar_first(w)..w.sidebar.entries.len() {
+        let e = w.sidebar.entries[i]
+        let row = rail_row(w.sidebar, layout, i)
+        let y = rail_start(w, layout, i)
+        if kind == .Tab && e.window == id { return y+row.header+layout.pitch/2 }
+        if kind == .Session && row.header > 0 && (e.id == id || e.remote_session == id) { return y+row.header/2 }
+        if kind == .Group && e.kind is .Heading && e.group == id { return y+row.height/2 }
+    }
+    fail rex_error("Missing sidebar row $id")
+}
+
+priv fn listed_ids(mut c: RexControl) -> Vec<str>
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let ids = Vec.new<str>()
+    for row in local_sessions(rex_sessions(mut c)?, false) { ids.push(row.id.clone()) }
+    move ids
+}
+
+priv fn listed_windows(mut c: RexControl, sid: str) -> Vec<str>
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    let view = rpc(mut c, "session.view", "{\"session_id\":${quoted(sid)}}")?
+    let ids = Vec.new<str>()
+    for row in rex_layout(view).windows { ids.push(row.id.clone()) }
+    move ids
+}
+
+priv fn wait_order(mut t: Transport, mut c: Client, stage: str = "move")
+    needs { std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Env, pty.PtySys,
+        std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+{
+    let deadline = std.perf.now_ns()+6_000_000_000
+    loop {
+        remote_step(mut t, mut c)?
+        if c.done() || c.state.remote.offline || actions_open(c.state) { fail rex_error("Lost session during drag") }
+        if !c.state.sidebar.message.is_empty() { fail rex_error("$stage - ${c.state.sidebar.message}") }
+        if c.state.sidebar.reorder.is_none() && !c.state.sidebar.saving_order && !c.state.sidebar.discover &&
+            !t.links[0].control.changed && !t.links[0].control.sessions_changed && !c.state.sidebar.loading { break }
+        if std.perf.now_ns() >= deadline { fail rex_error("Order did not settle") }
+        t.wait(c, -1, false)
+    }
+    let now = std.perf.now_ns()
+    advance_disclosure(mut c.state, now)
+    advance_disclosure(mut c.state, now+1_000_000_000)
+}
+
+priv fn drag_between(mut c: Client, kind: RailKind, source: str, target: str) fails { RexError } {
+    let start = row_center(c, kind, source)?
+    let end = row_center(c, kind, target)?
+    drag_rows(mut c, start, end)
+    assert c.state.sidebar.reorder is .Some(o) && o.id == source && o.kind == kind
+    if c.state.sidebar.reorder is .Some(o) && o.cached && !o.host.is_empty() { assert order_endpoint(c.state.sidebar, o) }
+}
+
+test "sidebar drag writes shared tab, session and named group order while split panes stay attached" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        try {
+            let dir = std.test.TempDir.new_in("/tmp", "rail-order")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let home = dir.path()
+            let path = "$home/rex.sock"
+            let server = test_server(home, path)?
+            defer stop_test_server(move server)
+            let t = Transport.new(path, home)
+            defer Transport.close(move t)
+            let other = Transport.new(path, home)
+            defer Transport.close(move other)
+            let c = Client.new(120, 40, 10, 20)
+            let peer = Client.new(120, 40, 10, 20)
+            t.attach(mut c, "Work / Build", .Start)?
+            wait_remote(mut t, mut c, "REX_READY>")?
+            let a = c.session()
+            let first = active_block(c.state)
+            let original = selected_window(c.state)
+            c.title_command(.SplitRight)
+            wait_order(mut t, mut c)?
+            let split = active_block(c.state)
+            assert split != first && selected_window(c.state) == original && c.state.views.len() == 2
+            c.key('t', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            wait_order(mut t, mut c)?
+            let second = selected_window(c.state)
+            let live = active_block(c.state)
+            assert second != original && c.state.views.len() == 3
+            other.attach(mut peer, "Studio / Docs", .Create)?
+            let b = peer.session()
+            other.attach(mut peer, "Work / Test", .Create)?
+            let test_id = peer.session()
+            other.attach(mut peer, "Ops / Logs", .Create)?
+            let logs = peer.session()
+            t.links[0].control.sessions_changed = true
+            wait_order(mut t, mut c)?
+            assert listed_ids(mut other.links[0].control)? == [a.clone(), b.clone(), test_id.clone(), logs.clone()]
+            drag_between(mut c, .Tab, original, second)?
+            wait_order(mut t, mut c)?
+            assert listed_windows(mut t.links[0].control, a)? == [second.clone(), original.clone()]
+            assert c.state.views.len() == 3 && selected_slot(c.state) == 1 && active_block(c.state) == live
+            assert c.state.layout.slots.get_cloned(first) == .Some(2) && c.state.layout.slots.get_cloned(split) == .Some(2)
+            assert c.state.sidebar.entries[2].window == second && c.state.sidebar.entries[3].window == original
+            // The raw server list is interleaved. Moving Build down should
+            // not move the entire Work group below Studio.
+            drag_between(mut c, .Session, a, test_id)?
+            wait_order(mut t, mut c)?
+            assert listed_ids(mut other.links[0].control)? == [test_id.clone(), a.clone(), b.clone(), logs.clone()]
+            assert c.state.sidebar.entries[1].group == "Work" && c.state.sidebar.entries[2].id == test_id
+            drag_between(mut c, .Group, "Work", "Ops")?
+            wait_order(mut t, mut c)?
+            assert listed_ids(mut other.links[0].control)? == [b.clone(), logs.clone(), test_id.clone(), a.clone()]
+            drag_between(mut c, .Group, "Work", "Studio")?
+            wait_order(mut t, mut c)?
+            assert listed_ids(mut other.links[0].control)? == [test_id.clone(), a.clone(), b.clone(), logs.clone()]
+            assert c.session() == a && active_block(c.state) == live && c.state.views.len() == 3
+            // A second client changes the order after release, before
+            // our transport turns. The stale move must not override it.
+            drag_between(mut c, .Group, "Work", "Studio")?
+            move_listed_session(mut other.links[0].control, logs, true)?
+            wait_order(mut t, mut c)?
+            assert listed_ids(mut other.links[0].control)? == [test_id.clone(), a.clone(), logs.clone(), b.clone()]
+            assert c.state.notice.contains("Sidebar changed")
+            assert active_block(c.state) == live && c.take_input().is_empty()
+            other.attach(mut peer, a, .Pick)?
+            wait_order(mut other, mut peer)?
+            assert peer.state.sidebar.entries[3].window == second && peer.state.sidebar.entries[4].window == original
+            assert peer.state.views.len() == 3 && active_block(peer.state) == live
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+            _ => ?,
+        }
+    }
+}
+
+test "sidebar drag reorders cached tabs, sessions and groups at the exact server without following them" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        try {
+            let dir = std.test.TempDir.new_in("/tmp", "saved-order")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let home = dir.path()
+            let path = "$home/rex.sock"
+            let peer = "$home/peer/rex.sock"
+            std.sys.Fs.make_dir_all("$home/peer")?
+            let server = test_server(home, path)?
+            defer stop_test_server(move server)
+            let saved = test_server("$home/peer", peer)?
+            defer stop_test_server(move saved)
+            let t = Transport.new(path, home)
+            defer Transport.close(move t)
+            let owner = Transport.new(peer, "$home/peer")
+            defer Transport.close(move owner)
+            let other = Transport.new(peer, "$home/peer")
+            defer Transport.close(move other)
+            let c = Client.new(120, 42, 10, 20)
+            let live = Client.new(120, 42, 10, 20)
+            let remote = Client.new(120, 42, 10, 20)
+            t.attach(mut c, "Home", .Start)?
+            wait_remote(mut t, mut c, "REX_READY>")?
+            let here = c.session()
+            let block = active_block(c.state)
+            let local1 = selected_window(c.state)
+            c.key('t', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            wait_order(mut t, mut c)?
+            let local2 = selected_window(c.state)
+            let focus = active_block(c.state)
+            assert block != focus
+            owner.attach(mut live, "Work / Code", .Start)?
+            wait_remote(mut owner, mut live, "REX_READY>")?
+            let work = live.session()
+            let first = selected_window(live.state)
+            live.key('t', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            wait_order(mut owner, mut live)?
+            let second = selected_window(live.state)
+            other.attach(mut remote, "Work / Review", .Create)?
+            let review = remote.session()
+            other.attach(mut remote, "Studio / Docs", .Create)?
+            let docs = remote.session()
+            let _ = rpc(mut t.links[0].control, "hosts.put",
+                "{\"host\":{\"label\":\"Laptop\",\"endpoints\":[\"unix://$home/missing\",\"unix://$peer\"]}}")?
+            t.links[0].control.hosts_changed = true
+            remote_step(mut t, mut c)?
+            click_host_row(mut c, "Laptop")?
+            wait_sections(mut t, mut c)?
+            wait_order(mut t, mut c)?
+            assert c.state.sidebar.expanded[0].endpoint == 1
+            drag_between(mut c, .Tab, first, second)?
+            assert c.state.sidebar.reorder is .Some(o) && o.cached && o.address == "unix://$peer"
+            wait_order(mut t, mut c, "saved tab")?
+            assert listed_windows(mut owner.links[0].control, work)? == [second.clone(), first.clone()]
+            assert row_center(c, .Tab, second)? < row_center(c, .Tab, first)?
+            drag_between(mut c, .Session, review, work)?
+            wait_order(mut t, mut c, "saved session")?
+            assert listed_ids(mut owner.links[0].control)? == [review.clone(), work.clone(), docs.clone()]
+            drag_between(mut c, .Group, "Work", "Studio")?
+            wait_order(mut t, mut c, "saved group")?
+            assert listed_ids(mut owner.links[0].control)? == [docs.clone(), review.clone(), work.clone()]
+            assert c.session() == here && active_block(c.state) == focus && c.state.remote.host.is_empty()
+            assert listed_windows(mut t.links[0].control, here)? == [local1.clone(), local2.clone()]
+            // Once attached to the other host, reorder the cached home
+            // window and verify both the local and remote server orders.
+            let y = row_center(c, .Tab, second)?
+            c.mouse(terminal.MOUSE_PRESS, 0, 1040, y, 0)
+            c.mouse(terminal.MOUSE_RELEASE, 0, 1040, y, 0)
+            assert c.state.sidebar.connect
+            wait_remote(mut t, mut c, "REX_READY>")?
+            wait_order(mut t, mut c)?
+            assert c.session() == work && c.state.remote.host == "Laptop"
+            let remote_block = active_block(c.state)
+            drag_between(mut c, .Tab, local2, local1)?
+            wait_order(mut t, mut c, "cached local tab")?
+            assert row_center(c, .Tab, local2)? < row_center(c, .Tab, local1)?
+            assert c.session() == work && active_block(c.state) == remote_block
+            drag_between(mut c, .Tab, second, first)?
+            wait_order(mut t, mut c)?
+            assert listed_windows(mut owner.links[0].control, work)? == [first, second]
+            assert c.session() == work && active_block(c.state) == remote_block
+            let local_check = Transport.new(path, home)
+            defer Transport.close(move local_check)
+            let check = Client.new(120, 42, 10, 20)
+            local_check.attach(mut check, here, .Pick)?
+            assert listed_windows(mut local_check.links[0].control, here)? == [local2, local1]
+            assert active_block(check.state) == focus
+            click_host_row(mut c, block)?
+            assert c.state.remote.returning && c.state.sidebar.target_block == block
+            wait_remote(mut t, mut c, "REX_READY>")?
+            assert c.session() == here && active_block(c.state) == block && c.state.remote.host.is_empty()
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+            _ => ?,
+        }
+    }
+}

@@ -1,0 +1,322 @@
+/// A press on a movable row remains a click until the pointer travels
+/// several pixels. Keep the press separate from activation so dragging
+/// an inactive terminal never focuses it or collapses its parent.
+namespace blood_rex
+
+priv struct RailDrag {
+    priv order: RailOrder,
+    priv label: str,
+    priv x: u64,
+    priv y: u64,
+    priv active: bool = false,
+    priv in_rail: bool = false,
+    priv pointer: u64 = 0,
+    priv line: Option<u64> = .None,
+    priv source: Option<(u64,u64)> = .None,
+    priv scroll_at: u64 = 0,
+    priv above: u64 = 0,
+    priv below: u64 = 0,
+    priv spans: Vec<RailSpan>,
+    priv revision: u64,
+    priv from: u64,
+}
+
+priv struct RailSpan {
+    priv id: str,
+    priv top: u64,
+    priv mid: u64,
+    priv end: u64,
+}
+
+priv fn rail_can_order(w: Workspace) -> bool {
+    let p = w.sidebar
+    w.embedded && p.open && docked(w) && p.host.is_empty() && p.context.operation.is_empty() &&
+        p.reorder.is_none() && !p.saving_order && !p.host_picker && !p.activity_view && p.query.is_empty() &&
+        desktop_list(p, content_rows(w)) && !w.files.busy && !w.actions.waiting &&
+        (action_available(w) || (directory_only(w) && !actions_open(w) && !remote_blocked(w) && !selecting_session(p)))
+}
+
+priv fn rail_source(w: Workspace, col: u64, row: u64, dy: u64) -> Option<RailOrder> {
+    let hit = sidebar_hit(w, col, row, true, dy)
+    let i = hit ?? { return .None }
+    let e = w.sidebar.entries[i]
+    let part = program_part(w, hit, col, row, dy)
+    if e.kind is .Host && part == .Header {
+        return .Some(RailOrder { kind: .Host, id: e.id.clone() })
+    }
+    let cached = e.kind is .Remote || e.home || !e.parent_host.is_empty()
+    let host = if cached { e.parent_host.clone() } else { w.sidebar.live_id.clone() }
+    if e.kind is .Heading && !e.group.is_empty() && (cached || col+11 < w.cols) {
+        return .Some(RailOrder { kind: .Group, id: e.group.clone(), host, cached })
+    }
+    if !(e.kind is .Session || e.kind is .Remote) { return .None }
+    let sid = if cached { e.remote_session.clone() } else { e.id.clone() }
+    if sid.is_empty() { return .None }
+    if part == .Header { return .Some(RailOrder { kind: .Session, id: sid, parent: e.group.clone(), host, cached }) }
+    if part == .Program && !e.window.is_empty() && !e.block.is_empty() {
+        return .Some(RailOrder { kind: .Tab, id: e.window.clone(), parent: sid, host, cached })
+    }
+    .None
+}
+
+// Work in absolute list pixels so partial rows, folds and autoscroll all
+// use the same boundaries. A sibling includes its entire subtree, while
+// its own header midpoint determines which side the pointer is on.
+priv fn rail_spans(p: Sidebar, layout: RailLayout, order: RailOrder) -> Vec<RailSpan> {
+    let spans = Vec.new<RailSpan>()
+    let y = 0u64
+    let here = order.host.is_empty()
+    let group = order.parent.is_empty()
+    for i in 0..p.entries.len() {
+        let e = p.entries[i]
+        let cell = rail_row(p, layout, i)
+        let top = y
+        y += cell.height
+        if e.kind is .Host || machine_heading(e) {
+            here = if e.kind is .Host { order.host == e.id } else { order.host.is_empty() }
+            group = order.parent.is_empty()
+            if order.kind == .Host && e.kind is .Host {
+                spans.push(RailSpan { id: e.id.clone(), top, mid: top+cell.gap+(cell.height-cell.gap)/2, end: y })
+            }
+            continue
+        }
+        if order.kind == .Host {
+            if !spans.is_empty() { spans[spans.len()-1].end = y }
+            continue
+        }
+        if !here { continue }
+        if e.kind is .Heading {
+            group = if order.kind == .Group { !e.group.is_empty() } else { order.parent == e.group }
+            if order.kind == .Group && group {
+                spans.push(RailSpan { id: e.group.clone(), top, mid: top+cell.height/2, end: y })
+            }
+            continue
+        }
+        let remote = e.kind is .Remote
+        if !(e.kind is .Session || remote || (e.kind is .Note && !e.remote_session.is_empty())) { continue }
+        if order.kind == .Tab {
+            if (if remote { e.remote_session != order.parent } else { e.id != order.parent }) ||
+                e.window.is_empty() || e.block.is_empty() { continue }
+            spans.push(RailSpan { id: e.window.clone(), top: top+cell.header,
+                mid: top+cell.header+layout.pitch/2, end: y })
+        } else if group {
+            if order.kind == .Session && cell.header > 0 {
+                let id = if remote { e.remote_session.clone() } else { e.id.clone() }
+                spans.push(RailSpan { id, top, mid: top+cell.header/2, end: y })
+            } else if !spans.is_empty() { spans[spans.len()-1].end = y }
+        }
+    }
+    move spans
+}
+
+priv fn begin_rail_drag(mut w: Workspace, x: u64, y: u64) -> bool {
+    if x < content_cols(w)*w.cell_width || !rail_can_order(w) { return false }
+    let col = x/w.cell_width
+    let row = y/w.cell_height
+    let dy = y%w.cell_height
+    let order = rail_source(w, col, row, dy) ?? { return false }
+    let p = w.sidebar
+    let spans = rail_spans(p, rail_layout(w), order)
+    if spans.len() < 2 { return false }
+    for span in spans { order.siblings.push(span.id.clone()) }
+    if order.id.is_empty() { return false }
+    let from = for i in 0..spans.len() { if spans[i].id == order.id { break i } } else { return false }
+    if order.cached {
+        if order.host.is_empty() {
+            if p.live_host.is_empty() { return false }
+            if order.kind != .Tab { order.scope = session_order_scope(p.home.sessions) }
+        } else {
+            let j = section_index(p, order.host) ?? { return false }
+            let section = p.expanded[j]
+            if section.checking.is_some() || section.endpoint >= section.endpoints.len() ||
+                section.failed || section.hidden || (order.kind == .Tab && section.stale.contains(order.parent)) { return false }
+            order.revision = section.revision
+            order.address = section.endpoints[section.endpoint].clone()
+            if order.kind != .Tab { order.scope = session_order_scope(section.sessions) }
+        }
+    } else if order.kind == .Session || order.kind == .Group {
+        order.scope = session_order_scope(p.sessions)
+    }
+    let i = sidebar_hit(w, col, row, true, dy) ?? { return false }
+    let label = if order.kind == .Tab { p.entries[i].caption.title.clone() } else { entry_name(p.entries[i]) }
+    if label.is_empty() { label = "Terminal" }
+    w.sidebar.drag = .Some(RailDrag { order, x, y, label, spans, from, revision: p.tree_revision })
+    true
+}
+
+priv fn drag_destination(w: Workspace, mut drag: RailDrag, release: bool = false) -> bool {
+    let layout = rail_layout(w)
+    // Pointer motion and scrolling do not change list-space geometry.
+    // Rebuild it only after a directory update and once more on release.
+    let n = drag.spans.len()
+    if release || drag.revision != w.sidebar.tree_revision {
+        let spans = rail_spans(w.sidebar, layout, drag.order)
+        if spans.len() != n { return false }
+        for i in 0..n { if spans[i].id != drag.order.siblings[i] { return false } }
+        drag.spans = move spans
+        drag.revision = w.sidebar.tree_revision
+    }
+    let from = drag.from
+    let (offset, total) = rail_extent(w.sidebar, layout, sidebar_first(w))
+    let py = offset+drag.pointer
+    let end = drag.spans[n-1].end
+    let start = drag.spans[from].top
+    let bottom = drag.spans[from].end
+    drag.above = offset-std.num.min(offset, drag.spans[0].top)
+    drag.below = end-std.num.min(end, offset+layout.bottom)
+    drag.source = .None
+    if bottom > offset && start < offset+layout.bottom {
+        drag.source = .Some((std.num.max(offset, start)-offset, std.num.min(bottom-offset, layout.bottom)))
+    }
+    drag.line = .None
+    if !drag.in_rail || py < drag.spans[0].top || (py > end && end != total) { return true }
+    // On an exact midpoint, a drag from either side crosses that sibling.
+    let to = for i in 0..n {
+        if i == from { continue }
+        if py < drag.spans[i].mid || (py == drag.spans[i].mid && i < from) { break i }
+    } else { n }
+    if to == from+1 { return true }
+    let edge = if to == n { end } else { drag.spans[to].top }
+    drag.order.before = if to == n { "" } else { drag.spans[to].id.clone() }
+    drag.line = .Some(std.num.clamp(edge, offset, offset+layout.bottom)-offset)
+    true
+}
+
+priv fn cancel_rail_drag(mut w: Workspace) {
+    if w.sidebar.drag.is_some() {
+        w.sidebar.drag = .None
+        w.status_dirty = true
+    }
+}
+
+priv fn draw_rail_drag(mut c: Canvas, left: u64, layout: RailLayout, drag: RailDrag) needs { Glyphs } {
+    let p = layout.pitch
+    let width = c.width-left
+    if p < 10 || width < p*2 || layout.bottom > c.height { return }
+    if drag.source is .Some((start,end)) {
+        for y in start..end {
+            for x in left+2..c.width {
+                let i = y*c.width+x
+                c.pixels[i] = composite(RAIL_BG, c.pixels[i], 130)
+            }
+        }
+    }
+    if !drag.in_rail { return }
+    let height = std.num.max(c.ch, p*13/16)
+    let room = std.num.min(width*3/5, program_width(c, drag.label))
+    let size = room+p
+    let x = c.width-size-p/4
+    let valid = drag.line.is_some()
+    let ink = if valid { RAIL_ACTIVE } else { RAIL_MUTED }
+    let edge = drag.line ?? 0
+    let y = if drag.pointer+height+p/3 > layout.bottom ||
+        (drag.pointer > drag.y && drag.pointer >= height+p/4) {
+        std.num.max(drag.pointer, height+p/4)-height-p/4
+    } else { drag.pointer+p/4 }
+    pill(mut c, x, y, size, height, if valid { 0xff8672ad } else { RAIL_EDGE })
+    pill(mut c, x+1, y+1, size-2, height-2, 0xff342c44)
+    let dot = std.num.max(2u64, p/14)
+    for i in 0..3u64 {
+        for j in 0..2u64 {
+            pill(mut c, x+p/4+j*2*dot, y+height/2+i*dot*2-dot*5/2, dot, dot, ink)
+        }
+    }
+    program_line(mut c, x+p*5/8, y+(height-c.ch)/2, room, drag.label, RAIL_TEXT, 0xff342c44)
+    if valid {
+        let h = std.num.max(2u64, p/16)
+        let inset = if drag.order.kind == .Tab { p } else { p/3 }
+        let mid = std.num.clamp(edge, 2*h, layout.bottom-2*h)
+        fill_rect(mut c, left+inset, mid-h/2, width-inset-p/3, h, RAIL_ACTIVE)
+        pill(mut c, left+inset-h, mid-3*h/2, 3*h, 3*h, RAIL_ACTIVE)
+    }
+}
+
+priv fn rail_drag_mouse(mut w: Workspace, kind: u8, button: u8, x: u64, y: u64, pixels: u64) -> bool {
+    let drag = std.mem.replace(mut w.sidebar.drag, .None) ?? { return false }
+    w.status_dirty = true
+    if kind == terminal.MOUSE_LEAVE || !rail_can_order(w) { return true }
+    if kind == terminal.MOUSE_PRESS { return false }
+    let release = kind == terminal.MOUSE_RELEASE && button == 0
+    let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    if !release && !wheel && kind != terminal.MOUSE_DRAG && kind != terminal.MOUSE_MOVE {
+        w.sidebar.drag = .Some(move drag)
+        return true
+    }
+    let col = x/w.cell_width
+    let row = y/w.cell_height
+    let dy = y%w.cell_height
+    if !drag.active {
+        let threshold = std.num.max(4u64, rail_layout(w).pitch/7)
+        let moved = x+threshold <= drag.x || drag.x+threshold <= x || y+threshold <= drag.y || drag.y+threshold <= y
+        if release {
+            if moved { return true }
+            let hit = rail_source(w, col, row, dy) ?? { return true }
+            let o = drag.order
+            if hit.kind == o.kind && hit.id == o.id && hit.host == o.host && hit.cached == o.cached && hit.parent == o.parent {
+                sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, col, row, dy)
+            }
+            return true
+        }
+        if !moved && !wheel {
+            w.sidebar.drag = .Some(move drag)
+            return true
+        }
+        drag.active = true
+        w.sidebar.motion = RailMotion {}
+        w.sidebar.hover_at = .None
+        w.sidebar.hover = .None
+        w.sidebar.part = .None
+        w.sidebar.action = .None
+        w.sidebar.hint_at = 0
+        w.sidebar.entering = RailFade {}
+        w.sidebar.leaving = RailFade {}
+    }
+    let layout = rail_layout(w)
+    drag.in_rail = col >= content_cols(w) && col < w.cols && y < layout.bottom
+    drag.pointer = y
+    if drag.in_rail && wheel {
+        let step = if pixels == 0 { layout.pitch } else { pixels }
+        if pan_rail(mut w, sidebar_first(w), kind == terminal.MOUSE_SCROLL_DOWN, step) {
+            w.sidebar.scrolled = true
+            w.sidebar.scrollbar_until = std.u64.MAX
+        }
+    }
+    if !drag_destination(w, mut drag, release) { return true }
+    if !release { w.sidebar.drag = .Some(move drag); return true }
+    if drag.in_rail {
+        w.sidebar.hover_at = .Some((col,row,dy))
+        w.sidebar.recheck_hover = true
+    }
+    if drag.line.is_some() {
+        w.sidebar.first = sidebar_first(w)
+        w.sidebar.scrolled = true
+        if drag.order.kind == .Host { reorder_hosts(mut w, drag.order) }
+        else { w.sidebar.reorder = .Some(move drag.order) }
+    }
+    true
+}
+
+priv fn advance_rail_drag(mut w: Workspace, now: u64) {
+    if !(w.sidebar.drag is .Some(d) && d.active) { return }
+    let drag = std.mem.replace(mut w.sidebar.drag, .None) ?? { return }
+    if !rail_can_order(w) { w.status_dirty = true; return }
+    let layout = rail_layout(w)
+    let edge = layout.pitch*3/4
+    if drag.in_rail && now >= drag.scroll_at && (drag.pointer < edge || drag.pointer+edge >= layout.bottom) {
+        let down = drag.pointer >= edge
+        let distance = if down { layout.bottom-drag.pointer } else { drag.pointer }
+        let room = if down { drag.below } else { drag.above }
+        let pixels = std.num.min(room, 1+(edge-distance)/4)
+        if pixels != 0 && pan_rail(mut w, sidebar_first(w), down, pixels) {
+            w.sidebar.scrolled = true
+            w.sidebar.scrollbar_until = std.u64.MAX
+            w.status_dirty = true
+        }
+        drag.scroll_at = now+16_000_000
+    }
+    if w.status_dirty || w.redraw {
+        w.sidebar.motion = RailMotion {}
+        if !drag_destination(w, mut drag) { w.status_dirty = true; return }
+    }
+    w.sidebar.drag = .Some(move drag)
+}

@@ -1,0 +1,169 @@
+namespace blood_rex
+
+priv fn drag_fixture(count: u64 = 3) -> Client {
+    let c = Client.new(120, 24, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "b"
+    c.state.views[0].block_id = "live"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.active_block = "live"
+    let tabs = Vec.new<ProgramRow>()
+    for i in 0..count {
+        tabs.push(ProgramRow { window: "w$i", block: "block$i", slot: i+1, total: count,
+            caption: Caption { title: "Tab $i" }, activity: .Idle })
+    }
+    c.state.sidebar.programs.insert("a", move tabs)
+    c.state.sidebar.programs.insert("b", [
+        ProgramRow { window: "live-window", block: "live", slot: 1, total: 1, caption: Caption { title: "Shell" }, activity: .Idle }])
+    c.state.sidebar.programs.insert("c", [])
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Build"},{"session_id":"b","label":"Main"},{"session_id":"c","label":"Tools"}]"#) ?? .Null
+    build_directory(mut c.state.sidebar, "b")
+    move c
+}
+
+priv fn drag_rows(mut c: Client, start: u64, end: u64, release: bool = true) {
+    c.mouse(terminal.MOUSE_MOVE, 0, 1040, start, 0)
+    c.mouse(terminal.MOUSE_PRESS, 0, 1040, start, 0)
+    c.mouse(terminal.MOUSE_DRAG, 0, 1040, end, 0)
+    if release { c.mouse(terminal.MOUSE_RELEASE, 0, 1040, end, 0) }
+}
+
+test "sidebar drag offers exact tab slots, draws a guide and never switches a background shell" {
+    let c = drag_fixture()
+    provide { TestGlyphs } {
+        assert c.render(1)
+        drag_rows(mut c, 79, 113, false)
+        assert c.state.sidebar.drag is .Some(d) && d.active && d.line == .Some(130)
+        assert c.state.sidebar.reorder.is_none() && c.render(16_000_001)
+        assert c.frame_pixels()[130*1200+1100] == RAIL_ACTIVE
+        assert !c.state.sidebar.hint_visible && !selecting_session(c.state.sidebar)
+        c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 113, 0)
+        assert c.state.sidebar.reorder is .Some(o) && o.kind == .Tab && o.id == "w0" && o.parent == "a" &&
+            o.before == "w2" && inserted(o) == ["w1","w0","w2"]
+        assert c.render(32_000_001)
+        assert c.frame_pixels()[130*1200+1100] != RAIL_ACTIVE
+    }
+    c.state.sidebar.reorder = .None
+    drag_rows(mut c, 147, 79)
+    assert c.state.sidebar.reorder is .Some(o) && inserted(o) == ["w2","w0","w1"]
+    c.state.sidebar.reorder = .None
+    drag_rows(mut c, 79, 158)
+    assert c.state.sidebar.reorder is .Some(o) && o.before.is_empty() && inserted(o) == ["w1","w2","w0"]
+    assert c.session() == "b" && active_block(c.state) == "live" && c.state.sidebar.collapsed.is_empty()
+    assert !selecting_session(c.state.sidebar) && !pane_pending(c.state) && c.take_input().is_empty()
+}
+
+test "sidebar drag treats expanded and folded sessions as units and tolerates a shaky click" {
+    let c = drag_fixture()
+    drag_rows(mut c, 45, 184, false)
+    assert c.state.sidebar.drag is .Some(d) && d.source == .Some((28,164)) && d.line == .Some(232)
+    assert !c.state.sidebar.entries[1].folded
+    c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 184, 0)
+    assert c.state.sidebar.reorder is .Some(o) && o.kind == .Session && o.id == "a" &&
+        o.before == "c" && inserted(o) == ["b","a","c"]
+    c.state.sidebar.reorder = .None
+    drag_rows(mut c, 45, 47)
+    assert c.state.sidebar.entries[1].folded && c.state.sidebar.reorder.is_none()
+    c.state.sidebar.motion = RailMotion {}
+    drag_rows(mut c, 40, 147)
+    assert c.state.sidebar.reorder is .Some(o) && o.kind == .Session && inserted(o) == ["b","c","a"]
+    assert c.state.sidebar.collapsed.contains("a")
+    assert c.state.sidebar.target.is_none() && !c.state.sidebar.connect && c.take_input().is_empty()
+}
+
+test "sidebar drag cancels on Escape, outside release, stale siblings, lost focus and resize" {
+    let c = drag_fixture()
+    for cancel in ["escape","outside","footer","stale","leave","focus","resize","different parent","same gap"] {
+        c.state.sidebar.motion = RailMotion {}
+        drag_rows(mut c, 79, 145, false)
+        assert c.state.sidebar.drag is .Some(d) && d.line.is_some()
+        let x = 1040u64
+        let y = 145u64
+        if cancel == "escape" { c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None) }
+        if cancel == "outside" { x = 80 }
+        if cancel == "footer" { y = 465 }
+        if cancel == "leave" { c.mouse(terminal.MOUSE_LEAVE, 0, 0, 0, 0) }
+        if cancel == "focus" { c.focus(false) }
+        if cancel == "resize" { c.resize(120, 23) }
+        if cancel == "different parent" { y = 216 }
+        if cancel == "same gap" { y = 91 }
+        if cancel == "stale" { c.state.sidebar.entries[3].window = "replacement" }
+        c.mouse(terminal.MOUSE_RELEASE, 0, x, y, 0)
+        assert c.state.sidebar.drag.is_none() && c.state.sidebar.reorder.is_none()
+        assert c.state.sidebar.target.is_none() && !pane_pending(c.state) && c.take_input().is_empty()
+        assert c.state.sidebar.open && c.state.sidebar.collapsed.is_empty()
+        if cancel == "stale" { build_directory(mut c.state.sidebar, "b") }
+        if cancel == "resize" { c.resize(120, 24) }
+    }
+}
+
+test "sidebar drag scrolls through clipped rows with a stationary pointer and only commits on release" {
+    let c = drag_fixture(24)
+    c.state.sidebar.scrolled = true
+    c.state.sidebar.first = 1
+    c.state.sidebar.inset = 19
+    drag_rows(mut c, 30, 438, false)
+    assert c.state.sidebar.drag is .Some(d) && d.order.id == "w0"
+    let before = rail_extent(c.state.sidebar, rail_layout(c.state), sidebar_first(c.state))
+    for i in 1..=25u64 { advance_rail_drag(mut c.state, i*16_000_000) }
+    let after = rail_extent(c.state.sidebar, rail_layout(c.state), sidebar_first(c.state))
+    assert before.0 == 47 && after.0 == 197 && c.state.sidebar.scrollbar_until != 0
+    assert c.state.sidebar.reorder.is_none() && c.state.sidebar.scrolled
+    c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 438, 0)
+    assert c.state.sidebar.reorder is .Some(o) && o.id == "w0" && o.before == "w17"
+}
+
+test "sidebar drag keeps saved hosts expanded and orders new hosts after the remembered IDs" {
+    let c = drag_fixture()
+    c.state.sidebar.hosts = std.json.Value.parse(r#"[{"id":"m1","label":"Mac"},{"id":"m2","label":"Laptop"},{"id":"m3","label":"PC"}]"#)?
+    c.state.sidebar.expanded.push(HostSection { id: "m1", label: "Mac", endpoints: [], sessions: std.json.Value.parse("[]")? })
+    build_directory(mut c.state.sidebar, "b")
+    let first = rail_start(c.state, rail_layout(c.state), 6)
+    let last = rail_start(c.state, rail_layout(c.state), 9)
+    drag_rows(mut c, last+23, first+18)
+    assert c.state.sidebar.entries[6].id == "m3" && c.state.sidebar.entries[7].id == "m1"
+    assert !c.state.sidebar.entries[7].folded && c.state.sidebar.entries[8].kind is .NewRemote
+    let space = drag_fixture()
+    space.inherit_host_order(mut c)
+    let ids = space.take_host_order() ?? []
+    assert ids == ["m3","m1","m2"] && c.take_host_order().is_none() && space.take_host_order().is_none()
+    space.reset()
+    assert space.state.sidebar.host_order.ids == ids
+    reset_sidebar(mut c.state, false)
+    reset_sidebar(mut c.state, true)
+    assert c.state.sidebar.host_order.ids == ids
+    let fresh = drag_fixture()
+    fresh.state.sidebar.hosts = std.json.Value.parse(r#"[{"id":"new","label":"New"},{"host":{"id":"m1","label":"Mac"}},{"id":"m3","label":"PC"}]"#)?
+    fresh.restore_host_order(move ids)
+    assert fresh.state.sidebar.entries[6].id == "m3" && fresh.state.sidebar.entries[7].id == "m1"
+    assert fresh.state.sidebar.entries[8].id == "new" && fresh.take_host_order().is_none()
+}
+
+test "sidebar drag holds the viewport when the first clipped host moves below its neighbor" {
+    let c = drag_fixture()
+    c.state.sidebar.hosts = std.json.Value.parse(r#"[{"id":"one","label":"One"},{"id":"two","label":"Two"},{"id":"three","label":"Three"},{"id":"four","label":"Four"},{"id":"five","label":"Five"},{"id":"six","label":"Six"},{"id":"seven","label":"Seven"},{"id":"eight","label":"Eight"},{"id":"nine","label":"Nine"},{"id":"ten","label":"Ten"},{"id":"eleven","label":"Eleven"}]"#)?
+    build_directory(mut c.state.sidebar, "b")
+    c.state.sidebar.scrolled = true
+    c.state.sidebar.first = 6
+    c.state.sidebar.inset = 18
+    let offset = drop_offset(c.state)
+    drag_rows(mut c, 9, 70)
+    assert c.state.sidebar.entries[6].id == "two" && c.state.sidebar.entries[7].id == "one"
+    assert drop_offset(c.state) == offset && c.state.sidebar.first == 6 && rail_layout(c.state).inset == 18
+    assert c.session() == "b" && c.take_input().is_empty()
+}
+
+test "sidebar drag ignores stale parent membership and does not turn a moved target into a click" {
+    let c = drag_fixture()
+    c.mouse(terminal.MOUSE_PRESS, 0, 1040, 79, 0)
+    c.state.sidebar.entries[1].window = "other"
+    c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 79, 0)
+    assert c.state.sidebar.reorder.is_none() && !selecting_session(c.state.sidebar)
+    build_directory(mut c.state.sidebar, "b")
+    drag_rows(mut c, 45, 236, false)
+    let sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Project / Build"},{"session_id":"b","label":"Main"},{"session_id":"c","label":"Tools"}]"#)?
+    refresh_sessions(mut c.state.sidebar, "b", .Some(sessions), 1)
+    c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 236, 0)
+    assert !selecting_session(c.state.sidebar) && c.state.sidebar.reorder.is_none()
+    assert c.session() == "b" && c.take_input().is_empty()
+}

@@ -161,15 +161,20 @@ test "the desktop sidebar keeps the session and host buttons beside search" {
 test "sidebar labels clip at glyph boundaries and support the terminal fallback" {
     let c = Canvas { width: 40, height: 4, cw: 10, pixels: Vec.filled<u32>(160, 0) }
     let caption = Caption { title: "Fix parser | tools", codex: true }
-    assert program_title(c, caption, 15, false) == "Fix parser"
-    assert program_title(c, Caption { title: caption.title.clone() }, 15, false) == caption.title
+    assert program_title(c, caption, 150) == "Fix parser"
+    assert program_title(c, Caption { title: caption.title.clone() }, 150) == caption.title
     for i in 0..3*LETTERS {
         let dot = LetterPixel { x: 0, y: 0, alpha: 255 }
         c.letters.push(Letter { advance: if i == letter_index('.', 0) { 1 } else { 5 }, dots: [dot] })
     }
     assert label_width(c, "test", 0) == 20
-    assert program_title(c, caption, 8, true) == "Fix parser"
-    assert program_title(c, caption, 9, true) == caption.title
+    assert program_title(c, caption, 89) == "Fix parser"
+    assert program_title(c, caption, 90) == caption.title
+    c.menu_font.insert('…', Letter { advance: 8 })
+    assert program_width(c, "a…βz") == 28
+    let wide = Caption { title: "a… | β", codex: true }
+    assert program_title(c, wide, 38) == wide.title
+    assert program_title(c, wide, 37) == "a…"
     put_label(mut c, 2, 0, 13, "long title", 0, RAIL_TEXT)
     assert c.pixels[2] == RAIL_TEXT && c.pixels[7] == RAIL_TEXT
     for i in 12..15u64 { assert c.pixels[i] == RAIL_TEXT }

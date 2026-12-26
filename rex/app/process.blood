@@ -169,7 +169,8 @@ priv fn wait_ready(w: Workspace, mut fds: std.os.PollBatch, n: u64, key_due: u64
     // The directory CLI runs with a separately polled pipe. Check it within
     // a frame while a query is in flight, then resume the normal idle wait.
     let ms: u64 = if pending { 0 } else if w.files.busy { 10 }
-        else if !w.sidebar.motion.pixels.is_empty() || w.sidebar.busy || w.views.len() > REX_POLL_STREAMS { 16 } else { 100 }
+        else if w.sidebar.busy || w.views.len() > REX_POLL_STREAMS { 16 } else { 100 }
+    if w.embedded && w.sidebar.open { ms = std.num.min(ms, rail_wait_ms(w.sidebar, now)) }
 
     let frame_due = w.graphics.deadline
     if frame_due > now { ms = std.num.min(ms, (frame_due - now + 999999) / 1000000) }

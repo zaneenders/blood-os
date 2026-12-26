@@ -155,7 +155,7 @@ priv fn activate_connection(mut c: RexControl, mut w: Workspace, mut streams: Ve
     let data = Vec.new_linear<RexStream>()
     defer close_streams(move data)
     let screen = Workspace { rex: true, remote: target.route.clone(), shell: w.shell.clone(), display_env: w.display_env.clone(),
-        embedded: w.embedded, sidebar: Sidebar { open: target.open }, bar: w.bar, console: w.console,
+        embedded: w.embedded, rail_columns: w.rail_columns, sidebar: Sidebar { open: target.open }, bar: w.bar, console: w.console,
         rows: w.rows, cols: w.cols, cell_width: w.cell_width, cell_height: w.cell_height }
     let home = target.route.host.is_empty() && target.request.exact && target.request.selection.is_empty()
     if home {
@@ -164,7 +164,8 @@ priv fn activate_connection(mut c: RexControl, mut w: Workspace, mut streams: Ve
         screen.session_label = "Rex"
     } else { begin_session(mut next, mut screen, target.request)? }
     if !home && (screen.views.is_empty() || active_block(screen).is_empty()) { fail rex_error("Rex session has no active terminal.") }
-    if w.remote.offline && screen.session_id == w.session_id && target.route.address == w.remote.address {
+    let recovering = w.remote.offline && screen.session_id == w.session_id && target.route.address == w.remote.address
+    if recovering {
         for old in w.views {
             if old.follow_size && block_index(screen, old.block_id) is .Some(i) {
                 screen.views[i].follow_size = true
@@ -190,6 +191,8 @@ priv fn activate_connection(mut c: RexControl, mut w: Workspace, mut streams: Ve
     panel.muted = std.mem.take(mut w.sidebar.muted)
     panel.marked = std.mem.take(mut w.sidebar.marked)
     panel.expanded = std.mem.take(mut w.sidebar.expanded)
+    panel.section_revision = w.sidebar.section_revision
+    std.mem.swap(mut panel.host_order, mut w.sidebar.host_order)
     std.mem.swap(mut panel.home, mut w.sidebar.home)
     panel.first = w.sidebar.first
     panel.inset = w.sidebar.inset
@@ -210,8 +213,19 @@ priv fn activate_connection(mut c: RexControl, mut w: Workspace, mut streams: Ve
             if section_index(panel, key) is .Some(i) && panel.expanded[i].endpoints.contains(w.remote.address) {
                 panel.live_id = key.clone()
                 panel.collapsed = panel.expanded[i].folded.clone()
-                if !target.reuse { panel.expanded[i].hidden = false }
+                if !target.reuse && !recovering { panel.expanded[i].hidden = false }
             }
+        }
+        if recovering || target.reuse {
+            panel.collapsed = std.mem.take(mut w.sidebar.collapsed)
+            panel.sessions = std.mem.replace(mut w.sidebar.sessions, .Null)
+            panel.programs = std.mem.take(mut w.sidebar.programs)
+            panel.active_block = active_block(w)
+            if recovering {
+                panel.entries = std.mem.take(mut w.sidebar.entries)
+                panel.selected = w.sidebar.selected
+            }
+            if target.open { build_directory(mut panel, w.session_id) }
         }
         if w.sidebar.new_tab_on_attach { let _ = panel.collapsed.remove(w.session_id) }
     }
@@ -352,7 +366,8 @@ priv fn lose_connection(mut c: RexControl, mut w: Workspace, mut streams: Vec<Re
     w.remote.retry_at = now + 250_000_000
     w.remote.attempts = 0
     w.remote.returning = false
-    w.sidebar = Sidebar { open: w.sidebar.open, embedded: w.embedded, live_host: w.remote.host.clone() }
+    let open = w.sidebar.open
+    reset_sidebar(mut w, open, true)
     w.notice = if uncertain { "Reconnecting. Input not replayed" } else { "Reconnecting to Rex..." }
     w.sidebar.message = w.notice.clone()
     w.redraw = true
@@ -448,6 +463,14 @@ priv fn rex_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream
         }
     }
     w.sidebar.live_host = w.remote.host.clone()
+    // A move in the cached Local section must use the desktop's own
+    // socket. Resolve it before discarding local options for the peer.
+    if !w.remote.host.is_empty() && w.sidebar.reorder is .Some(order) &&
+        order.cached && order.host.is_empty() && order.address.is_empty() && opts.path.starts_with("/") {
+        let home = order.clone()
+        home.address = "unix://${opts.path}"
+        w.sidebar.reorder = .Some(move home)
+    }
     let here = if w.remote.host.is_empty() { opts.clone() } else { RexOptions { inside: opts.inside.clone() } }
     let pending = try { rex_connected_turn(mut c, mut w, mut streams, mut jobs, here, now)? } catch {
         RexError { rejected, .. } => {

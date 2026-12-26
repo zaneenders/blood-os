@@ -27,6 +27,7 @@ priv struct DirectoryEntry {
     priv continued: bool = false,
     priv folded: bool = false,
     priv empty: bool = false,
+    priv loading: bool = false,
     priv group: str = "",
     priv kind: EntryKind,
     priv label: str,
@@ -54,6 +55,7 @@ priv struct Sidebar {
     priv marked: Set<str> = Set.new<str>(),
     priv open: bool = false,
     priv expanded: Vec<HostSection> = [],
+    priv section_revision: u64 = 0,
     priv pending_host: str = "",
     priv new_after_list: bool = false,
     priv directory_event: Option<ConnectionEvent> = .None,
@@ -69,6 +71,8 @@ priv struct Sidebar {
     priv embedded: bool = false,
     priv typing: bool = false,
     priv phase: u64 = 0,
+    priv loading: bool = false,
+    priv captions: u64 = 0,
     priv query: str = "",
     priv rename: Rename = Rename {},
     priv current: str = "",
@@ -82,6 +86,10 @@ priv struct Sidebar {
     priv hosts: std.json.Value = .Null,
     priv selected: u64 = 0,
     priv hover: Option<u64> = .None,
+    priv hover_at: Option<(u64,u64,u64)> = .None,
+    priv recheck_hover: bool = false,
+    priv entering: RailFade = RailFade {},
+    priv leaving: RailFade = RailFade {},
     priv part: ProgramPart = .None,
     priv hover_block: str = "",
     priv hint_at: u64 = 0,
@@ -91,6 +99,13 @@ priv struct Sidebar {
     priv scrolled: bool = false,
     priv motion: RailMotion = RailMotion {},
     priv scrollbar_until: u64 = 0,
+    priv scrollbar_alpha: u32 = 0,
+    priv thumb_grab: Option<u64> = .None,
+    priv drag: Option<RailDrag> = .None,
+    priv tree_revision: u64 = 0,
+    priv reorder: Option<RailOrder> = .None,
+    priv saving_order: bool = false,
+    priv host_order: HostOrder = HostOrder {},
     priv inset: u64 = 0,
     priv saved_inset: u64 = 0,
     priv collapsed: Set<str> = Set.new<str>(),
@@ -153,6 +168,7 @@ priv fn focus_terminal(mut w: Workspace) {
 priv fn sidebar_cols(w: Workspace) -> u64 {
     if w.cols < 32 && previewing(w) { 0 }
     else if w.cols < 32 { w.cols }
+    else if w.embedded && w.rail_columns != 0 { std.num.min(w.cols-9, w.rail_columns) }
     else if w.embedded { std.num.clamp(w.cols / 6, 23u64, 27u64) }
     else { std.num.clamp(w.cols * 2 / 5, 28u64, 42u64) }
 }
@@ -172,7 +188,10 @@ priv fn search_rows(panel: Sidebar, rows: u64) -> u64 {
 // The desktop filter stays pinned below the scrolling list. Compact, rename
 // and remote preview panels retain their own header and confirmation bar.
 priv fn desktop_list(panel: Sidebar, rows: u64) -> bool {
-    panel.embedded && panel.host.is_empty() && panel.rename.id.is_empty() && rows >= 18
+    // Direct tab switches stage a host connection behind the existing tree.
+    let attaching = panel.connect && (!panel.direct_session.is_empty() || panel.create_remote) &&
+        panel.hosts.is_array() && !panel.host_picker
+    panel.embedded && (panel.host.is_empty() || attaching) && panel.rename.id.is_empty() && rows >= 18
 }
 
 priv fn list_top(panel: Sidebar, rows: u64, step: u64) -> u64 {
@@ -238,6 +257,11 @@ priv fn directory_focus(mut panel: Sidebar, id: str) {
 
 /// Drop position and pointer targets along with the rows they refer to.
 priv fn clear_directory(mut panel: Sidebar) {
+    panel.drag = .None
+    panel.reorder = .None
+    panel.hover_at = .None
+    panel.loading = false
+    panel.captions = 0
     panel.entries.clear()
     panel.selected = 0
     panel.first = 0
@@ -248,6 +272,7 @@ priv fn clear_directory(mut panel: Sidebar) {
 }
 
 priv fn move_sidebar(mut panel: Sidebar, down: bool, count: u64) {
+    panel.hover_at = .None
     panel.hover = .None
     panel.action = .None
     panel.scrolled = false
@@ -269,17 +294,34 @@ priv fn move_sidebar(mut panel: Sidebar, down: bool, count: u64) {
 }
 
 // Keep navigation state across hide, undo and automatic session changes.
-priv fn reset_sidebar(mut w: Workspace, open: bool) {
+priv fn reset_sidebar(mut w: Workspace, open: bool, reconnect: bool = false) {
     let next = if open { local_sidebar(w.embedded) } else { Sidebar {} }
+    next.embedded = w.embedded
     next.live_host = w.remote.host.clone()
+    next.marked = std.mem.take(mut w.sidebar.marked)
+    next.muted = std.mem.take(mut w.sidebar.muted)
     next.live_id = std.mem.take(mut w.sidebar.live_id)
+    std.mem.swap(mut next.host_order, mut w.sidebar.host_order)
     next.expanded = std.mem.take(mut w.sidebar.expanded)
+    next.section_revision = w.sidebar.section_revision
     std.mem.swap(mut next.home, mut w.sidebar.home)
     std.mem.swap(mut next.hosts, mut w.sidebar.hosts)
     std.mem.swap(mut next.collapsed, mut w.sidebar.collapsed)
     next.first = w.sidebar.first
     next.inset = w.sidebar.inset
     next.scrolled = w.sidebar.scrolled
+    if reconnect && w.embedded && open && w.sidebar.host.is_empty() {
+        // Only display state crosses a disconnect. Never retain deferred
+        // input, pending creates, selections to execute, or context commands.
+        next.sessions = std.mem.replace(mut w.sidebar.sessions, .Null)
+        next.programs = std.mem.take(mut w.sidebar.programs)
+        next.active_block = active_block(w)
+        if !w.sidebar.activity_view && !w.sidebar.host_picker && w.sidebar.query.is_empty() {
+            next.entries = std.mem.take(mut w.sidebar.entries)
+            next.selected = w.sidebar.selected
+        }
+        build_directory(mut next, w.session_id)
+    }
     w.sidebar = move next
 }
 
@@ -302,7 +344,9 @@ priv fn sidebar_back(mut w: Workspace) {
         }
     }
     let expanded = std.mem.take(mut w.sidebar.expanded)
-    w.sidebar = local_sidebar(w.embedded)
+    let next = local_sidebar(w.embedded)
+    std.mem.swap(mut next.host_order, mut w.sidebar.host_order)
+    w.sidebar = move next
     w.sidebar.expanded = move expanded
     w.sidebar.host_id = prior
     if w.sidebar.typing { focus_event(mut w.views[w.active], true) }
@@ -529,6 +573,7 @@ priv fn rail_action(w: Workspace, col: u64, row: u64) -> RailAction {
     let left = w.cols - sidebar_cols(w)
     if col < left { return .None }
     if desktop_list(w.sidebar, rows) {
+        if w.sidebar.saving_order { return .None }
         if row + 2 < rows { return .None }
         if !w.sidebar.message.is_empty() { return .Refresh }
         if col + 4 >= w.cols { return if w.sidebar.live_host.is_empty() { .AddHost } else { .Back } }
@@ -580,14 +625,16 @@ priv fn program_part(w: Workspace, hit: Option<u64>, col: u64, row: u64, dy: u64
         if col+8 >= w.cols { return .AddTab }
         return .Header
     }
-    if col+4 >= w.cols && !w.sidebar.entries[index].block.is_empty() { .Close } else { .Program }
+    if item.loading { return .None }
+    if col+4 >= w.cols && !item.block.is_empty() { .Close } else { .Program }
 }
 
 priv fn hover_id(entry: DirectoryEntry) -> str {
-    if entry.kind is .Host || entry.kind is .Remote { entry.id.clone() } else { entry.block.clone() }
+    if entry.kind is .Host || entry.kind is .Remote || entry.block.is_empty() { entry.id.clone() } else { entry.block.clone() }
 }
 
 priv fn hover_program(mut w: Workspace, hit: Option<u64>, col: u64, row: u64, dy: u64 = std.u64.MAX) -> bool {
+    w.sidebar.recheck_hover = false
     let part = program_part(w, hit, col, row, dy)
     if hit == w.sidebar.hover && part == w.sidebar.part {
         if hit is .None { return false }
@@ -603,6 +650,14 @@ priv fn hover_program(mut w: Workspace, hit: Option<u64>, col: u64, row: u64, dy
 // Drive the short hover delay from render turns, including idle terminals.
 // Redraw the terminal when the label leaves, since it extends over the pane.
 priv fn update_program_hint(mut w: Workspace, now: u64) {
+    // Directory replies can change the height of a row without changing
+    // its index. Recheck the actual pointer, even on an idle terminal.
+    if w.sidebar.recheck_hover && w.sidebar.open &&
+        !actions_open(w) && !pane_dialog(w) && !selecting_session(w.sidebar) &&
+        w.sidebar.hover_at is .Some((col,row,dy)) {
+        let hit = sidebar_hit(w, col, row, true, dy)
+        if hover_program(mut w, hit, col, row, dy) { w.status_dirty = true }
+    }
     if w.sidebar.part == .None && !w.sidebar.hint_visible { return }
     let valid = false
     if w.sidebar.open && (desktop_list(w.sidebar, content_rows(w)) || preview_hosts(w.sidebar)) &&
@@ -627,6 +682,7 @@ priv fn sidebar_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64
     if !w.sidebar.context.operation.is_empty() { return }
     let inside = col >= w.cols - sidebar_cols(w)
     if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE {
+        w.sidebar.hover_at = if inside && kind == terminal.MOUSE_MOVE { .Some((col,row,dy)) } else { .None }
         let hit = if kind == terminal.MOUSE_LEAVE { Option<u64>.None } else { sidebar_hit(w, col, row, true, dy) }
         let action = if kind == terminal.MOUSE_LEAVE { RailAction.None } else { rail_action(w, col, row) }
         if !hover_program(mut w, hit, col, row, dy) && action == w.sidebar.action { return }
@@ -646,6 +702,7 @@ priv fn sidebar_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64
             w.sidebar.motion = RailMotion {}
             w.sidebar.scrolled = true
             w.sidebar.scrollbar_until = std.u64.MAX
+            w.sidebar.hover_at = .Some((col,row,dy))
             let hit = sidebar_hit(w, col, row, scroll_pixels != 0, dy)
             let _ = hover_program(mut w, hit, col, row, dy)
         } else if previewing(w) {

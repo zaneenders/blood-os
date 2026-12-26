@@ -40,7 +40,9 @@ test "session disclosure keeps the header fixed and clicks follow the sliding ro
             assert c.session() == "b" && !selecting_session(c.state.sidebar)
         }
         c.mouse(terminal.MOUSE_PRESS, 0, 1040, 45, 0)
+        c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 45, 0)
         assert c.render(3_000_000_000)
+        assert c.sidebar_animating()
         c.resize(100, 28)
         assert c.render(3_016_000_000) && c.state.sidebar.motion.pixels.is_empty()
     }
@@ -75,7 +77,10 @@ test "folding a scrolled session brings Local back without snapping the header o
             let top = 28-c.state.sidebar.motion.scroll
             if delay == 64_000_000 { assert top > 0 && top < 28 }
             let y = top+7
-            assert c.frame_pixels()[y*1200+988] == ink
+            // The caption slides past the stationary pointer at y=17.
+            let over_session = top <= 17
+            assert c.state.sidebar.hover == .Some(if over_session { 1u64 } else { 0u64 })
+            assert c.frame_pixels()[y*1200+988] == (if over_session { ink } else { 0xff716b80u32 })
             assert sidebar_hit(c.state, 104, y/20, true, y%20) == .Some(1)
         }
         assert c.state.sidebar.entries[1].folded && c.state.sidebar.motion.pixels.is_empty()
@@ -148,6 +153,7 @@ test "only a real tab insertion or removal animates, and the hit target follows 
         tab_change(mut c.state, "a", [one.clone(), one.clone(), three.clone()])
         assert c.state.sidebar.motion.pixels.is_empty()
         for adding in [true, false] {
+            c.mouse(terminal.MOUSE_MOVE, 0, 1040, 110, 0)
             let tabs: Vec<ProgramRow> = if adding { [one.clone(), two.clone(), three.clone()] } else { [one.clone(), three.clone()] }
             tab_change(mut c.state, "a", tabs)
             c.state.sidebar.programs.insert("a", move tabs)
@@ -161,6 +167,7 @@ test "only a real tab insertion or removal animates, and the hit target follows 
             let hit = sidebar_hit(c.state, 104, y/20, false, y%20) ?? 0
             assert c.state.sidebar.entries[hit].block == "third"
             assert c.render(now+SIDEBAR_TICKS*16_000_000) && c.state.sidebar.motion.pixels.is_empty()
+            assert c.state.sidebar.hover_block == (if adding { "second" } else { "third" })
         }
     }
 }

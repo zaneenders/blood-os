@@ -65,6 +65,21 @@ priv fn action_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64,
     let px = col*w.cell_width+dx
     let py = row*w.cell_height+dy
     if destination_mouse(mut w, box, kind, button, if box.pixels { px } else { col }, if box.pixels { py } else { row }) { return true }
+    if box.pixels && kind == terminal.MOUSE_PRESS && button == 2 && sidebar_popup(w.actions.menu) &&
+        (px < box.x || px >= box.x+box.width || py < box.y || py >= box.y+box.height) {
+        // A secondary click outside a popup can open another row's menu
+        // directly. It must never activate a tab or reach the terminal.
+        cancel_menu(mut w)
+        if w.sidebar.open && !actions_open(w) {
+            sidebar_mouse(mut w, terminal.MOUSE_MOVE, 0, col, row, dy)
+            sidebar_mouse(mut w, kind, button, col, row, dy)
+            if sidebar_popup(w.actions.menu) {
+                w.actions.menu.dx = dx
+                w.actions.menu.dy = dy
+            }
+        }
+        return true
+    }
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         w.actions.menu.destination = .None
         menu_step(mut w.actions.menu, kind == terminal.MOUSE_SCROLL_UP, 1)

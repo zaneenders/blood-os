@@ -48,7 +48,14 @@ priv fn popup_top(menu: ActionMenu, box: MenuGeometry, i: u64) -> u64 {
 
 priv fn popup_mouse(mut w: Workspace, box: MenuGeometry, x: u64, y: u64, click: bool) {
     if x < box.x || x >= box.x+box.width || y < box.y || y >= box.y+box.height {
-        if click { cancel_menu(mut w) }
+        if click {
+            cancel_menu(mut w)
+            // Dismissal consumes the click. Restore only the hover at its
+            // actual position, since the popup intercepted pointer motion.
+            if w.sidebar.open && !actions_open(w) {
+                sidebar_mouse(mut w, terminal.MOUSE_MOVE, 0, x/w.cell_width, y/w.cell_height, y%w.cell_height)
+            }
+        }
         else if w.actions.menu.destination is .None { w.actions.menu.unlit = true; w.redraw = true }
         return
     }
@@ -89,10 +96,9 @@ priv fn pop_label(mut c: Canvas, x: u64, mid: u64, room: u64, text: str, ink: u3
     let clip = pop_width(c, text) > room
     let pad = if clip { pop_width(c, "…") } else { 0u64 }
     for cp in text.chars() {
-        let glyph = c.menu_font.get_cloned(cp)
-        let advance = if glyph is .Some(g) { g.advance } else { c.cw }
+        let advance = pop_advance(c, cp)
         if pen+advance+pad > limit { break }
-        if glyph is .Some(g) { put_letter(mut c.pixels.view_of_mut(), c.width, pen, mid, g, ink) }
+        if c.menu_font.get_view(cp) is .Some(g) { put_letter(mut c.pixels.view_of_mut(), c.width, pen, mid, g, ink) }
         else { draw_scalar(mut c, pen, mid-c.ch/2, cp, ink, 0) }
         pen += advance
     }

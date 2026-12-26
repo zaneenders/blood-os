@@ -47,6 +47,7 @@ priv struct Workspace {
     priv session_id: str = "",
     priv previous_terminal: ContextTarget = ContextTarget {},
     priv sidebar: Sidebar = Sidebar {},
+    priv rail_columns: u64 = 0,
     priv active: u64 = 0,
     priv last_slot: u64 = 1,
     priv cols: u64 = 80,
@@ -85,6 +86,7 @@ priv fn content_rows(w: Workspace) -> u64 {
 }
 
 priv fn screen_size(mut w: Workspace, cols: u64, rows: u64) {
+    cancel_rail_drag(mut w)
     if w.panes.drag is .Some(_) { cancel_drag(mut w) }
     w.cols = std.num.clamp(cols, 1u64, 1024u64)
     w.rows = std.num.clamp(rows, 1u64, 512u64)
@@ -252,6 +254,19 @@ priv fn focus_view(mut w: Workspace, index: u64) {
     if !sidebar_focused(w) { focus_event(mut w.views[old], false) }
     w.active = index
     let slot = w.views[index].slot
+    // A local focus change is authoritative immediately. Do not leave the
+    // selection on the old window until the next activity poll.
+    if w.embedded && w.sidebar.open && w.sidebar.host.is_empty() && !w.session_id.is_empty() {
+        let window = selected_window(w)
+        for i in 0..w.sidebar.entries.len() {
+            let row = w.sidebar.entries[i]
+            if !(row.kind is .Session) || row.id != w.session_id || row.block.is_empty() { continue }
+            let focused = row.block == w.views[index].block_id ||
+                (!w.sidebar.activity_view && !window.is_empty() && row.window == window)
+            w.sidebar.entries[i].current = focused
+            if focused && w.sidebar.typing { w.sidebar.selected = i }
+        }
+    }
     if slot > 0 && slot <= w.layout.windows.len() {
         w.layout.windows[slot - 1].focused = w.views[index].block_id.clone()
         w.layout.active = w.layout.windows[slot - 1].id.clone()

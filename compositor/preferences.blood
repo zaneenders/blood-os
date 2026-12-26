@@ -73,7 +73,27 @@ priv fn change_preference(mut w: Workspace, key: Preference) {
     }
 }
 
+priv fn read_host_order(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return [] }
+    let data = std.sys.Fs.read_regular_bounded("$dir/rex-host-order.json", 65536) ?? return []
+    let raw = data.to_str() ?? return []
+    std.json.decode<Vec<str>>(raw) ?? []
+}
+
+priv fn save_host_order(dir: str, ids: Vec<str>) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let data = std.json.encode(ids)
+    if data.len() > 65536 { return false }
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    std.sys.Fs.write_atomic("$dir/rex-host-order.json", data) ?? return false
+    true
+}
+
 priv fn preference_turn(mut w: Workspace, mut wall: Canvas) needs { std.sys.Env, std.sys.Fs } {
+    if !w.client.host_order_loaded() { w.client.restore_host_order(read_host_order(desktop_config_directory())) }
+    if w.client.take_host_order() is .Some(ids) && !save_host_order(desktop_config_directory(), ids) {
+        capture_notice(mut w, "Rex host order could not be saved")
+    }
     if std.mem.replace(mut w.status.save_prefs, false) {
         if !save_preferences(desktop_config_directory(), w.status.prefs) {
             close_launcher(mut w)

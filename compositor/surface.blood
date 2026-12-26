@@ -59,7 +59,7 @@ priv fn layout(width: u64, height: u64, cw: u64, ch: u64, rex: bool) -> Workspac
     let pad = 2 * cw
     let frame = Bounds { x: (width - n * cw - pad) / 2, y: (height - m * ch - pad) / 2,
         w: n * cw + pad, h: (m + 2) * ch + pad }
-    Workspace { client: blood_rex.Client.new(n, m, cw, ch), width, height, cols, rows, cell_width: cw, cell_height: ch,
+    Workspace { client: blood_rex.Client.new(n, m, cw, ch, cols), width, height, cols, rows, cell_width: cw, cell_height: ch,
         frame, floating: frame, px: (width * 3 / 4).to_f64(), py: (height * 2 / 3).to_f64(), rex }
 }
 
@@ -343,10 +343,13 @@ priv fn mouse(mut w: Workspace, button: vt.MouseButton, action: vt.MouseAction, 
     w.client.mouse(kind, b, x, y, mods, scroll_pixels)
 }
 
-priv fn reset_pointer(mut w: Workspace) {
+priv fn reset_pointer(mut w: Workspace, released: bool = false) {
     w.way.finger_delta = 0.0
     if w.way.shown { w.way.events.push(.Leave); w.way.held = false }
-    if w.held is .Some(button) { mouse(mut w, button, .Release, 0) }
+    if w.held is .Some(button) {
+        if !released || !over_bounds(w, client_bounds(w)) { w.client.cancel_sidebar_drag() }
+        mouse(mut w, button, .Release, 0)
+    }
     w.held = .None
     w.drag = .None
     w.scroll = 0.0
@@ -550,7 +553,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
                 way_mouse(mut w, code, down)
                 return
             }
-            if !down { reset_pointer(mut w); return }
+            if !down { reset_pointer(mut w, code == 0x110); return }
             if w.capture == .Toolbar || capture_hit(w) == .Bar {
                 if code == 0x110 { capture_click(mut w) }
                 return

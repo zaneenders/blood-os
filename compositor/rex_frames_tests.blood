@@ -1,5 +1,25 @@
 namespace desktop
 
+test "saved Rex host order survives reload and ignores malformed preferences" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new_in("/tmp", "rex-order-pref")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert read_host_order(root).is_empty()
+        let ids: Vec<str> = ["host:Studio", "host:Mac 2", "id-one"]
+        assert save_host_order(root, ids) && read_host_order(root) == ids
+        std.sys.write_text("$root/rex-host-order.json", "[\"stale\"")?
+        assert read_host_order(root).is_empty()
+        assert !save_host_order("", ids)
+    }
+}
+
+// Align the start of each independent take to the activity dots' cycle.
+// Query deadlines still use the real clock, independent of PNG encoding.
+priv fn rex_frame_origin() -> u64 {
+    (std.perf.now_ns()/1_000_000_000+1)*1_000_000_000
+}
+
 // See GUIDE.md. The scenario runs in memory unless a caller requests PNGs.
 // Reuse the preview encoder (exclusive creation) and real desktop composition.
 priv fn rex_frame(mut w: Workspace, wall: Canvas, dir: str, name: str, now: u64)
@@ -26,6 +46,146 @@ priv fn frame_command(mut w: Workspace, query: str) {
     assert !w.client.actions_open()
 }
 
+priv fn step_frames(mut w: Workspace, mut t: blood_rex.Transport) needs { std.sys.Env, std.sys.Process,
+    std.os.Libc, pty.PtySys, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { std.sys.IoError }
+{
+    try { t.step(mut w.client, std.perf.now_ns())? } catch {
+        blood_rex.RexError { message, .. } => fail std.sys.io(.Invalid, message),
+    }
+}
+
+// Hold the transport still while sampling disclosure. A reopened peer
+// must already have its tab and title before the first refresh can reply.
+priv fn host_frames(mut w: Workspace, mut t: blood_rex.Transport, wall: Canvas, dir: str, home: str, peer: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.SleepSys, std.os.Libc, pty.PtySys, Display, linuxvt.Console,
+        std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, image.Error, blood_rex.RexError }
+{
+    let server = private_server("$home/peer", peer)?
+    defer stop_server(move server)
+    let owner = blood_rex.Transport.new(peer, "$home/peer")
+    defer blood_rex.Transport.close(move owner)
+    let remote = layout(1280, 800, 10, 19, true)
+    owner.attach(mut remote.client, "Build", .Create)?
+    expect(mut remote, mut owner, "blood-os >")?
+    let sid = remote.client.session()
+    let local = w.client.session()
+    let b = client_bounds(w)
+    let p = w.client.sidebar_pitch()
+    let x = rail_edge(w)+8*w.cell_width
+    let top = preview_header(w)-p/2+3*p+(p*15+16)/32
+    let tab = top+(13*p+8)/16+p+p/2
+    let clock = rex_frame_origin()
+    for action in ["discover", "fold", "reopen"] {
+        click_at(mut w, x, top+p/2)
+        assert w.client.sidebar_animating()
+        for tick in 0..=blood_rex.SIDEBAR_TICKS {
+            clock += 16_000_000
+            if action == "discover" {
+                let _ = render_client(mut w.client, clock)
+            } else { rex_frame(mut w, wall, dir, "$action-$tick", clock)? }
+            assert w.client.sidebar_animating() == (tick < blood_rex.SIDEBAR_TICKS)
+        }
+        let before = w.client.saved_tab_at(x-b.x, tab-b.y)
+        if action == "fold" { assert before.is_empty() && !w.client.sidebar_pending(); continue }
+        assert w.client.sidebar_pending()
+        if action == "discover" {
+            assert before.is_empty()
+            rex_frame(mut w, wall, dir, "host-loading", clock)?
+        } else { assert before == sid }
+        let deadline = std.perf.now_ns()+6_000_000_000
+        while w.client.sidebar_pending() || w.client.saved_tab_at(x-b.x, tab-b.y) != sid {
+            step_frames(mut w, mut t)?
+            if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "Missing peer tab") }
+            let _ = std.sys.SleepSys.usleep(2000)
+        }
+        assert w.client.session() == local && !w.client.previewing_remote()
+        clock += 16_000_000
+        rex_frame(mut w, wall, dir, "host-$action", clock)?
+    }
+}
+
+// Use the compositor's physical pointer path and the server's published
+// order. The highlighted shell and its floating layer must stay together.
+priv fn drag_frames(mut w: Workspace, mut t: blood_rex.Transport, wall: Canvas, dir: str, home: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.SleepSys, std.os.Libc, pty.PtySys, Display, linuxvt.Console,
+        std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, image.Error, blood_rex.RexError }
+{
+    let main = w.client.session()
+    let owner = blood_rex.Transport.new(t.socket_path(), home)
+    defer blood_rex.Transport.close(move owner)
+    let other = layout(1280, 800, 10, 19, true)
+    owner.attach(mut other.client, "Blood OS / Tools", .Create)?
+    expect(mut other, mut owner, "blood-os >")?
+    let tools = other.client.session()
+    owner.attach(mut other.client, "Design / Review", .Create)?
+    expect(mut other, mut owner, "blood-os >")?
+    let design = other.client.session()
+    let deadline = std.perf.now_ns()+6_000_000_000
+    while w.client.sidebar_sessions().len() != 3 || w.client.sidebar_pending() ||
+        w.client.session_caption(tools).is_empty() || w.client.session_caption(design).is_empty() {
+        step_frames(mut w, mut t)?
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "Missing drag targets") }
+        let _ = std.sys.SleepSys.usleep(2000)
+    }
+    let expected = [main.clone(), tools.clone(), design.clone()]
+    assert w.client.sidebar_sessions() == expected
+    let windows = w.client.sidebar_windows()
+    assert windows.len() == 2
+    let moved = [windows[1].clone(), windows[0].clone()]
+    let p = w.client.sidebar_pitch()
+    let h = preview_header(w)
+    let x = rail_edge(w)+7*w.cell_width
+    let clock = rex_frame_origin()
+    let _ = render_client(mut w.client, clock)
+    let _ = render_client(mut w.client, clock+500_000_000)
+    clock += 600_000_000
+    pointer_report(mut w, .Motion { x: x.to_f64(), y: (h+p).to_f64(), absolute: true }, 0)
+    pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+    pointer_report(mut w, .Motion { x: x.to_f64(), y: (h+2*p+p/4).to_f64(), absolute: true }, 0)
+    assert w.client.reorder_guide()
+    pointer_report(mut w, .Reset, 0)
+    step_frames(mut w, mut t)?
+    assert !w.client.reorder_guide() && w.client.sidebar_windows() == windows
+    for (action, from, to) in [
+        ("tab", h+p, h+2*p+p/4),
+        ("session", h+3*p, h-p/4),
+        ("group", h-p, h+5*p+p/4),
+    ] {
+        pointer_report(mut w, .Motion { x: x.to_f64(), y: from.to_f64(), absolute: true }, 0)
+        let _ = render_client(mut w.client, clock)
+        clock += 128_000_000
+        pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+        for tick in 0..=12u64 {
+            let y = ((12-tick)*from+tick*to)/12
+            if tick != 0 {
+                pointer_report(mut w, .Motion { x: x.to_f64(), y: y.to_f64(), absolute: true }, 0)
+            }
+            clock += 16_000_000
+            rex_frame(mut w, wall, dir, "drag-$action-$tick", clock)?
+            assert w.client.session() == main && w.client.sidebar_sessions() == expected
+        }
+        assert w.client.reorder_guide()
+        pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
+        assert !w.client.reorder_guide()
+        if action == "session" { expected = [tools.clone(), main.clone(), design.clone()] }
+        if action == "group" { expected = [design.clone(), tools.clone(), main.clone()] }
+        let until = std.perf.now_ns()+4_000_000_000
+        loop {
+            step_frames(mut w, mut t)?
+            if w.client.tab(1) == .Some((true,false)) && w.client.sidebar_sessions() == expected &&
+                w.client.sidebar_windows() == moved { break }
+            if std.perf.now_ns() >= until { fail std.sys.io(.TimedOut, "Failed drop: $action") }
+            let _ = std.sys.SleepSys.usleep(2000)
+        }
+        assert w.client.session() == main && w.client.floating_pane_active()
+        let _ = render_client(mut w.client, clock+16_000_000)
+        clock += 160_000_000
+        rex_frame(mut w, wall, dir, "drag-$action-drop", clock)?
+    }
+}
+
 test "isolated Rex frame sequence" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
         std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
@@ -50,6 +210,14 @@ test "isolated Rex frame sequence" {
             let socket = "$home/rex.sock"
             let server = private_server(home, socket)?
             defer stop_server(move server)
+            let peer = "$home/peer/rex.sock"
+            if agent.is_empty() {
+                std.sys.Fs.make_dir_all("$home/peer")?
+                let put = std.sys.command("rex")
+                put.args = ["--autostart=false", "--server=unix://$socket", "api", "call", "hosts.put",
+                    "{\"host\":{\"label\":\"Studio\",\"endpoints\":[\"unix://$peer\"]}}"]
+                assert std.sys.Process.run_status(put)?.status is .Code { code: 0 }
+            }
             let t = blood_rex.Transport.new(socket, home)
             defer blood_rex.Transport.close(move t)
             let grid = [0u32; 4]
@@ -75,34 +243,51 @@ test "isolated Rex frame sequence" {
             let x = rail_edge(w)+3*cw
             let header = preview_header(w)
             let y = header+w.client.sidebar_pitch()
-            if !dir.is_empty() {
-                pointer_report(mut w, .Motion { x: x.to_f64(), y: header.to_f64(), absolute: true }, 0)
-                rex_frame(mut w, wall, dir, "header", std.perf.now_ns())?
-                for action in ["collapse", "expand"] {
-                    click_at(mut w, x, header)
-                    let clock = std.perf.now_ns()
-                    for tick in 0..=blood_rex.SIDEBAR_TICKS {
-                        rex_frame(mut w, wall, dir, "$action-$tick", clock+tick*16_000_000)?
-                        assert w.client.sidebar_animating() == (tick < blood_rex.SIDEBAR_TICKS)
-                    }
+            pointer_report(mut w, .Motion { x: x.to_f64(), y: header.to_f64(), absolute: true }, 0)
+            let clock = rex_frame_origin()
+            let _ = render_client(mut w.client, clock)
+            clock += 128_000_000
+            rex_frame(mut w, wall, dir, "header", clock)?
+            for action in ["collapse", "expand"] {
+                click_at(mut w, x, header)
+                for tick in 0..=blood_rex.SIDEBAR_TICKS {
+                    clock += 16_000_000
+                    rex_frame(mut w, wall, dir, "$action-$tick", clock)?
+                    assert w.client.sidebar_animating() == (tick < blood_rex.SIDEBAR_TICKS)
                 }
             }
             pointer_report(mut w, .Motion { x: x.to_f64(), y: y.to_f64(), absolute: true }, 0)
-            rex_frame(mut w, wall, dir, "01-hover", std.perf.now_ns())?
+            for tick in 0..9u64 {
+                clock += 16_000_000
+                rex_frame(mut w, wall, dir, "hover-$tick", clock)?
+            }
+            rex_frame(mut w, wall, dir, "01-hover", clock)?
             pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
             pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
             assert w.client.sidebar_menu_open(true)
-            rex_frame(mut w, wall, dir, "02-tab-menu", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "02-tab-menu", clock+16_000_000)?
             handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
             assert w.client.actions_open() && !w.client.sidebar_menu_open(true)
             desktop_paste(mut w, "Draft title")
-            rex_frame(mut w, wall, dir, "03-rename", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "03-rename", clock+32_000_000)?
             handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
             assert w.client.actions_open()
-            rex_frame(mut w, wall, dir, "04-cleared", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "04-cleared", clock+48_000_000)?
             handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
             assert !w.client.actions_open() && !w.client.search_focused()
-            rex_frame(mut w, wall, dir, "05-dismissed", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "05-dismissed", clock+64_000_000)?
+            pointer_report(mut w, .Motion { x: (x+8*cw).to_f64(), y: header.to_f64(), absolute: true }, 0)
+            pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
+            pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
+            assert w.client.sidebar_menu_open(false)
+            rex_frame(mut w, wall, dir, "session-menu", clock+80_000_000)?
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert !w.client.actions_open()
+            // End the session hover before the independent floating-pane
+            // take. Encoding the previous still must not advance its fade.
+            pointer_report(mut w, .Motion { x: (b.x+12*cw).to_f64(), y: y.to_f64(), absolute: true }, 0)
+            let _ = render_client(mut w.client, clock+96_000_000)
+            let _ = render_client(mut w.client, clock+240_000_000)
 
             frame_command(mut w, "New Floating Pane")
             desktop_turn(mut w, mut t, std.perf.now_ns())
@@ -111,16 +296,16 @@ test "isolated Rex frame sequence" {
             handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
             expect(mut w, mut t, "Floating-42")?
             expect(mut w, mut t, "blood-os >")?
-            rex_frame(mut w, wall, dir, "06-floating", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "06-floating", rex_frame_origin())?
 
             frame_command(mut w, "Minimize Floating Layer")
-            let start = std.perf.now_ns()
+            let start = rex_frame_origin()
             desktop_turn(mut w, mut t, start)
             assert w.client.window_caption() == "Rex client"
             // Sample the animation clock independently of PNG encoding time.
             for tick in 0..9u64 {
                 if tick == 4 { rex_frame(mut w, wall, dir, "07-minimizing", start+64_000_000)? }
-                else if !dir.is_empty() {
+                else {
                     rex_frame(mut w, wall, dir, "minimize-$tick", start+tick*16_000_000)?
                 }
             }
@@ -128,17 +313,48 @@ test "isolated Rex frame sequence" {
             click_at(mut w, rail_edge(w)-4*cw, b.y+w.client.rows()*ch-ch/2)
             desktop_turn(mut w, mut t, std.perf.now_ns())
             expect(mut w, mut t, "Floating-42")?
-            rex_frame(mut w, wall, dir, "09-restored", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "09-restored", rex_frame_origin())?
 
             let minus = window_button(if w.maximized { bar_controls(w) } else { local_controls(w) }, .Minimize)
             click_at(mut w, minus.x+minus.w/2, minus.y+minus.h/2)
             let card = minimized_bounds(w, space_bar(w), w.space, 0)
             assert card.w > 0
-            rex_frame(mut w, wall, dir, "10-minimized", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "10-minimized", rex_frame_origin())?
             click_at(mut w, card.x+card.w/2, card.y+card.h/2)
             assert !w.home && !w.minimized && w.client.session() == id
             expect(mut w, mut t, "Floating-42")?
-            rex_frame(mut w, wall, dir, "11-window", std.perf.now_ns())?
+            rex_frame(mut w, wall, dir, "11-window", rex_frame_origin())?
+            // Drive a real insertion and removal. Poll the private server
+            // until it reports the new layout, then step the presentation
+            // clock without letting PNG encode time advance the transition.
+            let tab_y = header+3*w.client.sidebar_pitch()
+            let close_x = b.x+(w.client.cols()-3)*cw
+            for action in ["insert", "close"] {
+                assert !w.client.sidebar_animating()
+                if action == "insert" {
+                    handle_key(mut w, 't', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+                } else {
+                    click_at(mut w, close_x, tab_y)
+                    assert !w.client.sidebar_animating()
+                }
+                let deadline = std.perf.now_ns()+4_000_000_000
+                while !w.client.sidebar_animating() {
+                    step_frames(mut w, mut t)?
+                    if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "Missing tab motion: $action") }
+                    if !w.client.sidebar_animating() { let _ = std.sys.SleepSys.usleep(2000) }
+                }
+                assert w.client.session() == id
+                if action == "insert" { assert w.client.tab(3) == .Some((true,false)) }
+                else { assert w.client.tab(3).is_none() }
+                clock = rex_frame_origin()
+                for tick in 0..=blood_rex.SIDEBAR_TICKS {
+                    rex_frame(mut w, wall, dir, "$action-$tick", clock+tick*16_000_000)?
+                    assert w.client.sidebar_animating() == (tick < blood_rex.SIDEBAR_TICKS)
+                }
+            }
+            assert w.client.tab(2) == .Some((true, false))
+            host_frames(mut w, mut t, wall, dir, home, peer)?
+            drag_frames(mut w, mut t, wall, dir, home)?
             if !dir.is_empty() {
                 let html = std.sys.Fs.read("compositor/rex_review.html")?
                 let fd = std.sys.Fs.open("$dir/index.html", .CreateNew)?

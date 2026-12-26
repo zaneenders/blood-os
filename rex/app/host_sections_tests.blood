@@ -51,10 +51,11 @@ priv fn wait_sections(mut t: Transport, mut client: Client)
         let ready = true
         for group in client.state.sidebar.expanded {
             if group.hidden { continue }
-            if !group.failed && group.sessions.is_null() { ready = false }
+            if !group.failed && (group.sessions.is_null() || group.checking.is_some()) { ready = false }
             if group.sessions.is_array() {
                 for session in local_sessions(group.sessions, false) {
-                    if !group.folded.contains(session.id) && !group.windows.contains(session.id) { ready = false }
+                    if !group.folded.contains(session.id) && !group.unavailable.contains(session.id) &&
+                        (!group.windows.contains(session.id) || group.stale.contains(session.id)) { ready = false }
                 }
             }
         }
@@ -149,11 +150,19 @@ test "inline host groups expand independently, attach, create on a validated pee
         for e in client.state.sidebar.entries { assert e.remote_session != opened }
         assert owner.sessions()?.len() == 1 && client.session() == here && active_block(client.state) == block
         click_host_row(mut client, "Studio")?
+        // Before the worker gets a turn the cached rows are already there.
+        assert client.state.sidebar.expanded[0].checking == .Some(0)
+        assert client.state.sidebar.expanded[0].endpoint == 1
+        assert client.state.sidebar.expanded[0].windows.contains(opened)
+        let cached = sidebar_hit(client.state, col, row) ?? 0
+        assert client.state.sidebar.entries[cached].remote_session == opened
+        assert client.state.sidebar.entries[cached].folded
         wait_sections(mut t, mut client)?
         assert client.state.sidebar.expanded[0].folded.contains(opened)
         sidebar_mouse(mut client.state, terminal.MOUSE_PRESS, 0, col, row)
         wait_sections(mut t, mut client)?
         click_host_row(mut client, child)?
+        assert desktop_list(client.state.sidebar, content_rows(client.state))
         client.paste("touch unintended")
         wait_remote(mut t, mut client, "REX_READY>")?
         assert !client.previewing_remote() && client.session() == opened
@@ -223,6 +232,24 @@ test "inline host groups expand independently, attach, create on a validated pee
         client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
         wait_sections(mut t, mut client)?
         assert owner.sessions()?.len() == 1 && client.session() == here
+        // The menu must perform the same fresh validation as the plus.
+        // Even with a complete cached directory, losing the peer must
+        // never create a session or interrupt the existing local shell.
+        let studio = for i in 0..client.state.sidebar.entries.len() {
+            let e = client.state.sidebar.entries[i]
+            if e.kind is .Host && e.label == "Studio" { break i }
+        } else { fail rex_error("Missing saved host") }
+        std.sys.Fs.rename(peer, "$peer.away")?
+        host_menu(mut client.state, studio, 108, 6)
+        submit_context(mut client.state)
+        assert client.state.sidebar.new_after_list && client.state.sidebar.host.is_empty()
+        assert client.state.sidebar.expanded[0].sessions.len() == 1
+        wait_sections(mut t, mut client)?
+        std.sys.Fs.rename("$peer.away", peer)?
+        assert client.state.sidebar.expanded[0].failed && !client.state.sidebar.connect
+        assert !client.state.sidebar.new_after_list && client.state.sidebar.pending_host.is_empty()
+        assert client.session() == here && active_block(client.state) == block
+        assert owner.sessions()?.len() == 1 && t.sessions()?.len() == 1
         click_host_row(mut client, "Studio", true)?
         let end = std.perf.now_ns()+6_000_000_000
         while client.state.remote.host.is_empty() {

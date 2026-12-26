@@ -1,0 +1,115 @@
+namespace blood_rex
+
+test "unchanged session polls ignore timestamps but never miss a relabel or a reorder" {
+    let before = std.json.Value.parse(r#"[{"session_id":"a","label":"Dev","updated":1},{"session_id":"b"}]"#)?
+    assert same_sessions(before, std.json.Value.parse(r#"[{"label":"Dev","session_id":"a","updated":2},{"session_id":"b"}]"#)?)
+    assert !same_sessions(before, std.json.Value.parse(r#"[{"session_id":"a","label":"Test"},{"session_id":"b"}]"#)?)
+    assert !same_sessions(before, std.json.Value.parse(r#"[{"session_id":"b"},{"session_id":"a","label":"Dev"}]"#)?)
+    assert !same_sessions(before, .Null)
+}
+
+test "reopening a saved host keeps the last validated tabs through discovery and never migrates them to another server" {
+    let w = embedded_grid(120, 32, 10, 20)
+    w.sidebar = local_sidebar(true)
+    w.sidebar.sessions = std.json.Value.parse("[]")?
+    w.sidebar.hosts = std.json.Value.parse(r#"[{"id":"h","label":"Peer","endpoints":["unix:///one","unix:///two"]}]"#)?
+    let sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"Dev"}]"#)?
+    let g = HostSection { id: "h", label: "Peer", endpoint: 1, endpoints: ["unix:///one","unix:///two"],
+        sessions: sessions.clone(), hidden: true }
+    let view_data = std.json.Value.parse(r#"{"windows":[{"window_id":"w","focused_block_id":"b","layers":[{"blocks":[{"block_id":"b","ui":["terminal"]}]}]}]}"#)?
+    accept_tabs(mut g, "s", view_data)
+    finish_tab_caption(mut g, "s", "b", .Title, std.json.Value.parse(r#"{"title":"Editor"}"#)?)
+    w.sidebar.expanded.push(move g)
+    build_directory(mut w.sidebar, "")
+    let i = w.sidebar.entries.len()-1
+    toggle_host_section(mut w, i)
+    assert w.sidebar.expanded[0].checking == .Some(0) && w.sidebar.expanded[0].endpoint == 1
+    assert w.sidebar.entries[i].loading && w.sidebar.loading
+    assert w.sidebar.entries[i+2].block == "b"
+    let title = w.sidebar.entries[i+2].caption.title.clone()
+    assert title == "Editor"
+    accept_sessions(mut w.sidebar.expanded[0], 1, sessions)
+    assert w.sidebar.expanded[0].stale.contains("s")
+    accept_tabs(mut w.sidebar.expanded[0], "s", view_data)
+    build_directory(mut w.sidebar, "")
+    assert w.sidebar.expanded[0].stale.is_empty() && w.sidebar.entries[i+2].caption.title == title
+    accept_tabs(mut w.sidebar.expanded[0], "s", .Null)
+    build_directory(mut w.sidebar, "")
+    assert !w.sidebar.entries[i+1].empty && w.sidebar.entries[i+2].kind is .Note
+    assert !w.sidebar.loading
+    fold_child(mut w.sidebar.expanded[0], "s")
+    fold_child(mut w.sidebar.expanded[0], "s")
+    build_directory(mut w.sidebar, "")
+    assert w.sidebar.entries[i+1].loading && w.sidebar.entries.len() == i+2
+    assert w.sidebar.expanded[0].stale.contains("s") && !w.sidebar.expanded[0].unavailable.contains("s")
+    accept_sessions(mut w.sidebar.expanded[0], 0, sessions)
+    build_directory(mut w.sidebar, "")
+    assert w.sidebar.expanded[0].windows.is_empty() && w.sidebar.entries.len() == i+2
+    accept_tabs(mut w.sidebar.expanded[0], "s", std.json.Value.parse(r#"{"windows":[]}"#)?)
+    build_directory(mut w.sidebar, "")
+    assert w.sidebar.entries[i+1].empty && !w.sidebar.loading
+}
+
+test "an inserted host child above a partial row preserves the same scroll anchor and tab target" {
+    let w = embedded_grid(120, 18, 10, 20)
+    w.sidebar = local_sidebar(true)
+    w.sidebar.hosts = std.json.Value.parse(r#"[{"id":"h","label":"Peer","endpoints":["unix:///one"]},{"id":"q","label":"Other","endpoints":["unix:///two"]}]"#)?
+    let many = Vec.new<DirectoryEntry>()
+    for i in 0..18u64 {
+        many.push(DirectoryEntry { kind: .Remote, id: "q/s/$i", parent_host: "q", remote_session: "s",
+            block: "block$i", window: "win$i", label: "shell" })
+    }
+    let data = std.json.Value.parse(r#"[{"session_id":"s","label":"Dev"}]"#)?
+    let other = HostSection { id: "q", label: "Other", endpoints: ["unix:///two"], sessions: data.clone() }
+    other.windows.insert("s", move many)
+    w.sidebar.expanded = [HostSection { id: "h", label: "Peer", endpoints: ["unix:///one"] }, move other]
+    build_directory(mut w.sidebar, "")
+    let first = for i in 0..w.sidebar.entries.len() {
+        if w.sidebar.entries[i].block == "block2" { break i }
+    } else { 0u64 }
+    assert first > 0
+    w.sidebar.first = first
+    w.sidebar.inset = 13
+    w.sidebar.scrolled = true
+    accept_sessions(mut w.sidebar.expanded[0], 0, std.json.Value.parse(r#"[{"session_id":"a"},{"session_id":"b"}]"#)?)
+    build_directory(mut w.sidebar, "")
+    assert sidebar_first(w) == first+1 && rail_layout(w).inset == 13
+    assert w.sidebar.entries[sidebar_hit(w, 104, 0, false, 5) ?? 0].block == "block2"
+}
+
+test "tab focus updates the sidebar before the next status reply" {
+    let w = embedded_grid(120, 30, 10, 20)
+    add_view(mut w, 1)
+    add_view(mut w, 2)
+    w.active = 0
+    w.session_id = "a"
+    w.views[0].block_id = "x"
+    w.views[1].block_id = "y"
+    w.sidebar = local_sidebar(true)
+    w.sidebar.entries = [
+        DirectoryEntry { kind: .Session, id: "a", block: "x", label: "A", current: true },
+        DirectoryEntry { kind: .Session, id: "a", block: "y", label: "A", continued: true }]
+    focus_view(mut w, 1)
+    assert w.sidebar.selected == 1 && !w.sidebar.entries[0].current && w.sidebar.entries[1].current
+}
+
+test "a program update preserves hover, selection and split activity without rebuilding the tree" {
+    let p = local_sidebar(true)
+    p.sessions = std.json.Value.parse(r#"[{"session_id":"dev","label":"Dev"}]"#)?
+    let shell = ProgramRow { window: "one", block: "s", split: true, caption: Caption { title: "bash" }, activity: .Idle }
+    let peer = ProgramRow { window: "one", block: "e", split: true, caption: Caption { title: "editor" }, activity: .Idle }
+    let test_tab = ProgramRow { window: "two", block: "t", caption: Caption { title: "test" }, activity: .Idle }
+    p.active_block = "s"
+    p.programs.insert("dev", [shell.clone(), peer.clone(), test_tab.clone()])
+    build_directory(mut p, "dev")
+    p.hover = .Some(1)
+    p.hint_at = 400
+    shell.caption.title = "bash ~/src"
+    peer.activity = .Working
+    assert patch_programs(mut p, "dev", [shell.clone(), peer.clone(), test_tab.clone()])
+    assert p.entries[1].caption.title == "bash ~/src" && p.entries[1].activity == .Working
+    assert p.selected == 1 && p.entries[1].current && p.hover == .Some(1) && p.hint_at == 400
+    assert !patch_programs(mut p, "dev", [test_tab.clone(), shell.clone(), peer.clone()])
+    p.query = "src"
+    assert !patch_programs(mut p, "dev", [shell, peer, test_tab])
+}

@@ -118,7 +118,11 @@ Press **Command+W** to close the active tab. Rex asks for confirmation on the la
 
 **Command+/** toggles the right sidebar. **Local** and each saved host contain sessions. Each muted session name sits above its tabs. Click a host or session name to fold or unfold it. Click a tab with a terminal or app icon to focus it. The highlighted tab receives your typing. You can switch directly between tabs on different hosts while keeping the same sidebar open.
 
-The eye button groups terminals by **Needs attention**, **Working** and **Done**. Click it again to return to the previous scroll position.
+**Drag a name to reorder the sidebar.** Release at the purple line, or press **Esc** to cancel. Hold near the top or bottom to scroll. Drag a tab within its session, a session within its group, or a named group above or below another group on the same host. All the panes in a tab move together. The focused terminal keeps receiving your typing. To transfer a tab between sessions, right-click it and choose **Move to Session**.
+
+Rex shares tab, session and named group order with other clients of that server. Drag saved hosts to arrange them on this desktop. **Local** stays first and **Other sessions** stays below the named groups. The saved-host order lives in `$XDG_CONFIG_HOME/blood-os/rex-host-order.json` (normally `~/.config/blood-os/rex-host-order.json`). Clear the filter and leave the eye view to reorder items.
+
+The eye button groups terminals by **Needs attention**, **Working** and **Done**. Click it again to return to the previous scroll position. In a long session list, scroll with the wheel or touchpad, then drag the scrollbar to move farther. It fades when you stop.
 
 If **Waiting for shared Rex** appears when opening Rex, the desktop is waiting for the server your other devices use. Choose **Local** to work offline. Tabs created there stay on this machine. To use the shared server once it is ready, open Rex in a fresh desktop space.
 
@@ -321,13 +325,15 @@ frames=$(mktemp -d /tmp/blood-rex-frames.XXXXXXXX) &&
 printf 'Frame directory %s\n' "$frames"
 ```
 
-Open `index.html` in the output directory. Keep it with all 62 PNGs. Select **Session header**, **Tab rename**, **Floating pane** or **Window**. Play at 1× or slow down and step with the arrow buttons. **Sidebar detail** magnifies the right side. The renderer samples each transition every 16 ms. Session collapse and expansion settle over 320 ms. Floating pane minimization runs for 128 ms. Other actions are stills with staged pauses.
+Open `index.html` in the output directory and keep it with all 201 PNGs. Select **Session header**, **Hover controls**, **Tab changes**, **Drag to reorder**, **Saved host**, **Context menus**, **Tab rename**, **Floating pane** or **Window**. Play at 1× or slow down and step with the arrow keys. **Sidebar detail** magnifies both sidebars. Drag either one vertically to line up the rows.
+
+The renderer samples each transition every 16 ms. Session and host disclosure and tab changes settle over 320 ms. Hover controls fade in over 96 ms and out over 128 ms. Floating pane minimization runs for 128 ms. **Saved host** pauses the test connection while the host reopens so you can see which tabs appear before the refresh arrives. The pauses between actions are staged.
 
 For a side-by-side comparison, choose **Load native Rex reference** and select a local screenshot or a browser-compatible recording of the same action. For video, pause on the first visible change, step Blood to the corresponding frame and click **Align here**. Play or step through that transition. Re-align for the next action since the pauses are staged. Switching scenes clears alignment. The viewer uses local files and needs no web server. Browser playback may skip frames. Use a live capture to compare frame pacing.
 
 The original numbered PNGs remain available. Frames 01–05 cover tab hover, right-click and rename dismissal. Frames 06–09 cover a floating terminal and its chip. Frames 10–11 show whole-window minimize and restore.
 
-The test uses the checkout's compositor, an offscreen 1440 × 900 console and a temporary Rex server with its own home and Unix socket. It needs no graphical login. Each saved PNG is decoded and checked against the composed frame. The test leaves the PNGs in your directory, including any completed before a failure. Existing names are never overwritten. Delete the directory when finished. Omit `BLOOD_REX_FRAMES` to exercise the same interactions without saving images. Disabling the verdict cache makes Blood execute the test even after a recent pass.
+The test uses the checkout's compositor, an offscreen 1440 × 900 console and two temporary Rex servers with private homes and Unix sockets. It needs no graphical login. Each saved PNG is decoded and checked against the composed frame. The test leaves the PNGs in your directory, including any completed before a failure. Existing names are never overwritten. Delete the directory when finished. Omit `BLOOD_REX_FRAMES` to exercise the same interactions without saving images. Disabling the verdict cache makes Blood execute the test even after a recent pass.
 
 To add a checkpoint, edit [the frame sequence](compositor/rex_frames_tests.blood). Drive input with `pointer_report`, `click_at`, `handle_key` or `desktop_paste`, advance the desktop with `desktop_turn`, check the expected state and call `rex_frame` with a unique name. The scenario uses fixture commands and sampled animation times. Fonts, shell output and activity can vary. Use a live recording to investigate physical input or frame pacing.
 

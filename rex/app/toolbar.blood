@@ -4,7 +4,13 @@ namespace blood_rex
 pub enum RailTool { Add, Commands, Activity, Search, Sidebar }
 
 pub fn Client.has_unread_tabs(c: Client) -> bool {
-    !c.state.sidebar.marked.is_empty()
+    let w = c.state
+    if !w.sidebar.marked.is_empty() { return true }
+    for v in w.views {
+        if v.unread && v.slot > 0 && v.slot <= w.layout.windows.len() &&
+            !w.sidebar.muted.contains(w.layout.windows[v.slot-1].id) { return true }
+    }
+    false
 }
 
 pub fn draw_rail_tool(mut pixels: [u32], stride: u64, cx: u64, cy: u64, size: u64, tool: RailTool, ink: u32) {

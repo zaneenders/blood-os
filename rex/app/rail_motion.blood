@@ -8,6 +8,7 @@ priv struct RailMotion {
     priv index: u64 = 0,
     priv id: str = "",
     priv tab: bool = false,
+    priv departing: Option<DirectoryEntry> = .None,
     priv first: u64 = 0,
     priv inset: u64 = 0,
     priv width: u64 = 0,
@@ -61,38 +62,65 @@ priv fn start_disclosure(mut w: Workspace, index: u64, tab: Option<(u64,bool)> =
         c.width != w.cols*w.cell_width || c.height != w.rows*w.cell_height { return }
     let (top, end) = rail_span(w, layout, index)
     let target = end
+    let departing = Option<DirectoryEntry>.None
     if tab is .Some((offset, adding)) {
         if index == first && layout.inset > 0 { return }
         top += offset*layout.pitch
         end = if adding { top } else { top+layout.pitch }
         target = if adding { top+layout.pitch } else { top }
         if end > layout.bottom || target > layout.bottom { return }
+        if !adding { departing = .Some(w.sidebar.entries[index+offset].clone()) }
     }
     if top >= layout.bottom { return }
     let width = sidebar_cols(w)*c.cw-std.num.max(1u64, c.cw/8)
-    let pixels = Vec.filled<u32>((layout.bottom-top)*width, RAIL_BG)
-    for y in top..layout.bottom {
-        pixels.items.copy_from_slice((y-top)*width, c.pixels.view_of(), (y+1)*c.width-width, width)
+    // For one inserted tab, only the last pitch falls offscreen. Slide
+    // everything else from the live frame, with current focus and badges.
+    let rows = if tab.is_some() { layout.pitch } else { layout.bottom-top }
+    let pixels = Vec.filled<u32>(rows*width, RAIL_BG)
+    if departing.is_none() {
+        let start = layout.bottom-rows
+        for y in start..layout.bottom {
+            pixels.items.copy_from_slice((y-start)*width, c.pixels.view_of(), (y+1)*c.width-width, width)
+        }
     }
     w.sidebar.motion = RailMotion { index, id: w.sidebar.entries[index].id.clone(), first, inset: layout.inset,
-        width, top, bottom: layout.bottom, before: end, after: target, position: end, tab: tab.is_some(), pixels: move pixels }
+        width, top, bottom: layout.bottom, before: end, after: target, position: end, tab: tab.is_some(),
+        departing: move departing, pixels: move pixels }
+}
+
+// Paint the departing tab once, without its old selection or close button.
+// The surviving row owns the only highlight from the first frame onward.
+// This uses the rail area just before it is repainted, sharing its glyphs.
+priv fn cache_departing_tab(mut c: Canvas, mut panel: Sidebar, cols: u64, pitch: u64) needs { Glyphs } {
+    let .Some(tab) = std.mem.replace(mut panel.motion.departing, .None) else { return }
+    let width = panel.motion.width
+    if width > c.width || pitch > c.height || width*pitch != panel.motion.pixels.len() { return }
+    let x = c.width-cols*c.cw
+    fill_rect(mut c, x, 0, cols*c.cw, pitch, RAIL_BG)
+    session_group(mut c, panel, tab, x, 0, cols, RailRow { height: pitch }, pitch, false, false)
+    for y in 0..pitch {
+        panel.motion.pixels.items.copy_from_slice(y*width, c.pixels.view_of(), (y+1)*c.width-width, width)
+    }
 }
 
 // Watch real window IDs, ignoring title, status, pane-focus and split
 // updates. Animate a single insertion or removal only when its neighbours
 // keep their order and the affected session is already on screen.
 priv fn tab_change(mut w: Workspace, id: str, rows: Vec<ProgramRow>) {
-    if !w.sidebar.motion.pixels.is_empty() || w.sidebar.activity_view || !w.sidebar.query.is_empty() ||
-        w.sidebar.collapsed.contains(id) || rows.is_empty() || w.graphics.canvas.pixels.is_empty() { return }
+    if (!w.sidebar.motion.pixels.is_empty() && !w.sidebar.motion.tab) || w.sidebar.activity_view || !w.sidebar.query.is_empty() ||
+        w.sidebar.collapsed.contains(id) || w.graphics.canvas.pixels.is_empty() { return }
     let first = sidebar_first(w)
     let entries = w.sidebar.entries
     let index = for i in first..std.num.min(entries.len(), first+sidebar_rows(w)) {
         if entries[i].kind is .Session && entries[i].id == id && !entries[i].continued { break i }
     } else { return }
-    if entries[index].window.is_empty() { return }
-    let count = 1u64
+    if entries[index].window.is_empty() && !entries[index].empty { return }
+    let count = if entries[index].empty { 0u64 } else { 1u64 }
     while index+count < entries.len() && entries[index+count].continued { count += 1 }
     let tabs = sidebar_windows(rows, w.sidebar.active_block)
+    // A second edit can arrive while the previous row is still moving.
+    // Stop using its coordinates as soon as the tab count changes.
+    if w.sidebar.motion.tab && count != tabs.len() { w.sidebar.motion = RailMotion {} }
     let adding = tabs.len() == count+1
     if !adding && count != tabs.len()+1 { return }
     let common = std.num.min(count, tabs.len())
@@ -122,6 +150,9 @@ priv fn child_opacity(step: u64) -> u32 {
 
 priv fn advance_disclosure(mut w: Workspace, now: u64) {
     if w.sidebar.motion.pixels.is_empty() { return }
+    // The rows under a stationary pointer change during the slide and
+    // once more when the animation reaches its final layout.
+    w.sidebar.recheck_hover = true
     let m = w.sidebar.motion
     let start = m.start ?? now
     let step = (std.num.max(now, start)-start)/16_000_000
@@ -166,9 +197,24 @@ priv fn draw_disclosure(mut c: Canvas, m: RailMotion, pitch: u64) {
                 c.pixels[at+col] = composite(c.pixels[at+col], RAIL_BG, 255-alpha)
             }
         }
+        if m.tab && m.position == m.after { return }
+        let row = Vec.filled<u32>(if m.tab { m.width } else { 0u64 }, RAIL_BG)
         for y in m.position..m.bottom {
-            let src = (m.before-m.top+y-m.position)*m.width
             let dst = y*c.width+x
+            let live = y+(m.after-m.position)
+            if m.tab && live < m.bottom {
+                // Copy upward before painting the row below it. Only the
+                // overlapping part of the incoming tab needs transparency.
+                row.items.copy_from_slice(0, c.pixels.view_of(), live*c.width+x, m.width)
+                if y >= m.after { c.pixels.items.copy_from_slice(dst, row.view_of(), 0, m.width) }
+                else {
+                    for col in 0..m.width {
+                        if row[col] != RAIL_BG { c.pixels[dst+col] = row[col] }
+                    }
+                }
+                continue
+            }
+            let src = if m.tab { (live-m.bottom)*m.width } else { (m.before-m.top+y-m.position)*m.width }
             if y >= m.after {
                 c.pixels.items.copy_from_slice(dst, m.pixels.view_of(), src, m.width)
             } else {
@@ -200,7 +246,7 @@ priv fn draw_disclosure(mut c: Canvas, m: RailMotion, pitch: u64) {
         fill_rect(mut c, x, m.after, m.width, dy, RAIL_BG)
     }
     if alpha == 0 { return }
-    let lift = pitch*(255-alpha.to_u64())/765
+    let lift = if m.tab { 0u64 } else { pitch*(255-alpha.to_u64())/765 }
     let from = std.num.max(m.top, m.after-m.scroll)
     for y in std.num.min(from+lift, m.before)..m.before {
         let src = (y-m.top)*m.width

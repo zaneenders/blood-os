@@ -1,0 +1,233 @@
+namespace blood_rex
+
+test "desktop rail scales with the display and stays steady across tiling and reset" {
+    for (display, width) in [(144u64, 22u64), (160, 24), (180, 27)] {
+        let c = Client.new(112, 30, 10, 20, display)
+        assert c.sidebar_width() == width
+        c.resize(display, 40)
+        assert c.sidebar_width() == width
+        c.reset()
+        c.resize(80, 24)
+        assert c.sidebar_width() == width
+        c.resize(32, 18)
+        assert c.sidebar_width() <= 23
+    }
+}
+
+test "desktop rail hover fades only the visible controls and settles without idle repaints" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.entries = [
+        DirectoryEntry { kind: .Heading, label: "Local" },
+        DirectoryEntry { kind: .Session, id: "s", block: "b", label: "Dev", caption: Caption { title: "Shell" } }]
+    provide { TestGlyphs } {
+        assert c.render(1)
+        let original = c.state.graphics.canvas.pixels.clone()
+        c.mouse(terminal.MOUSE_MOVE, 0, 1040, 45, 0)
+        assert c.render(10) && c.state.sidebar.entering.alpha == 64
+        assert rail_wait_ms(c.state.sidebar, 10) == 16
+        assert c.render(100_000_010) && c.state.sidebar.entering.alpha == 255
+        assert rail_wait_ms(c.state.sidebar, 100_000_010) == 100
+        let full = c.state.graphics.canvas.pixels.clone()
+        assert original != full
+        c.mouse(terminal.MOUSE_MOVE, 0, 1040, 75, 0)
+        assert c.render(120_000_010)
+        assert c.state.sidebar.part == .Program && c.state.sidebar.entering.body
+        assert !c.state.sidebar.leaving.body && c.state.sidebar.leaving.alpha == 255
+        assert c.render(184_000_010)
+        assert c.state.sidebar.leaving.alpha > 0 && c.state.sidebar.leaving.alpha < 100
+        c.mouse(terminal.MOUSE_LEAVE, 0, 0, 0, 0)
+        assert c.render(200_000_010) && c.state.sidebar.hover.is_none()
+        assert c.render(340_000_010)
+        assert c.state.sidebar.leaving.row.is_none()
+        assert c.state.graphics.canvas.pixels == original
+        assert !c.render(350_000_010)
+    }
+}
+
+test "desktop rail scrollbar drags to the exact end and fades without leaking input" {
+    let c = Client.new(120, 18, 10, 20)
+    c.state.rex = true
+    c.state.sidebar = local_sidebar(true)
+    for i in 0..30u64 {
+        c.state.sidebar.entries.push(DirectoryEntry { kind: .Host, folded: true, id: "h$i", label: "Peer" })
+    }
+    c.feed(b"\x1b[?1000h\x1b[?1006h")
+    provide { TestGlyphs } {
+        c.mouse(terminal.MOUSE_SCROLL_DOWN, 0, 1040, 150, 0, 50)
+        assert c.render(1) && c.state.sidebar.scrollbar_alpha == 255
+        let layout = rail_layout(c.state)
+        let .Some(thumb) = rail_thumb(c.state.sidebar, layout, sidebar_first(c.state)) else { assert false; return }
+        assert !scrollbar_mouse(mut c.state, terminal.MOUSE_PRESS, 1192, thumb.y+4)
+        assert !scrollbar_mouse(mut c.state, terminal.MOUSE_PRESS, 1198, thumb.y+4)
+        c.mouse(terminal.MOUSE_PRESS, 0, 1196, thumb.y+4, 0)
+        assert c.state.sidebar.thumb_grab == .Some(4)
+        c.mouse(terminal.MOUSE_DRAG, 0, 200, 318, 0)
+        let (top, total) = rail_extent(c.state.sidebar, rail_layout(c.state), sidebar_first(c.state))
+        assert top == total-layout.bottom
+        c.mouse(terminal.MOUSE_DRAG, 0, 200, 0, 0)
+        assert c.state.sidebar.first == 0 && c.state.sidebar.inset == 0
+        c.mouse(terminal.MOUSE_RELEASE, 0, 200, 0, 0)
+        assert c.state.sidebar.thumb_grab.is_none() && c.take_input().is_empty()
+        assert c.render(100_000_000)
+        assert rail_wait_ms(c.state.sidebar, 700_000_000) == 40
+        assert c.render(820_000_000) && c.state.sidebar.scrollbar_alpha == 127
+        assert rail_wait_ms(c.state.sidebar, 820_000_000) == 16
+        assert c.render(900_000_000) && c.state.sidebar.scrollbar_alpha == 0
+        assert rail_wait_ms(c.state.sidebar, 900_000_000) == 100
+    }
+}
+
+test "desktop rail closing the selected tab immediately moves its only highlight to the surviving tab" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "s"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"Main"}]"#)?
+    let one = ProgramRow { window: "w1", block: "a", caption: Caption { title: "Edit" }, activity: .Idle }
+    let two = ProgramRow { window: "w2", block: "b", caption: Caption { title: "Test" }, activity: .Idle }
+    c.state.sidebar.active_block = "a"
+    c.state.sidebar.programs.insert("s", [one, two.clone()])
+    build_directory(mut c.state.sidebar, "s")
+    provide { TestGlyphs } {
+        assert c.render(1)
+        let px = 1130u64
+        assert c.frame_pixels()[79*1200+px] == 0xff2f2a3e
+        c.state.sidebar.active_block = "b"
+        tab_change(mut c.state, "s", [two.clone()])
+        c.state.sidebar.programs.insert("s", [two])
+        build_directory(mut c.state.sidebar, "s")
+        c.state.status_dirty = true
+        assert c.render(10) && c.sidebar_animating()
+        assert c.frame_pixels()[79*1200+px] == RAIL_BG
+        assert c.frame_pixels()[113*1200+px] == 0xff2f2a3e
+        assert c.state.sidebar.motion.pixels.len() == 34*229
+        assert c.render(320_000_010) && !c.sidebar_animating()
+        assert c.frame_pixels()[79*1200+px] == 0xff2f2a3e
+        assert c.frame_pixels()[113*1200+px] == RAIL_BG
+    }
+}
+
+test "desktop rail renders loading, empty and folded sessions separately and stops animating" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"Main"}]"#)?
+    build_directory(mut c.state.sidebar, "s")
+    assert c.state.sidebar.loading && c.state.sidebar.entries[1].loading
+    assert program_part(c.state, .Some(1), 118, 3, 16) == .None
+    provide { TestGlyphs } {
+        assert c.render(1)
+        let waiting = c.state.graphics.canvas.pixels.clone()
+        assert !c.render(16_000_000)
+        assert c.render(125_000_000)
+        assert waiting != c.state.graphics.canvas.pixels
+        c.state.sidebar.programs.insert("s", [])
+        build_directory(mut c.state.sidebar, "s")
+        c.state.status_dirty = true
+        assert c.render(250_000_000) && !c.state.sidebar.loading
+        let empty = c.state.graphics.canvas.pixels.clone()
+        assert empty != waiting && !c.render(375_000_000)
+        assert program_part(c.state, .Some(1), 118, 2, 5) == .AddTab
+        let _ = c.state.sidebar.collapsed.insert("s")
+        c.state.sidebar.programs.insert("s", [ProgramRow { block: "b", caption: Caption {}, activity: .Idle }])
+        build_directory(mut c.state.sidebar, "s")
+        c.state.status_dirty = true
+        assert c.render(500_000_000)
+        assert c.state.graphics.canvas.pixels != empty && !c.render(625_000_000)
+        assert program_part(c.state, .Some(1), 118, 2, 5) == .Toggle
+    }
+}
+
+test "rapid tab changes supersede the previous animation and keep the live selection" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "s"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"Main"}]"#)?
+    let one = ProgramRow { window: "w1", block: "a", caption: Caption { title: "Edit" }, activity: .Idle }
+    let two = ProgramRow { window: "w2", block: "b", caption: Caption { title: "Test" }, activity: .Idle }
+    c.state.sidebar.active_block = "b"
+    c.state.sidebar.programs.insert("s", [two.clone()])
+    build_directory(mut c.state.sidebar, "s")
+    provide { TestGlyphs } {
+        assert c.render(1)
+        c.state.sidebar.active_block = "a"
+        tab_change(mut c.state, "s", [one.clone(), two.clone()])
+        c.state.sidebar.programs.insert("s", [one.clone(), two.clone()])
+        build_directory(mut c.state.sidebar, "s")
+        c.state.status_dirty = true
+        assert c.render(10) && c.sidebar_animating()
+        assert c.state.sidebar.motion.pixels.len() == 34*229
+        assert c.render(96_000_010)
+        let y = c.state.sidebar.motion.position+17
+        assert c.frame_pixels()[y*1200+1130] == RAIL_BG
+        c.state.sidebar.active_block = "b"
+        tab_change(mut c.state, "s", [two.clone()])
+        c.state.sidebar.programs.insert("s", [two])
+        build_directory(mut c.state.sidebar, "s")
+        c.state.status_dirty = true
+        assert c.render(112_000_010) && c.state.sidebar.motion.step == 0
+        assert c.frame_pixels()[113*1200+1130] == 0xff2f2a3e
+        assert c.render(432_000_010) && !c.sidebar_animating()
+        assert c.frame_pixels()[79*1200+1130] == 0xff2f2a3e
+        assert c.frame_pixels()[113*1200+1130] == RAIL_BG
+    }
+}
+
+test "desktop rail retargets a secondary click without selecting a tab or leaking it to the PTY" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "a"
+    c.state.views[0].block_id = "one"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.entries = [DirectoryEntry { kind: .Heading, label: "SESSIONS" },
+        DirectoryEntry { kind: .Session, id: "a", label: "Dev", window: "first", block: "one", current: true },
+        DirectoryEntry { kind: .Session, id: "b", label: "Test", window: "second", block: "two" }]
+    c.feed(b"\x1b[?1000h\x1b[?1006h")
+    c.mouse(terminal.MOUSE_PRESS, 2, 1043, 75, 0)
+    c.mouse(terminal.MOUSE_RELEASE, 2, 1043, 75, 0)
+    assert c.state.actions.menu.context.window == "first"
+    c.mouse(terminal.MOUSE_PRESS, 2, 1097, 147, 0)
+    c.mouse(terminal.MOUSE_RELEASE, 2, 1097, 147, 0)
+    let popup = menu_geometry(c.state)
+    assert popup.pixels && popup.x+popup.width == 1097 && popup.y == 147
+    assert c.state.actions.menu.context.window == "second"
+    assert c.state.actions.menu.context.session == "b" && c.state.actions.menu.unlit
+    c.mouse(terminal.MOUSE_PRESS, 2, 35, 45, 0)
+    c.mouse(terminal.MOUSE_RELEASE, 2, 35, 45, 0)
+    assert !c.actions_open() && c.state.session_id == "a" && c.state.sidebar.target.is_none()
+    assert c.take_input().is_empty()
+}
+
+test "an unread background split agrees across the title bar, sidebar, activity button and tab menu" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "dev"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.current = "dev"
+    c.state.layout.windows = [
+        RexWindow { id: "one", label: "", focused: "a", zoomed: "", tiled_zoomed: "" },
+        RexWindow { id: "two", label: "", focused: "b", zoomed: "", tiled_zoomed: "" }]
+    add_view(mut c.state, 2)
+    add_view(mut c.state, 2)
+    c.state.views[2].unread = true
+    let row = DirectoryEntry { kind: .Session, id: "dev", label: "Dev", window: "two", block: "b", slot: 2, total: 2 }
+    c.state.sidebar.entries = [row.clone()]
+    assert c.tab(2) == .Some((false, true)) && c.has_unread_tabs()
+    assert tab_unread(c.state.sidebar, row, c.state.views)
+    let other = row.clone()
+    other.id = "other"
+    assert !tab_unread(c.state.sidebar, other, c.state.views)
+    let target = ContextTarget { window: "two", session: "dev" }
+    submit_tab_menu(mut c.state, target, "tab.mute")
+    assert !c.has_unread_tabs() && !tab_unread(c.state.sidebar, row, c.state.views)
+    submit_tab_menu(mut c.state, target, "tab.mute")
+    tab_menu(mut c.state, 0, 108, 3, false)
+    assert c.state.actions.menu.items[2].title == "Mark as Read"
+    c.state.actions.menu.selected = 2
+    submit_context(mut c.state)
+    assert c.tab(2) == .Some((false, false)) && !c.has_unread_tabs()
+    assert !c.state.views[2].unread && c.state.sidebar.marked.is_empty()
+}

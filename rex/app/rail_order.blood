@@ -1,0 +1,143 @@
+/// A drop addresses the server that supplied the row, and an insertion
+/// point between siblings. A blank 'before' means the end of this list.
+namespace blood_rex
+
+@derive(Copy, Eq)
+priv enum RailKind { Tab, Session, Group, Host }
+
+priv struct RailOrder {
+    priv kind: RailKind,
+    priv id: str,
+    priv parent: str = "",
+    priv host: str = "",
+    priv cached: bool = false,
+    priv revision: u64 = 0,
+    priv address: str = "",
+    priv siblings: Vec<str> = [],
+    priv scope: str = "",
+    priv before: str = "",
+}
+
+priv struct RailShift {
+    priv id: str,
+    priv before: str,
+}
+
+priv fn changed_order() -> RexError { pane_error("Sidebar changed. Drag again") }
+
+priv fn inserted(order: RailOrder) -> Vec<str> {
+    let result = Vec.new<str>()
+    for id in order.siblings {
+        if id == order.id { continue }
+        if id == order.before { result.push(order.id.clone()) }
+        result.push(id.clone())
+    }
+    if order.before.is_empty() { result.push(order.id.clone()) }
+    move result
+}
+
+// A rename within a group is harmless. A change of parent or relative
+// order can change the meaning of a drop even if both endpoints survive.
+priv fn session_order_scope(rows: std.json.Value) -> str {
+    let ids = Vec.new<str>()
+    for item in local_sessions(rows, false) {
+        ids.push(item.id.clone())
+        ids.push(session_group_name(item.label))
+    }
+    std.json.encode(ids)
+}
+
+priv fn order_plan(order: RailOrder, response: std.json.Value) -> Vec<RailShift> fails { RexError } {
+    let id = order.id
+    let before = order.before
+    if !order.siblings.contains(id) || before == id || (!before.is_empty() && !order.siblings.contains(before)) {
+        fail changed_order()
+    }
+    let steps = Vec.new<RailShift>()
+    if order.kind == .Tab {
+        let layout = rex_layout(response)
+        if layout.windows.len() != order.siblings.len() { fail changed_order() }
+        for i in 0..layout.windows.len() {
+            if layout.windows[i].id != order.siblings[i] { fail changed_order() }
+        }
+        steps.push(RailShift { id: id.clone(), before: before.clone() })
+        return move steps
+    }
+    if !response.is_array() || order.scope != session_order_scope(response) { fail changed_order() }
+    let rows = local_sessions(response, false)
+    if order.kind == .Group {
+        // Groups are inferred from labels in first-appearance order. Move
+        // each member before the same anchor, preserving its internal order.
+        let anchor = ""
+        if !before.is_empty() {
+            anchor = for row in rows {
+                if session_group_name(row.label) == before { break row.id.clone() }
+            } else { fail changed_order() }
+        }
+        for row in rows {
+            if session_group_name(row.label) == id {
+                steps.push(RailShift { id: row.id.clone(), before: anchor.clone() })
+            }
+        }
+        if steps.is_empty() { fail changed_order() }
+        return move steps
+    }
+    if order.kind != .Session { fail changed_order() }
+    let siblings = Vec.new<str>()
+    let first = rows.len()
+    let last = 0u64
+    for i in 0..rows.len() {
+        if session_group_name(rows[i].label) == order.parent {
+            first = std.num.min(first, i)
+            last = i
+            siblings.push(rows[i].id.clone())
+        }
+    }
+    if siblings != order.siblings || siblings.is_empty() { fail changed_order() }
+    if !order.parent.is_empty() && last-first+1 != siblings.len() && siblings[0] == id {
+        // Sessions created later can be interleaved with another group
+        // on the server. Moving our first member past that group would
+        // also move its heading. Regroup at the original leading slot.
+        let anchor = for i in first+1..rows.len() {
+            if session_group_name(rows[i].label) != order.parent { break rows[i].id.clone() }
+        } else { fail changed_order() }
+        for sid in inserted(order) {
+            steps.push(RailShift { id: sid.clone(), before: anchor.clone() })
+        }
+    } else {
+        let anchor = if before.is_empty() && last+1 < rows.len() { rows[last+1].id.clone() } else { before.clone() }
+        steps.push(RailShift { id: id.clone(), before: anchor })
+    }
+    move steps
+}
+
+priv fn order_call(order: RailOrder, step: RailShift) -> (str, str) {
+    if order.kind == .Tab {
+        let sid = quoted(order.parent)
+        let wid = quoted(step.id)
+        let extra = if step.before.is_empty() { "" } else { ",\"before_window_id\":${quoted(step.before)}" }
+        return ("session.move_window", "{\"session_id\":$sid,\"window_id\":$wid$extra}")
+    }
+    let sid = quoted(step.id)
+    let extra = if step.before.is_empty() { "" } else { ",\"before_session_id\":${quoted(step.before)}" }
+    ("session.move", "{\"session_id\":$sid$extra}")
+}
+
+priv fn reorder_live(mut c: RexControl, mut w: Workspace, order: RailOrder)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if c.session != w.session_id || order.host != w.sidebar.live_id || order.cached { fail changed_order() }
+    // Invalidate on rejection too. A peer may already have moved a row.
+    let data = if order.kind == .Tab {
+        let _ = c.activity.stale.insert(order.parent.clone())
+        c.activity.dirty = true
+        w.sidebar.discover = true
+        rpc(mut c, "session.view", "{\"session_id\":${quoted(order.parent)}}")?
+    } else { c.sessions_changed = true; rex_sessions(mut c)? }
+    let steps = order_plan(order, data)?
+    for step in steps {
+        let (method, args) = order_call(order, step)
+        let _ = rpc(mut c, method, args)?
+    }
+    if order.kind == .Tab && order.parent == c.session { c.changed = true }
+}

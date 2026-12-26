@@ -114,16 +114,25 @@ priv fn sidebar_search(mut c: Canvas, panel: Sidebar, x: u64, top: u64, height: 
     if active && !selected { fill_rect(mut c, x+(5+std.num.min(room, cursor))*u-edge, y, edge+1, c.ch, border) }
 }
 
+// Match the actual advances used in program_line, including an embedded
+// Unicode glyph or a scalar drawn by the terminal's fallback font.
+priv fn program_width(c: Canvas, text: str, style: u64 = 0) -> u64 {
+    if c.letters.is_empty() { return std.text.char_count(text)*c.cw }
+    let width = 0u64
+    for cp in text.chars() {
+        width += if cp >= 32 && cp <= 126 { c.letters[letter_index(cp, style)].advance }
+            else { pop_advance(c, cp) }
+    }
+    width
+}
+
 // Keep the full Codex title in the window. If the rail would clip the
 // project suffix, use the conversation name on its own.
-priv fn program_title(c: Canvas, caption: Caption, cols: u64, bold: bool) -> str {
+priv fn program_title(c: Canvas, caption: Caption, room: u64) -> str {
     let title = caption.title
     if title.is_empty() { return "Terminal" }
     if caption.codex && (try title.find(" | ")) is .Ok(at) && at != 0 {
-        let n = std.text.char_count(title)
-        let clipped = if c.letters.is_empty() || n != title.len() { n > cols }
-            else { label_width(c, title, if bold { 1 } else { 0 }) > cols*c.cw }
-        if clipped { return title[0..at].clone() }
+        if program_width(c, title) > room { return title[0..at].clone() }
     }
     title.clone()
 }
@@ -144,12 +153,11 @@ priv fn program_line(mut c: Canvas, x: u64, y: u64, room: u64, title: str, ink: 
         return
     }
     let path = program_path(title)
-    let mixed = title.len() != std.text.char_count(title)
-    let width = if mixed { pop_width(c, title) } else { label_width(c, title, 0) }
+    let width = program_width(c, title)
     let pen = x
     let color = ink
     let end = x+room
-    let fade = if width > room { std.num.min(room, 4*c.cw) } else { 0u64 }
+    let fade = if width > room { std.num.min(room/4, 3*c.cw) } else { 0u64 }
     for cp in title.chars() {
         if pen >= end { break }
         if cp == ' ' && path { color = composite(ink, background, 158) }
@@ -169,25 +177,25 @@ priv fn program_line(mut c: Canvas, x: u64, y: u64, room: u64, title: str, ink: 
     }
 }
 
-priv fn program_hint(mut c: Canvas, edge: u64, mid: u64, text: str, visible_cols: u64)
+priv fn program_hint(mut c: Canvas, edge: u64, mid: u64, text: str, visible: u64, style: u64 = 0)
     needs { Glyphs }
 {
     if text.is_empty() || edge < 8*c.cw { return }
-    let width = if c.letters.is_empty() || std.text.char_count(text) != text.len() {
-        std.text.char_count(text)*c.cw
-    } else { label_width(c, text, 1) }
-    if width <= visible_cols*c.cw { return }
+    if program_width(c, text, style) <= visible { return }
+    let width = if !c.menu_font.is_empty() && std.text.char_count(text) != text.len() {
+        pop_width(c, text)
+    } else { program_width(c, text, 1) }
     let room = std.num.min((width+c.cw-1)/c.cw, edge/c.cw-4)
     let x = edge-(room+2)*c.cw
     let h = c.ch*3/2
-    let y = std.num.max(mid, h/2)-h/2
+    let y = std.num.min(std.num.max(mid, h/2)-h/2, c.height-h)
     pill(mut c, x, y, (room+2)*c.cw, h, 0xff494256)
     pill(mut c, x+1, y+1, (room+2)*c.cw-2, h-2, 0xff302a40)
     rail_line(mut c, x+c.cw, y+(h-c.ch)/2, room, text, "", RAIL_TEXT, true)
 }
 
 priv fn session_group(mut c: Canvas, panel: Sidebar, item: DirectoryEntry, x: u64, y: u64, cols: u64,
-    cell: RailRow, pitch: u64, selected: bool, hover: bool, index: u64 = std.u64.MAX) needs { Glyphs }
+    cell: RailRow, pitch: u64, selected: bool, hover: bool, index: u64 = std.u64.MAX, unread: bool = false) needs { Glyphs }
 {
     let u = c.cw
     let h = c.ch
@@ -195,41 +203,53 @@ priv fn session_group(mut c: Canvas, panel: Sidebar, item: DirectoryEntry, x: u6
     let overview = panel.activity_view
     let header = hover && (panel.part == .Header || panel.part == .AddTab || panel.part == .Toggle)
     let hot = hover && (panel.part == .Program || panel.part == .Close)
+    let controls_alpha = control_opacity(panel, item, index, false, header)
+    let close_alpha = control_opacity(panel, item, index, true, hot)
     let cached = item.kind is .Remote
     let width = cols*u
     if cell.header != 0 {
         let indent = width*18/218
         // The session name stays anchored while the child rows change.
         let cy = y+pitch/2
-        let controls = if header && item.empty { 4u64 } else if header { 8u64 } else { 2u64 }
+        let waiting = cached && item.loading && controls_alpha == 0
+        let controls = if waiting { 6u64 } else if item.empty { 4u64 } else if controls_alpha > 0 { 8u64 } else if item.folded { 4u64 } else { 2u64 }
         let room = (width-indent-controls*u)/u
         let color = if header { RAIL_MUTED } else { 0xff716b80u32 }
         styled_line(mut c, x+indent, cy-h/2, room, entry_name(item), item.detail, color, 2)
-        if header {
-            let side = std.num.min(h, u*2)
-            let left = c.width-(if item.empty { 2u64 } else { 6u64 })*u-side/2
+        if waiting { work_dots(mut c, c.width-4*u, cy, panel.phase, RAIL_MUTED) }
+        else if controls_alpha > 0 || item.empty {
+            let side = pitch/2
+            let left = c.width-width*(if item.empty { 19u64 } else { 46u64 })/218-side/2
             let top = cy-side/2
-            let ink = if panel.part == .AddTab { RAIL_TEXT } else { RAIL_MUTED }
+            let ink = if header && panel.part == .AddTab { RAIL_TEXT } else {
+                composite(RAIL_MUTED, RAIL_BG, if item.empty { std.num.max(104u32, controls_alpha) } else { controls_alpha })
+            }
             rail_stroke(mut c, left, top, side, [4,12, 5,8, 8,5, 12,4, 16,5, 19,8, 20,12, 19,16, 16,19, 12,20, 8,19, 5,16, 4,12], ink)
             rail_stroke(mut c, left, top, side, [8,12, 16,12], ink)
             rail_stroke(mut c, left, top, side, [12,8, 12,16], ink)
         }
-        if header && !item.empty && panel.query.trim().is_empty() {
-            disclosure_arrow(mut c, panel.motion, index, item.folded, c.width-2*u, cy,
-                if panel.part == .Toggle { RAIL_TEXT } else { RAIL_MUTED })
+        if (controls_alpha > 0 || item.folded) && !item.empty && panel.query.trim().is_empty() {
+            let alpha = if item.folded { std.num.max(104u32, controls_alpha) } else { controls_alpha }
+            disclosure_arrow(mut c, panel.motion, index, item.folded, c.width-width*19/218, cy,
+                if header && panel.part == .Toggle { RAIL_TEXT } else { composite(RAIL_MUTED, RAIL_BG, alpha) })
         }
         if header && panel.hint_visible {
             if panel.part == .Toggle {
                 program_hint(mut c, x, cy, if item.folded { "Expand Session" } else { "Collapse Session" }, 0)
             } else if panel.part == .AddTab { program_hint(mut c, x, cy, "New Tab in Session", 0) }
-            else { program_hint(mut c, x, cy, item.label, room) }
+            else { program_hint(mut c, x, cy, item.label, room*u, 2) }
         }
         if cell.height == cell.header { return }
     }
+    if item.loading {
+        work_dots(mut c, x+width*28/218-u, mid, panel.phase, RAIL_MUTED)
+        rail_line(mut c, x+width*43/218, mid-h/2, cols-7, item.caption.title, "", RAIL_MUTED, false)
+        return
+    }
     let bg = if selected { 0xff2f2a3eu32 } else { RAIL_BG }
     if selected {
-        let gap = std.num.max(1u64, pitch/32)
-        let border = std.num.max(1u64, u/10)
+        let gap = std.num.max(1u64, (pitch+16)/32)
+        let border = gap
         let inset = width*10/218
         let top = y+cell.header+gap
         pill(mut c, x+inset, top, width-2*inset, pitch-2*gap, 0xff484156)
@@ -238,17 +258,15 @@ priv fn session_group(mut c: Canvas, panel: Sidebar, item: DirectoryEntry, x: u6
     let badge_x = x+width*28/218
     program_badge(mut c, badge_x, mid, pitch, item.caption)
     let ink = if selected || hot { RAIL_TEXT } else { RAIL_MUTED }
-    let close = hot && !cached && !item.block.is_empty()
+    let close = close_alpha > 0 && !cached && !item.block.is_empty()
     let muted = panel.muted.contains(item.window)
-    let marked = panel.marked.contains(item.window)
     let status = item.activity != .Idle && item.activity != .None && (!overview || item.activity != .Done)
     let reserved = if close { 3u64 } else { 0u64 }
     if muted { reserved += 3 }
     if reserved == 0 && status { reserved = 3 }
     let label_x = x+width*43/218
     let available = c.width-label_x-width*19/218-reserved*u
-    let room = available/u
-    let title = program_title(c, item.caption, room, false)
+    let title = program_title(c, item.caption, available)
     let line = if overview { mid-h*9/10 } else { mid-h/2 }
     program_line(mut c, label_x, line, available, title, ink, bg)
     if overview {
@@ -256,17 +274,18 @@ priv fn session_group(mut c: Canvas, panel: Sidebar, item: DirectoryEntry, x: u6
         let detail = if age.is_empty() { item.detail.clone() } else { age.clone() }
         styled_line(mut c, label_x, mid, cols-6, item.label, detail, 0xff847a95, 2)
     }
-    let right = c.width - 3*u
+    let right = c.width - std.num.min(3*u, width*26/218)
     let cy = if overview { line+h/2 } else { mid }
     if close {
-        if panel.part == .Close {
+        if hot && panel.part == .Close {
             let r = pitch/3
             pill(mut c, right-r, cy-r, r*2, r*2, composite(RAIL_TEXT, bg, 22))
         }
-        rail_icon(mut c, .Clear, right, cy, if panel.part == .Close { RAIL_TEXT } else { RAIL_MUTED })
+        rail_icon(mut c, .Clear, right, cy,
+            if hot && panel.part == .Close { RAIL_TEXT } else { composite(RAIL_MUTED, bg, close_alpha) }, pitch*9/16)
         right -= 3*u
     }
-    if marked {
+    if unread {
         let d = pitch/4
         let top = mid-pitch/4-d/4
         let left = badge_x+pitch/5-d/2
@@ -274,12 +293,12 @@ priv fn session_group(mut c: Canvas, panel: Sidebar, item: DirectoryEntry, x: u6
         pill(mut c, left, top, d, d, 0xff7599ff)
     }
     if muted { rail_icon(mut c, .Muted, right, cy, RAIL_MUTED) }
-    if !close && !marked && !muted && status {
+    if !close && !muted && status {
         if item.activity == .Working { work_dots(mut c, right-u, cy, panel.phase, ink) }
         else { draw_activity(mut c.pixels.view_of_mut(), c.width, right, cy, 2*u, item.activity, panel.phase) }
     }
     if hot && panel.hint_visible {
-        if panel.part == .Program { program_hint(mut c, x, cy, item.caption.title, room) }
+        if panel.part == .Program { program_hint(mut c, x, cy, item.caption.title, available) }
         if panel.part == .Close { program_hint(mut c, x, cy, if item.split && panel.activity_view { "Close Pane" } else { "Close Tab" }, 0) }
     }
 }
@@ -290,6 +309,11 @@ priv fn desktop_footer(mut c: Canvas, panel: Sidebar, x: u64, y: u64, cols: u64)
     let mid = y+h
     if !panel.message.is_empty() {
         rail_line(mut c, x+2*u, y+h/2, cols-3, panel.message, "Retry", RAIL_ACTIVE, false)
+        return
+    }
+    if panel.saving_order {
+        work_dots(mut c, x+u*5/2, mid, panel.phase, RAIL_ACTIVE)
+        rail_line(mut c, x+5*u, y+h/2, cols-6, "Saving order…", "", RAIL_MUTED, false)
         return
     }
     let focused = !panel.typing
@@ -338,7 +362,8 @@ priv fn clip_first_row(mut c: Canvas, left: u64, height: u64, inset: u64) {
     fill_rect(mut c, left, height-inset, width, inset, RAIL_BG)
 }
 
-priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, first: u64, count: u64, layout: RailLayout)
+priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, first: u64, count: u64,
+    layout: RailLayout, views: Vec<View>)
     needs { Glyphs }
 {
     let width = cols * c.cw
@@ -388,10 +413,13 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
             break
         }
         let item = panel.entries[index]
-        let selected = if desktop && panel.typing { item.current } else { index == panel.selected && selectable(item) }
+        let switching = desktop && !panel.direct_session.is_empty() && !panel.target_block.is_empty()
+        let selected = if switching { item.kind is .Remote && item.remote_session == panel.direct_session &&
+                item.block == panel.target_block && item.parent_host == panel.host_id }
+            else if desktop && panel.typing { item.current } else { index == panel.selected && selectable(item) }
         let hover = panel.hover == .Some(index) && selectable(item)
         if desktop && (item.kind is .Session || (item.kind is .Remote && !item.remote_session.is_empty())) {
-            session_group(mut c, panel, item, x, y, cols, cell, pitch, selected, hover, index)
+            session_group(mut c, panel, item, x, y, cols, cell, pitch, selected, hover, index, tab_unread(panel, item, views))
             continue
         }
         let machine = desktop && (machine_heading(item) || (item.kind is .Host && !panel.host_picker))
@@ -403,21 +431,30 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
             pill(mut c, x + inset, y + gap, width - inset - c.cw, pitch - gap * 2, background)
         }
         let heading = item.kind is .Heading
+        if desktop && item.kind is .Note && item.loading {
+            work_dots(mut c, x+width*28/218-c.cw, mid, panel.phase, RAIL_MUTED)
+            rail_line(mut c, x+width*43/218, mid-c.ch/2, cols-7, item.label, "", RAIL_MUTED, false)
+            continue
+        }
         if (desktop || preview_hosts(panel)) && item.kind is .Host && !panel.host_picker {
+            let alpha = control_opacity(panel, item, index, false, hover)
+            let controls = composite(RAIL_MUTED, RAIL_BG, alpha)
             let ink = if hover || selected { RAIL_TEXT } else { RAIL_MUTED }
-            let room = cols-(if hover { 13u64 } else { 6u64 })
+            let room = cols-(if alpha > 0 { 12u64 } else if item.loading { 10u64 } else { 6u64 })
             rail_icon(mut c, .Globe, x+width*25/218, mid, ink, pitch*7/16)
             rail_line(mut c, x+width*46/218, mid-c.ch/2, room, item.label, "", ink, true)
-            if hover {
-                rail_icon(mut c, .NewSession, c.width-6*c.cw, mid, if panel.part == .AddTab { RAIL_ACTIVE } else { RAIL_MUTED })
-                if panel.hint_visible && panel.hover_block == item.id {
+            if item.loading && alpha == 0 { work_dots(mut c, c.width-4*c.cw, mid, panel.phase, RAIL_MUTED) }
+            if alpha > 0 {
+                rail_icon(mut c, .NewSession, c.width-width*46/218, mid,
+                    if hover && panel.part == .AddTab { RAIL_ACTIVE } else { controls }, pitch*9/16)
+                if hover && panel.hint_visible && panel.hover_block == item.id {
                     if panel.part == .AddTab { program_hint(mut c, x, mid, "New session on ${item.label}", 0) }
                     else if panel.part == .Toggle {
                         program_hint(mut c, x, mid, if item.folded { "Expand host" } else { "Collapse host" }, 0)
-                    } else { program_hint(mut c, x, mid, item.label, room) }
+                    } else { program_hint(mut c, x, mid, item.label, room*c.cw, 1) }
                 }
-                disclosure_arrow(mut c, panel.motion, index, item.folded, c.width-2*c.cw, mid,
-                    if panel.part == .Toggle { RAIL_ACTIVE } else { RAIL_MUTED })
+                disclosure_arrow(mut c, panel.motion, index, item.folded, c.width-width*19/218, mid,
+                    if hover && panel.part == .Toggle { RAIL_ACTIVE } else { controls })
             }
             continue
         }
@@ -457,16 +494,20 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
             let name = if local { "Local" } else { title }
             rail_icon(mut c, if local { .Computer } else { .Globe }, x+width*27/218, mid, RAIL_MUTED, pitch*9/16)
             rail_line(mut c, x+width*46/218, mid-c.ch/2, cols-6, name, "", RAIL_MUTED, true)
-            if local && panel.hover == .Some(index) && panel.query.is_empty() && !panel.activity_view {
-                if !attached && panel.part == .AddGroup {
+            let over = panel.hover == .Some(index)
+            let alpha = control_opacity(panel, item, index, false, over)
+            if local && alpha > 0 && panel.query.is_empty() && !panel.activity_view {
+                let controls = composite(RAIL_MUTED, RAIL_BG, alpha)
+                if over && !attached && panel.part == .AddGroup {
                     let group = if c.letters.is_empty() || label_width(c, "+ Group", 2) > 6*c.cw { "Group" } else { "+ Group" }
                     styled_line(mut c, c.width-13*c.cw, mid-c.ch/2, 6, group, "", RAIL_TEXT, 2)
                 }
-                rail_icon(mut c, .NewSession, c.width-6*c.cw, mid, if panel.part == .AddTab { RAIL_ACTIVE } else { RAIL_MUTED })
-                disclosure_arrow(mut c, panel.motion, index, panel.home.hidden, c.width-2*c.cw, mid,
-                    if panel.part == .Toggle { RAIL_ACTIVE } else { RAIL_MUTED })
-                if panel.hint_visible && panel.part == .AddGroup { program_hint(mut c, x, mid, "New Session Group", 0) }
-                if panel.hint_visible && panel.part == .AddTab { program_hint(mut c, x, mid, "New Session on Local", 0) }
+                rail_icon(mut c, .NewSession, c.width-width*46/218, mid,
+                    if over && panel.part == .AddTab { RAIL_ACTIVE } else { controls }, pitch*9/16)
+                disclosure_arrow(mut c, panel.motion, index, panel.home.hidden, c.width-width*19/218, mid,
+                    if over && panel.part == .Toggle { RAIL_ACTIVE } else { controls })
+                if over && panel.hint_visible && panel.part == .AddGroup { program_hint(mut c, x, mid, "New Session Group", 0) }
+                if over && panel.hint_visible && panel.part == .AddTab { program_hint(mut c, x, mid, "New Session on Local", 0) }
             }
             continue
         }
@@ -524,14 +565,15 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
     }
     let bottom = height - 2 * c.ch
     draw_disclosure(mut c, panel.motion, pitch)
+    if desktop && panel.drag is .Some(drag) && drag.active {
+        draw_rail_drag(mut c, x, layout, drag)
+    }
     let track = bottom-start_y
-    if desktop && panel.scrollbar_until != 0 {
-        let (position, total) = rail_extent(panel, layout, first)
-        if total > track {
-            let d = std.num.max(3u64, pitch/6)
-            let length = std.num.max(d, track*track/total)
-            let start = start_y + (track-length)*std.num.min(position, total-track)/(total-track)
-            pill(mut c, c.width-d-2*edge, start, d, length, 0xff898492)
+    if desktop && panel.scrollbar_alpha > 0 {
+        if rail_thumb(panel, layout, first) is .Some(thumb) {
+            let d = thumb.width
+            let ink = if panel.thumb_grab.is_some() { RAIL_TEXT } else { 0xff898492u32 }
+            pill(mut c, c.width-d-2*edge, thumb.y, d, thumb.length, composite(ink, RAIL_BG, panel.scrollbar_alpha))
         }
     } else if !desktop && panel.entries.len() > count {
         let start = start_y + track*first/panel.entries.len()

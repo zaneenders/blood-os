@@ -121,6 +121,7 @@ priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.T
         w.py = spaces[index].desktop.py
         w.way.focused = focused
         w.client.receive_copy(w.status.clip.revision, w.status.clip.text)
+        w.client.inherit_host_order(mut spaces[index].desktop.client)
         w.redraw = true
         w.pointer_dirty = true
         if !w.home && !w.way.shown { w.client.focus(focused) }

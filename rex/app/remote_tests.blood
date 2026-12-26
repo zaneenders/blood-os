@@ -428,11 +428,19 @@ test "a dropped control connection restores matching IDs and never replays unack
         let session = client.session()
         let block = active_block(client.state)
         let prior = t.links[0].control.client_id.clone()
+        client.resume_sidebar(false)
+        remote_step(mut t, mut client)?
+        let _ = client.state.sidebar.collapsed.insert(session.clone())
+        let _ = client.state.sidebar.muted.insert("quiet-window")
+        client.state.sidebar.scrolled = true
+        build_directory(mut client.state.sidebar, session)
         client.paste("touch never")
         client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
         std.os.Libc.shutdown(rex_fd(t.links[0].control.socket), 2)?
         remote_step(mut t, mut client)?
         assert client.state.remote.offline && t.links[0].streams.is_empty()
+        assert client.state.sidebar.scrolled && client.state.sidebar.collapsed.contains(session)
+        assert client.state.sidebar.entries[client.state.sidebar.selected].id == session
         client.paste("touch offline")
         client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
         assert !input_pending(client.state.views[client.state.active])
@@ -440,6 +448,10 @@ test "a dropped control connection restores matching IDs and never replays unack
         assert !client.state.remote.offline && client.state.remote.paused
         assert client.session() == session && active_block(client.state) == block
         assert !prior.is_empty() && prior == t.links[0].control.client_id
+        assert client.state.sidebar.scrolled && client.state.sidebar.muted.contains("quiet-window")
+        assert client.state.sidebar.collapsed.contains(session)
+        assert client.state.sidebar.entries[client.state.sidebar.selected].folded
+        toggle_sidebar(mut client.state)
         client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
         client.paste("echo sent > fresh")
         client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)

@@ -4,6 +4,8 @@
 namespace blood_rex
 
 priv struct DirectoryJob {
+    priv order: Option<OrderBatch> = .None,
+    priv revision: u64 = 0,
     priv caption_block: str = "",
     priv caption_need: CaptionNeed = .None,
     priv child_session: str = "",
@@ -36,6 +38,15 @@ priv fn session_suffix(id: str) -> str {
     status_label(part)
 }
 
+// Only the spaced separator is a group. Ordinary paths and branch names
+// keep their full labels in the ungrouped section.
+priv fn session_group_name(label: str) -> str {
+    if (try label.find(" / ")) is .Ok(at) && at > 0 && at+3 < label.len() {
+        return label[0..at].clone()
+    }
+    ""
+}
+
 // Live and cached hosts must agree on group order, labels and the rows
 // between sessions. Search keeps the full label and its relevance order.
 priv fn session_rows(sessions: Vec<Session>, matches: Vec<u64>, current: str, grouped: bool) -> Vec<DirectoryEntry> {
@@ -47,10 +58,8 @@ priv fn session_rows(sessions: Vec<Session>, matches: Vec<u64>, current: str, gr
         let item = sessions[i]
         let entry = DirectoryEntry { kind: .Session, id: item.id.clone(), label: item.label.clone(),
             detail: item.suffix.clone(), current: item.id == current }
-        // A spaced separator keeps ordinary paths and branch names intact.
-        // Search remains flat and keeps the original relevance order.
-        if grouped && (try item.label.find(" / ")) is .Ok(at) && at > 0 && at+3 < item.label.len() {
-            let name = item.label[0..at].clone()
+        let name = if grouped { session_group_name(item.label) } else { "" }
+        if !name.is_empty() {
             if !indexes.contains(name) {
                 indexes.insert(name.clone(), groups.len())
                 groups.push([DirectoryEntry { kind: .Heading, label: name.clone(), group: name.clone() }])
@@ -81,6 +90,8 @@ priv fn build_sessions(mut panel: Sidebar, current: str, remote: bool) {
             if panel.query.trim().is_empty() {
                 if panel.sessions.is_array() && panel.live_host.is_empty() {
                     panel.entries.push(DirectoryEntry { kind: .NewLocal, id: "local.new", label: "New Session" })
+                } else if !panel.sessions.is_array() && panel.message != "Sessions unavailable" {
+                    panel.entries.push(DirectoryEntry { kind: .Note, label: "Loading sessions…", loading: true })
                 } else { panel.entries.push(panel_note("No sessions")) }
             }
             else {
@@ -118,11 +129,44 @@ priv fn build_sessions(mut panel: Sidebar, current: str, remote: bool) {
 }
 
 priv fn build_directory(mut panel: Sidebar, current: str) {
+    panel.tree_revision += 1
+    panel.recheck_hover = panel.embedded && panel.hover_at.is_some()
+    // A page can grow above the viewport when saved hosts answer out of
+    // order. Keep the first visible row and its sub-row offset together.
+    let anchor = if panel.embedded && panel.scrolled && !panel.activity_view &&
+        panel.query.is_empty() && panel.first < panel.entries.len() {
+        anchor_key(panel.entries[panel.first])
+    } else { "" }
+    rebuild_entries(mut panel, current)
+    panel.loading = false
+    panel.captions = 0
+    for e in panel.entries {
+        if e.loading { panel.loading = true }
+        if e.caption_need != .None { panel.captions += 1 }
+    }
+    if anchor.is_empty() { return }
+    if panel.first < panel.entries.len() && anchor_key(panel.entries[panel.first]) == anchor { return }
+    for i in 0..panel.entries.len() {
+        if anchor_key(panel.entries[i]) == anchor { panel.first = i; return }
+    }
+    panel.inset = 0
+}
+
+priv fn anchor_key(row: DirectoryEntry) -> str {
+    if row.kind is .Heading { return "heading:${row.parent_host}/${row.group}/${row.label}" }
+    if row.kind is .Session && row.continued {
+        return if row.window.is_empty() { "block:${row.block}" } else { "window:${row.window}" }
+    }
+    row.id.clone()
+}
+
+priv fn rebuild_entries(mut panel: Sidebar, current: str) {
     let restore = panel.host.is_empty() && !panel.host_id.is_empty()
     let keep = if restore { panel.host_id.clone() }
         else if panel.selected < panel.entries.len() {
             let e = panel.entries[panel.selected]
             if panel.embedded && panel.typing && e.kind is .Session { "" }
+            else if e.kind is .Remote && !e.id.is_empty() { e.id.clone() }
             else if !e.block.is_empty() { e.block.clone() } else { e.id.clone() }
         }
         else { panel.host_id.clone() }
@@ -168,7 +212,9 @@ priv fn build_directory(mut panel: Sidebar, current: str) {
         if !tree && (!panel.embedded || choosing) {
             panel.entries.push(DirectoryEntry { kind: .Heading, label: if choosing { "New session on" } else { "HOSTS" }, detail: "$count" })
         }
-        for i in 0..count {
+        let positions = host_positions(panel)
+        for slot in 0..count {
+            let i = if positions.is_empty() { slot } else { positions[slot] }
             let .Some(record) = panel.hosts.at_view(i) else { continue }
             // hosts.list returns the record directly. The CLI adds its source.
             let host = record.get_view("host") ?? record
@@ -184,7 +230,7 @@ priv fn build_directory(mut panel: Sidebar, current: str) {
                 let endpoint = value.as_str() ?? ""
                 for target in endpoint_choices(endpoint) { endpoints.push(target.clone()) }
             }
-            let key = if id.is_empty() { "host:$label" } else { id.clone() }
+            let key = host_key(host, label)
             append_host(mut panel, key, label, endpoints, choosing, mut live)
         }
         if choosing { panel.entries[start].detail = "${panel.entries.len()-start-1}" }
@@ -326,10 +372,25 @@ priv fn query_complete(mut job: DirectoryJob, now: u64) -> Option<bool> {
     .None
 }
 
+// Background polling also reports changing timestamps and process counts.
+// Only identity, order and label feed this list. Tab updates have their own
+// event stream and discovery budget.
+priv fn same_sessions(previous: std.json.Value, rows: std.json.Value) -> bool {
+    if !previous.is_array() || !rows.is_array() || previous.len() != rows.len() { return false }
+    for i in 0..rows.len() {
+        let .Some(a) = previous.at_view(i) else { return false }
+        let .Some(b) = rows.at_view(i) else { return false }
+        if text_field(a, "session_id") != text_field(b, "session_id") ||
+            text_field(a, "label") != text_field(b, "label") { return false }
+    }
+    true
+}
+
 priv fn refresh_sessions(mut panel: Sidebar, current: str, sessions: Option<std.json.Value>, now: u64) {
     panel.next_update = now + 3_000_000_000
     let .Some(rows) = sessions else {
         panel.message = "Sessions unavailable"
+        if panel.embedded && !panel.sessions.is_array() { build_directory(mut panel, current) }
         return
     }
     if panel.message == "Sessions unavailable" { panel.message = "" }
@@ -403,15 +464,39 @@ priv fn update_directory(mut panel: Sidebar, mut jobs: Vec<DirectoryJob>, mut c:
             RexError { rejected: true, .. } => .None,
             RexError { message, closed, .. } => fail RexError { message: message.clone(), closed },
         } }
-        refresh_sessions(mut panel, c.session, sessions, now)
-        changed = true
+        if !refresh && panel.embedded && !panel.entries.is_empty() && panel.deferred.is_empty() &&
+            panel.current == c.session && panel.message != "Sessions unavailable" &&
+            sessions is .Some(rows) && same_sessions(panel.sessions, rows) {
+            panel.next_update = now+3_000_000_000
+        } else {
+            refresh_sessions(mut panel, c.session, sessions, now)
+            changed = true
+        }
+    }
+    // A fold, reopen or explicit create supersedes background work. Do
+    // not wait for the old CLI timeout or consume its late reply.
+    if !jobs.is_empty() && !jobs[0].section.is_empty() && !section_job_current(panel, jobs[0]) {
+        cancel_query(mut jobs)
     }
     if jobs.is_empty() {
+        if panel.reorder is .Some(o) && o.cached {
+            let order = std.mem.replace(mut panel.reorder, .None) ?? { return changed }
+            if !start_order_job(mut jobs, panel, OrderBatch { order }, now) {
+                panel.message = "Cannot move item"
+            }
+            return true
+        }
         if (local || preview_hosts(panel)) && start_section(mut jobs, mut panel, now) { build_directory(mut panel, c.session); changed = true }
         return changed
     }
     let .Some(ok) = query_complete(mut jobs[0], now) else { return changed }
     let job = jobs.swap_remove(0) ?? { return changed }
+    if std.mem.replace(mut job.order, .None) is .Some(batch) {
+        let reply = if ok { std.json.Value.parse_bytes(job.output.view_of()) ?? .Null } else { std.json.Value.Null }
+        abort_directory(move job)
+        finish_order_job(mut jobs, mut panel, move batch, ok, reply, c.session, now)
+        return true
+    }
     if !job.section.is_empty() {
         if local || preview_hosts(panel) { finish_section(mut panel, job, ok, c.session) }
         abort_directory(move job)

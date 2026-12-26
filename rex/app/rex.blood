@@ -256,7 +256,7 @@ priv fn switch_session(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
     defer close_streams(move data)
     let screen = Workspace {
         rex: true, shell: w.shell.clone(), display_env: w.display_env.clone(),
-        embedded: w.embedded, sidebar: Sidebar { open: w.sidebar.keep_open },
+        embedded: w.embedded, rail_columns: w.rail_columns, sidebar: Sidebar { open: w.sidebar.keep_open },
         rows: w.rows, cols: w.cols, cell_width: w.cell_width, cell_height: w.cell_height, bar: w.bar,
     }
     begin_session(mut next, mut screen, target)?
@@ -331,6 +331,7 @@ priv fn resume_terminal(mut c: RexControl, mut w: Workspace, mut streams: Vec<Re
     needs { std.os.Libc, std.sys.Random } fails { RexError }
 {
     let screen = embedded_grid(w.cols, w.rows, w.cell_width, w.cell_height)
+    screen.rail_columns = w.rail_columns
     screen.remote = w.remote.clone()
     screen.remote.paused = false
     screen.shell = w.shell.clone()
@@ -396,7 +397,10 @@ priv fn rex_connected_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec
         RexError { .. } if attached && c.ended && !c.disconnected => { w.done = true; false },
         _ => ?,
     }
-    if attached && !w.detach_requested && (w.done || w.panes.empty) {
+    // A peer can close this session while one of the directory RPCs is
+    // outstanding. Handle that notification before presenting the frame,
+    // just as if it arrived in the initial control-socket read.
+    if attached && !w.detach_requested && (w.done || w.panes.empty || (c.ended && !c.disconnected)) {
         cancel_query(mut jobs)
         after_terminal_close(mut c, mut w, mut streams, opts)?
         return true
@@ -426,7 +430,9 @@ priv fn connected_work(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
             } catch {
                 RexError { .. } => {
                     w.previous_terminal = ContextTarget {}
-                    w.sidebar = Sidebar { embedded: w.embedded }
+                    let next = Sidebar { embedded: w.embedded }
+                    std.mem.swap(mut next.host_order, mut w.sidebar.host_order)
+                    w.sidebar = move next
                     w.notice = "Previous terminal unavailable. Super+Shift+T to undo or Esc to detach"
                     w.redraw = true
                 },
@@ -445,7 +451,17 @@ priv fn connected_work(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
     }
     refresh_rex(mut c, mut w, mut streams)?
     if w.done { return false }
+    // The new shell has a slot before it has a server window ID. Publish
+    // its authoritative layout before the sidebar can offer actions on it.
+    // The activity pass can then reuse this view in the same turn.
+    let adding = w.embedded && streams.len() < w.views.len() &&
+        w.views[streams.len()].block_id.is_empty()
     sync_rex(mut c, mut w, mut streams, opts.cwd)?
+    if adding && c.changed {
+        refresh_rex(mut c, mut w, mut streams)?
+        if w.done { return false }
+        if streams.len() < w.views.len() { sync_rex(mut c, mut w, mut streams, opts.cwd)? }
+    }
     let pending = service_rex(mut c, mut w, mut streams, now)?
     if w.done { return false }
     if service_actions(mut c, mut w)? { pending = true }
@@ -472,6 +488,26 @@ priv fn directory_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
 {
     let pending = work
     let size = preview_size(w)
+    let offset = if w.sidebar.reorder.is_some() || w.sidebar.saving_order { drop_offset(w) } else { Option<u64>.None }
+    if w.sidebar.reorder.is_some() {
+        let order = std.mem.replace(mut w.sidebar.reorder, .None) ?? { return pending }
+        if rail_can_order(w) {
+            if order.cached {
+                w.sidebar.reorder = .Some(move order)
+            } else {
+                try { reorder_live(mut c, mut w, order)? } catch {
+                    RexError { rejected: true, message, .. } => { w.notice = session_label(message, true) },
+                    _ => ?,
+                }
+                if order.kind == .Tab && order.parent == c.session && c.changed {
+                    refresh_rex(mut c, mut w, mut streams)?
+                    if w.done { return false }
+                }
+                pending = true
+                w.status_dirty = true
+            }
+        }
+    }
     service_context(mut c, mut w, opts.cwd)?
     if w.sidebar.rename.submit { save_rename(mut c, mut w)? }
     let queued = std.mem.replace(mut w.sidebar.after_selection, DeferredInput {})
@@ -485,7 +521,8 @@ priv fn directory_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
             else { sidebar_key(mut w, code, 0, terminal.KEY_PRESS) }
         }
     }
-    if jobs.is_empty() { start_tab_caption(mut jobs, mut w, now) }
+    if jobs.is_empty() && w.sidebar.reorder.is_none() { start_tab_caption(mut jobs, mut w, now) }
+    w.sidebar.saving_order = !jobs.is_empty() && jobs[0].order.is_some()
     w.sidebar.busy = !jobs.is_empty()
     if w.sidebar.busy && jobs[0].draining { pending = true }
     if directory_only(w) { w.sidebar.launch = "" }
@@ -526,6 +563,7 @@ priv fn directory_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
     } else if !directory_only(w) && (w.embedded || w.bar || w.sidebar.open || c.activity.watching || pane_mode(w)) {
         if update_activity(mut c, mut w, now)? { pending = true }
     }
+    restore_drop_offset(mut w, offset)
     pending
 }
 

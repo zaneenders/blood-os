@@ -1,5 +1,12 @@
 namespace blood_rex
 
+// Slots are scoped to the attached session. Other sessions and saved
+// hosts can have the same slot number, but only explicit marks apply there.
+priv fn tab_unread(panel: Sidebar, row: DirectoryEntry, views: Vec<View>) -> bool {
+    panel.marked.contains(row.window) || (row.kind is .Session && row.id == panel.current &&
+        row.slot != 0 && !panel.muted.contains(row.window) && slot_unread(views, row.slot))
+}
+
 // Don't advertise a default that Rex configuration has unbound or replaced.
 priv fn tab_hint(w: Workspace, code: u32, mods: u8, command: str, label: str) -> str {
     if !w.embedded { return "" }
@@ -20,7 +27,7 @@ priv fn tab_menu(mut w: Workspace, index: u64, col: u64, row: u64, close: bool) 
     }
     let menu = ActionMenu { kind: .Context, context: move target, target: active_block(w) }
     let muted = w.sidebar.muted.contains(e.window)
-    let marked = w.sidebar.marked.contains(e.window)
+    let marked = tab_unread(w.sidebar, e, w.views)
     menu.items.push(RexCommand { id: "tab.rename", title: "Rename Tab…" })
     menu.items.push(RexCommand { id: "tab.mute", title: if muted { "Unmute Tab" } else { "Mute Tab" } })
     menu.items.push(RexCommand { id: "tab.mark",
@@ -48,7 +55,16 @@ priv fn submit_tab_menu(mut w: Workspace, target: ContextTarget, op: str) {
     if op == "tab.mute" {
         if !w.sidebar.muted.remove(id) { let _ = w.sidebar.muted.insert(id.clone()) }
     } else if op == "tab.mark" {
-        if !w.sidebar.marked.remove(id) { let _ = w.sidebar.marked.insert(id.clone()) }
+        let read = w.sidebar.marked.remove(id)
+        for i in 0..w.layout.windows.len() {
+            if w.layout.windows[i].id != id { continue }
+            if read || (!w.sidebar.muted.contains(id) && slot_unread(w.views, i+1)) {
+                for v in mut w.views { if v.slot == i+1 { v.unread = false } }
+                read = true
+            }
+            break
+        }
+        if !read { let _ = w.sidebar.marked.insert(id.clone()) }
     } else if op == "tab.rename" {
         begin_menu(mut w, ActionMenu { kind: .Argument, context: target.clone(), target: active_block(w),
             title: "Rename Tab", operation: "tab.rename", hint: target.label.clone(),

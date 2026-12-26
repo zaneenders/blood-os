@@ -1,0 +1,80 @@
+namespace blood_rex
+
+// An outgoing control may still be visible, but only program_part at
+// the current pointer location can accept input. A session heading and
+// its first tab share a directory index and fade independently.
+priv struct RailFade {
+    priv row: Option<u64> = .None,
+    priv body: bool = false,
+    priv id: str = "",
+    priv start: u64 = 0,
+    priv from: u32 = 0,
+    priv alpha: u32 = 0,
+}
+
+// A quiet shell can normally poll at 100 ms. During a fade that interval
+// would skip nearly the whole animation. Sleep through the thumb hold and
+// wake on the first fading frame, even without any more pointer events.
+priv fn rail_wait_ms(p: Sidebar, now: u64) -> u64 {
+    if p.drag is .Some(d) && d.active { return 16 }
+    if !p.motion.pixels.is_empty() || p.leaving.row.is_some() ||
+        (p.entering.row.is_some() && p.entering.alpha < 255) { return 16 }
+    let wait = 100u64
+    if p.scrollbar_until != 0 && p.thumb_grab.is_none() {
+        let left = std.num.max(now, p.scrollbar_until)-now
+        if left <= 160_000_000 { return 16 }
+        wait = std.num.min(wait, (left-160_000_000+999_999)/1_000_000)
+    }
+    if !p.hint_visible && p.hint_at > now {
+        wait = std.num.min(wait, (p.hint_at-now+999_999)/1_000_000)
+    }
+    if p.loading || p.working || p.saving_order { wait = std.num.min(wait, (125_000_000-now%125_000_000+999_999)/1_000_000) }
+    wait
+}
+
+priv fn fade_value(fade: RailFade, now: u64, entering: bool) -> u32 {
+    let elapsed = std.num.max(now, fade.start)-fade.start
+    let duration = if entering { 96_000_000u64 } else { 128_000_000u64 }
+    let t = std.num.min(elapsed, duration)*255/duration
+    let remaining = ((255-t)*(255-t)/255).to_u32()
+    if entering { 255-(255-fade.from)*remaining/255 } else { fade.from*remaining/255 }
+}
+
+priv fn advance_hover(mut w: Workspace, now: u64) {
+    let p = w.sidebar
+    let row = if p.open && p.part != .None && desktop_list(p, content_rows(w)) { p.hover } else { Option<u64>.None }
+    let body = p.part == .Program || p.part == .Close
+    if row.is_none() && p.entering.row.is_none() && p.leaving.row.is_none() { return }
+    if row != p.entering.row || (row.is_some() && (body != p.entering.body || p.hover_block != p.entering.id)) {
+        let from = if row.is_some() && row == p.leaving.row && body == p.leaving.body &&
+            p.hover_block == p.leaving.id { fade_value(p.leaving, now, false) } else { 0u32 }
+        if p.entering.row.is_some() {
+            w.sidebar.leaving = std.mem.replace(mut w.sidebar.entering, RailFade {})
+            w.sidebar.leaving.start = now
+            w.sidebar.leaving.from = w.sidebar.leaving.alpha
+        } else if from > 0 { w.sidebar.leaving = RailFade {} }
+        if row.is_some() {
+            w.sidebar.entering = RailFade { row, body, id: w.sidebar.hover_block.clone(),
+                start: now, from: std.num.max(64u32, from) }
+        }
+        w.status_dirty = true
+    }
+    if w.sidebar.entering.row.is_some() && w.sidebar.entering.alpha < 255 {
+        let alpha = fade_value(w.sidebar.entering, now, true)
+        if alpha != w.sidebar.entering.alpha { w.sidebar.entering.alpha = alpha; w.status_dirty = true }
+    }
+    if w.sidebar.leaving.row.is_some() {
+        let alpha = fade_value(w.sidebar.leaving, now, false)
+        if alpha != w.sidebar.leaving.alpha { w.sidebar.leaving.alpha = alpha; w.status_dirty = true }
+        if alpha == 0 { w.sidebar.leaving = RailFade {} }
+    }
+}
+
+priv fn control_opacity(panel: Sidebar, item: DirectoryEntry, index: u64, body: bool, hovered: bool) -> u32 {
+    if hovered {
+        if panel.entering.row == .Some(index) && panel.entering.body == body { return panel.entering.alpha }
+        return 255
+    }
+    let out = panel.leaving
+    if out.row == .Some(index) && out.body == body && out.id == hover_id(item) { out.alpha } else { 0 }
+}

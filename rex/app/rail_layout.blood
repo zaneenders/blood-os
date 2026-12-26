@@ -115,14 +115,41 @@ priv fn pan_rail(mut w: Workspace, first: u64, down: bool, pixels: u64) -> bool 
     let next = if down { std.num.min(top+std.num.min(pixels, limit), limit) }
         else { std.num.max(top, pixels)-pixels }
     if next == top { return false }
+    seek_rail(mut w, layout, next)
+}
+
+// Background directory updates anchor to the first visible entry. On a
+// user drop that entry may be the one being moved: keep the pixel offset
+// instead, including a partially clipped row.
+priv fn drop_offset(w: Workspace) -> Option<u64> {
+    if !w.sidebar.open || !w.sidebar.scrolled { return .None }
+    let layout = rail_layout(w)
+    if !layout.tree { return .None }
+    .Some(rail_extent(w.sidebar, layout, sidebar_first(w)).0)
+}
+
+priv fn restore_drop_offset(mut w: Workspace, offset: Option<u64>) {
+    let .Some(y) = offset else { return }
+    let layout = rail_layout(w)
+    if !w.sidebar.open || !w.sidebar.scrolled || !layout.tree { return }
+    let (top, total) = rail_extent(w.sidebar, layout, sidebar_first(w))
+    let next = std.num.min(y, total-std.num.min(total, layout.bottom))
+    if next != top && seek_rail(mut w, layout, next) {
+        w.sidebar.recheck_hover = true
+        w.status_dirty = true
+    }
+}
+
+priv fn seek_rail(mut w: Workspace, layout: RailLayout, next: u64) -> bool {
+    let offset = next
     for i in 0..w.sidebar.entries.len() {
         let height = rail_row(w.sidebar, layout, i).height
-        if next < height {
+        if offset < height {
             w.sidebar.first = i
-            w.sidebar.inset = next
+            w.sidebar.inset = offset
             return true
         }
-        next -= height
+        offset -= height
     }
     false
 }

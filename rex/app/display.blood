@@ -189,8 +189,13 @@ priv fn render_embedded(mut w: Workspace, mut out: std.bytes.Bytes) needs { Glyp
         }
     }
     if w.sidebar.open && w.cols >= 32 && content_rows(w) >= 6 {
+        if w.sidebar.motion.departing.is_some() {
+            let cols = sidebar_cols(w)
+            let pitch = rail_layout(w).pitch
+            cache_departing_tab(mut w.graphics.canvas, mut w.sidebar, cols, pitch)
+        }
         native_sidebar(mut w.graphics.canvas, w.sidebar, sidebar_cols(w), content_rows(w),
-            sidebar_first(w), sidebar_rows(w, true), rail_layout(w))
+            sidebar_first(w), sidebar_rows(w, true), rail_layout(w), w.views)
     } else if w.sidebar.open && sidebar_cols(w) > 0 {
         out.clear()
         draw_sidebar(mut out, w, 0)

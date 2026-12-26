@@ -56,7 +56,9 @@ priv fn focus_search(mut w: Workspace) {
     if !w.sidebar.open { toggle_sidebar(mut w) }
     if !w.sidebar.host.is_empty() {
         // Leave a remote preview without giving the local shell a focus pulse.
-        w.sidebar = Sidebar { open: true, embedded: true }
+        let next = Sidebar { open: true, embedded: true }
+        std.mem.swap(mut next.host_order, mut w.sidebar.host_order)
+        w.sidebar = move next
     } else if w.sidebar.typing {
         focus_event(mut w.views[w.active], false)
         w.sidebar.typing = false
@@ -64,6 +66,7 @@ priv fn focus_search(mut w: Workspace) {
     w.sidebar.scrolled = false
     w.sidebar.inset = 0
     w.sidebar.hover = .None
+    w.sidebar.hover_at = .None
     w.redraw = true
 }
 

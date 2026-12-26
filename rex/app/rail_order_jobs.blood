@@ -1,0 +1,95 @@
+/// For a visible but inactive server, use the directory's bounded worker.
+/// Read, validate, move, then read back. Never attach a terminal or retry
+/// a write on a different endpoint, even if the original one goes away.
+namespace blood_rex
+
+priv struct OrderBatch {
+    priv order: RailOrder,
+    priv shifts: Vec<RailShift> = [],
+    priv sent: u64 = 0,
+}
+
+priv fn order_endpoint(p: Sidebar, o: RailOrder) -> bool {
+    if !o.cached || !p.open || !p.host.is_empty() || !p.pending_host.is_empty() || o.address.is_empty() { return false }
+    if o.host.is_empty() { return !p.live_host.is_empty() && !p.home.hidden && o.address.starts_with("unix:///") }
+    let i = section_index(p, o.host) ?? { return false }
+    let g = p.expanded[i]
+    if g.hidden || g.failed || g.checking.is_some() || o.host == p.live_id || o.revision != g.revision ||
+        g.endpoint >= g.endpoints.len() || g.endpoints[g.endpoint] != o.address { return false }
+    for row in p.entries {
+        if row.kind is .Host && row.id == o.host && row.endpoints == g.endpoints { return true }
+    }
+    false
+}
+
+priv fn start_order_job(mut jobs: Vec<DirectoryJob>, p: Sidebar, move batch: OrderBatch, now: u64) -> bool
+    needs { std.sys.Process }
+{
+    let o = batch.order
+    if !jobs.is_empty() || !order_endpoint(p, o) { return false }
+    let cmd = std.sys.command("rex")
+    cmd.args = ["--autostart=false", "--timeout=2s", "--color=never", "--server=${o.address}", "api", "call"]
+    if batch.sent < batch.shifts.len() {
+        let (method, args) = order_call(o, batch.shifts[batch.sent])
+        cmd.args.push(move method)
+        cmd.args.push(move args)
+        batch.sent += 1
+    } else if o.kind == .Tab {
+        cmd.args.push("--session=${o.parent}")
+        cmd.args.push("session.view")
+    } else { cmd.args.push("session.list") }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) ?? { return false }
+    jobs.push_linear(DirectoryJob { child: move child, order: .Some(move batch), deadline: now + 5_000_000_000 })
+    true
+}
+
+priv fn apply_order_reply(mut group: HostSection, o: RailOrder, rows: std.json.Value) {
+    if o.kind == .Tab { accept_tabs(mut group, o.parent, rows); return }
+    // Reordering the same set of sessions does not invalidate every
+    // window and caption on that host. Refresh only on membership change.
+    let ids = Set.new<str>()
+    for item in local_sessions(group.sessions, false) { let _ = ids.insert(item.id.clone()) }
+    for item in local_sessions(rows, false) {
+        if !ids.remove(item.id) && !group.id.is_empty() { accept_sessions(mut group, group.endpoint, rows); return }
+    }
+    if !ids.is_empty() && !group.id.is_empty() { accept_sessions(mut group, group.endpoint, rows) }
+    else { group.sessions = rows.clone() }
+}
+
+priv fn finish_order_job(mut jobs: Vec<DirectoryJob>, mut p: Sidebar, move batch: OrderBatch, ok: bool,
+    response: std.json.Value, current: str, now: u64) needs { std.sys.Process }
+{
+    if !order_endpoint(p, batch.order) { return }
+    if !ok {
+        p.message = "Could not move item"
+        if section_index(p, batch.order.host) is .Some(i) { recheck_section(mut p, i) }
+        build_directory(mut p, current)
+        return
+    }
+    // A move may legitimately return no payload. Only list and view
+    // responses are used to populate the directory.
+    if batch.shifts.is_empty() || batch.sent > batch.shifts.len() {
+        let o = batch.order
+        let rows = if o.kind == .Tab { response.clone() } else { field(response, "sessions") }
+        if (o.kind == .Tab && !field(rows, "windows").is_array()) || (o.kind != .Tab && !rows.is_array()) {
+            p.message = "Could not refresh order"
+            return
+        }
+        let steps = if batch.shifts.is_empty() { try { order_plan(o, rows)? } catch {
+            RexError { .. } => { p.message = "Sidebar changed. Drag again"; [] },
+        } } else { Vec.new<RailShift>() }
+        if steps.is_empty() {
+            if o.host.is_empty() { apply_order_reply(mut p.home, o, rows) }
+            else if section_index(p, o.host) is .Some(i) { apply_order_reply(mut p.expanded[i], o, rows) }
+            build_directory(mut p, current)
+            return
+        }
+        batch.shifts = move steps
+    } else if batch.sent == batch.shifts.len() {
+        // Next request reads back the final authoritative order.
+        batch.sent += 1
+    }
+    if !start_order_job(mut jobs, p, move batch, now) { p.message = "Could not move item" }
+}

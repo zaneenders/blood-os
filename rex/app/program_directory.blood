@@ -61,6 +61,11 @@ priv fn sync_programs(mut c: RexControl, mut w: Workspace, ready: bool, mut budg
         if w.sidebar.programs.get_view(sid) is .Some(previous) {
             if previous == rows { continue }
             if rows.len() != previous.len() { tab_change(mut w, sid, rows) }
+            else if !dirty && patch_programs(mut w.sidebar, sid, rows) {
+                w.sidebar.programs.insert(sid.clone(), move rows)
+                w.status_dirty = true
+                continue
+            }
         }
         w.sidebar.programs.insert(sid.clone(), move rows)
         dirty = true
@@ -72,6 +77,34 @@ priv fn sync_programs(mut c: RexControl, mut w: Workspace, ready: bool, mut budg
         w.status_dirty = true
     }
     pending
+}
+
+// Activity and shell titles can change many times between layout changes.
+// Patch only the affected session when the displayed tabs still match.
+// Search results and the activity overview can change membership or order.
+priv fn patch_programs(mut panel: Sidebar, sid: str, rows: Vec<ProgramRow>) -> bool {
+    if panel.activity_view || !panel.query.is_empty() || panel.host_picker { return false }
+    if panel.collapsed.contains(sid) { return true }
+    let tabs = sidebar_windows(rows, panel.active_block)
+    let first = for i in 0..panel.entries.len() {
+        if panel.entries[i].kind is .Session && panel.entries[i].id == sid { break i }
+    } else { return false }
+    let end = first+tabs.len()
+    if end > panel.entries.len() || (end < panel.entries.len() && panel.entries[end].continued) { return false }
+    for i in 0..tabs.len() {
+        let row = panel.entries[first+i]
+        if !(row.kind is .Session) || row.id != sid || row.window != tabs[i].window ||
+            row.block != tabs[i].block { return false }
+    }
+    for i in 0..tabs.len() {
+        panel.entries[first+i].caption = tabs[i].caption.clone()
+        panel.entries[first+i].activity = tabs[i].activity
+        panel.entries[first+i].updated = tabs[i].updated
+        panel.entries[first+i].split = tabs[i].split
+        panel.entries[first+i].slot = tabs[i].slot
+        panel.entries[first+i].total = tabs[i].total
+    }
+    true
 }
 
 priv fn program_matches(panel: Sidebar, sessions: Vec<Session>, query: str) -> Vec<u64> {
@@ -154,7 +187,8 @@ priv fn expand_programs(mut panel: Sidebar) {
         if rows.is_empty() {
             let placeholder = item.clone()
             placeholder.empty = panel.programs.contains(item.id)
-            placeholder.caption.title = if placeholder.empty { "New Tab" } else { "Loading..." }
+            placeholder.loading = !placeholder.empty
+            placeholder.caption.title = if placeholder.empty { "New Tab" } else { "Loading tabs…" }
             panel.entries.push(move placeholder)
             continue
         }
@@ -238,10 +272,14 @@ priv fn toggle_activity_view(mut w: Workspace) -> bool {
     w.sidebar.activity_view = overview
     w.sidebar.first = if overview { 0 } else { w.sidebar.saved_first }
     w.sidebar.inset = if overview { 0 } else { w.sidebar.saved_inset }
-    w.sidebar.scrolled = !overview
+    // The previous entries belong to a different list. Restore the saved
+    // viewport only after rebuilding the session tree.
+    w.sidebar.scrolled = false
     w.sidebar.hover = .None
+    w.sidebar.hover_at = .None
     w.sidebar.action = .None
     build_directory(mut w.sidebar, current)
+    w.sidebar.scrolled = !overview
     w.status_dirty = true
     true
 }

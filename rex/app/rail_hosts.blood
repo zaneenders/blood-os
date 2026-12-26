@@ -1,0 +1,65 @@
+namespace blood_rex
+
+// Saved hosts come from multiple directories (including read-only Lua
+// entries). Their presentation order belongs to this desktop. Store only
+// the stable IDs used by the directory, never addresses or credentials.
+priv struct HostOrder {
+    priv ids: Vec<str> = [],
+    priv loaded: bool = false,
+    priv dirty: bool = false,
+}
+
+pub fn Client.host_order_loaded(c: Client) -> bool { c.state.sidebar.host_order.loaded }
+
+pub fn Client.restore_host_order(mut c: Client, move ids: Vec<str>) {
+    let changed = c.state.sidebar.host_order.ids != ids
+    c.state.sidebar.host_order = HostOrder { loaded: true, ids: move ids }
+    if changed && c.state.sidebar.open && c.state.sidebar.hosts.is_array() {
+        build_directory(mut c.state.sidebar, c.state.session_id)
+        c.state.status_dirty = true
+    }
+}
+
+// Spaces have independent clients. Carry the display preference (and
+// any as-yet unsaved change) to the space that will draw the next frame.
+pub fn Client.inherit_host_order(mut c: Client, mut previous: Client) {
+    if !previous.host_order_loaded() { return }
+    c.restore_host_order(previous.state.sidebar.host_order.ids.clone())
+    c.state.sidebar.host_order.dirty = std.mem.replace(mut previous.state.sidebar.host_order.dirty, false)
+}
+
+pub fn Client.take_host_order(mut c: Client) -> Option<Vec<str>> {
+    if !std.mem.replace(mut c.state.sidebar.host_order.dirty, false) { return .None }
+    .Some(c.state.sidebar.host_order.ids.clone())
+}
+
+priv fn reorder_hosts(mut w: Workspace, order: RailOrder) {
+    let offset = drop_offset(w)
+    w.sidebar.host_order = HostOrder { ids: inserted(order), loaded: true, dirty: true }
+    build_directory(mut w.sidebar, w.session_id)
+    restore_drop_offset(mut w, offset)
+    w.status_dirty = true
+}
+
+priv fn host_key(host: std.json.Value, label: str) -> str {
+    let id = text_field(host, "id")
+    if id.is_empty() { "host:$label" } else { id.clone() }
+}
+
+priv fn host_positions(p: Sidebar) -> Vec<u64> {
+    let result = Vec.new<u64>()
+    if p.host_order.ids.is_empty() { return move result }
+    let positions = Map.new<str, u64>()
+    for i in 0..p.hosts.len() {
+        let record = p.hosts.at_view(i) ?? { continue }
+        let host = record.get_view("host") ?? record
+        let name = session_label(text_field(host, "label").trim(), true)
+        positions.insert(host_key(host, name), i)
+    }
+    let placed = Set.new<u64>()
+    for id in p.host_order.ids {
+        if positions.get_cloned(id) is .Some(i) && placed.insert(i) { result.push(i) }
+    }
+    for i in 0..p.hosts.len() { if !placed.contains(i) { result.push(i) } }
+    move result
+}

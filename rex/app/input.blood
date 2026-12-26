@@ -133,6 +133,10 @@ priv fn replay_input(mut w: Workspace, events: Vec<PendingInput>) {
 
 priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin = KeyOrigin {}) {
     if kind == terminal.KEY_RELEASE { key_up(mut w, code, mods, shifted, origin); return }
+    if w.sidebar.drag.is_some() {
+        cancel_rail_drag(mut w)
+        if code == terminal.KEY_ESCAPE { return }
+    }
     if !w.sidebar.closing.block.is_empty() { w.sidebar.closing = ContextTarget {} }
     if !remote_blocked(w) && actions_open(w) && action_key(mut w, code, mods, kind, shifted, origin) { return }
     if remote_key(mut w, code, mods, kind) { return }
@@ -143,6 +147,7 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
     }
     if kind == terminal.KEY_PRESS {
         hide_pointer(mut w.pointer)
+        w.sidebar.hover_at = .None
         if w.sidebar.open && (w.sidebar.hover is .Some(_) || w.sidebar.action != .None) {
             w.sidebar.hover = .None
             w.sidebar.action = .None

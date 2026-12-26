@@ -131,8 +131,11 @@ priv fn embedded_grid(cols: u64, rows: u64, cw: u64, ch: u64) -> Workspace {
     Workspace { cols, rows, cell_width: cw, cell_height: ch, embedded: true, bar: false, native_keys: true }
 }
 
-pub fn Client.new(cols: u64, rows: u64, cw: u64, ch: u64) -> Client {
+pub fn Client.new(cols: u64, rows: u64, cw: u64, ch: u64, display_cols: u64 = 0) -> Client {
     let state = embedded_grid(cols, rows, cw, ch)
+    // Use the display scale once, independent of floating, tiled or full
+    // screen window width. The reference rail is 218 of 1470 points.
+    if display_cols > 0 { state.rail_columns = std.num.clamp((display_cols*218+735)/1470, 22u64, 27u64) }
     add_view(mut state, 1)
     Client { state: move state }
 }
@@ -159,6 +162,8 @@ pub fn Client.request_detach(mut c: Client) {
 
 pub fn Client.reset(mut c: Client) {
     let next = Client.new(c.cols(), c.rows(), c.state.cell_width, c.state.cell_height)
+    next.state.rail_columns = c.state.rail_columns
+    std.mem.swap(mut c.state.sidebar.host_order, mut next.state.sidebar.host_order)
     std.mem.swap(mut c.state.graphics.canvas.letters, mut next.state.graphics.canvas.letters)
     std.mem.swap(mut c.state.graphics.canvas.menu_font, mut next.state.graphics.canvas.menu_font)
     c = move next
@@ -192,6 +197,7 @@ pub fn Transport.attach(mut t: Transport, mut client: Client, selection: str, mo
     errdefer close_streams(move data)
     let w = client.state
     let screen = embedded_grid(w.cols, w.rows, w.cell_width, w.cell_height)
+    screen.rail_columns = w.rail_columns
     screen.shell = t.shell.clone()
     screen.display_env = t.display_env.clone()
     // Give the first shell the correct PTY size before it draws its prompt.
@@ -226,6 +232,7 @@ pub fn Transport.attach(mut t: Transport, mut client: Client, selection: str, mo
     t.detach()
     std.mem.swap(mut client.state.graphics.canvas.letters, mut screen.graphics.canvas.letters)
     std.mem.swap(mut client.state.graphics.canvas.menu_font, mut screen.graphics.canvas.menu_font)
+    std.mem.swap(mut client.state.sidebar.host_order, mut screen.sidebar.host_order)
     client.state = move screen
     t.links.push_linear(Attachment { control: move next, streams: move data, directory: Vec.new_linear<DirectoryJob>() })
 }
@@ -301,6 +308,7 @@ pub fn Client.paste(mut c: Client, text: str) {
 }
 
 pub fn Client.focus(mut c: Client, focused: bool) {
+    if !focused { cancel_rail_drag(mut c.state) }
     if previewing(c.state) {
         c.state.sidebar.preview.suspended = !focused
         if focused { c.state.sidebar.preview.next_frame = 0 }
@@ -325,6 +333,9 @@ pub fn Client.resize(mut c: Client, cols: u64, rows: u64) {
     screen_size(mut c.state, cols, rows)
 }
 
+// A synthetic release on lost capture must never commit a pending drop.
+pub fn Client.cancel_sidebar_drag(mut c: Client) { cancel_rail_drag(mut c.state) }
+
 pub fn Client.render(mut c: Client, now: u64) -> bool needs { Glyphs } {
     if c.state.done { return false }
     if !c.state.panes.shrinking.is_empty() {
@@ -336,14 +347,18 @@ pub fn Client.render(mut c: Client, now: u64) -> bool needs { Glyphs } {
             c.state.redraw = true
         }
     }
-    if c.state.sidebar.scrollbar_until == std.u64.MAX {
-        c.state.sidebar.scrollbar_until = now+650_000_000
-    } else if c.state.sidebar.scrollbar_until != 0 && now >= c.state.sidebar.scrollbar_until {
-        c.state.sidebar.scrollbar_until = 0
-        c.state.status_dirty = true
-    }
+    advance_rail_drag(mut c.state, now)
+    advance_scrollbar(mut c.state, now)
     advance_disclosure(mut c.state, now)
     update_program_hint(mut c.state, now)
+    advance_hover(mut c.state, now)
+    if c.state.sidebar.open && (c.state.sidebar.loading || c.state.sidebar.working || c.state.sidebar.saving_order) {
+        let phase = now/125_000_000%8
+        if c.state.sidebar.phase != phase {
+            c.state.sidebar.phase = phase
+            c.state.status_dirty = true
+        }
+    }
     if !paint(mut c.state, mut c.out, now) { return false }
     render_embedded(mut c.state, mut c.out)
     true

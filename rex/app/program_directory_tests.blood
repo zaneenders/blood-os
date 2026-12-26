@@ -1,5 +1,39 @@
 namespace blood_rex
 
+test "stationary sidebar pointer follows refreshed rows without restarting unchanged hints" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "s"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.programs.insert("s", [
+        ProgramRow { block: "one", caption: Caption { title: "Build" }, activity: .Idle }])
+    c.state.sidebar.programs.insert("next", [
+        ProgramRow { block: "two", caption: Caption { title: "Shell" }, activity: .Idle }])
+    let sessions = std.json.Value.parse(r#"[{"session_id":"s","label":"Dev"},{"session_id":"next","label":"Main"}]"#)?
+    refresh_sessions(mut c.state.sidebar, "s", .Some(sessions), 1)
+    c.mouse(terminal.MOUSE_MOVE, 0, 1170, 75, 0)
+    update_program_hint(mut c.state, 10)
+    assert c.state.sidebar.part == .Close && c.state.sidebar.hover_block == "one"
+    build_directory(mut c.state.sidebar, "s")
+    update_program_hint(mut c.state, 400_000_000)
+    assert c.state.sidebar.hint_visible
+    let _ = c.state.sidebar.collapsed.insert("s")
+    build_directory(mut c.state.sidebar, "s")
+    update_program_hint(mut c.state, 410_000_000)
+    assert c.state.sidebar.hover == .Some(2) && c.state.sidebar.part == .Toggle
+    assert !c.state.sidebar.hint_visible
+    c.mouse(terminal.MOUSE_PRESS, 2, 1040, 75, 0)
+    assert sidebar_popup(c.state.actions.menu)
+    c.mouse(terminal.MOUSE_PRESS, 0, 1170, 15, 0)
+    c.mouse(terminal.MOUSE_RELEASE, 0, 1170, 15, 0)
+    assert !actions_open(c.state) && !c.state.sidebar.home.hidden
+    assert c.state.sidebar.hover == .Some(0) && c.state.sidebar.part == .Toggle
+    c.mouse(terminal.MOUSE_LEAVE, 0, 0, 0, 0)
+    build_directory(mut c.state.sidebar, "s")
+    update_program_hint(mut c.state, 900_000_000)
+    assert c.state.sidebar.hover.is_none() && !c.state.sidebar.hint_visible
+}
+
 test "a collapsed session stays compact across refresh, search and activity until expanded" {
     let c = Client.new(120, 32, 10, 20)
     c.state.rex = true
@@ -32,6 +66,8 @@ test "a collapsed session stays compact across refresh, search and activity unti
     c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
     assert c.state.sidebar.entries[1].folded
     c.mouse(terminal.MOUSE_PRESS, 0, 1040, 54, 0)
+    assert c.state.sidebar.entries[1].folded
+    c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 54, 0)
     assert c.state.sidebar.entries[1].block == "other" && c.state.sidebar.entries[2].block == "next"
     assert c.state.sidebar.entries[3].current && !selecting_session(c.state.sidebar)
 }

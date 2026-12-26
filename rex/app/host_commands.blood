@@ -250,7 +250,10 @@ priv fn submit_host_menu(mut w: Workspace, target: ContextTarget, op: str) {
     for i in 0..w.sidebar.entries.len() {
         let e = w.sidebar.entries[i]
         if !(e.kind is .Host) || e.id != target.session || e.label != target.label { continue }
-        if op == "host.new" { browse_host(mut w, i, true) }
+        if op == "host.new" {
+            if w.embedded && !w.sidebar.host_picker { create_in_section(mut w, i) }
+            else { browse_host(mut w, i, true) }
+        }
         else if op == "host.disconnect" {
             toggle_host_section(mut w, i, true)
         } else {
