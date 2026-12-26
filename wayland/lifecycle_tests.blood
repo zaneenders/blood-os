@@ -9,11 +9,10 @@ test "decoration changes follow the acknowledged configure and the next commit" 
         test_surface(mut c, 10)?
         test_request(mut c, 2, 2, [11,10], mut seq)?
         test_request(mut c, 11, 1, [12], mut seq)?
-        test_request(mut c, 9, 1, [13,12], mut seq)?
-        test_request(mut c, 13, 1, [1], mut seq)?
         test_request(mut c, 10, 6, [], mut seq)?
         let first = c.serial
-        test_request(mut c, 13, 2, [], mut seq)?
+        test_request(mut c, 9, 1, [13,12], mut seq)?
+        test_request(mut c, 13, 1, [1], mut seq)?
         let second = c.serial
         test_request(mut c, 11, 4, [first], mut seq)?
         test_request(mut c, 10, 1, [4,0,0], mut seq)?
@@ -21,6 +20,11 @@ test "decoration changes follow the acknowledged configure and the next commit" 
         assert !c.surfaces[0].decorated
         test_request(mut c, 11, 4, [second], mut seq)?
         assert !c.surfaces[0].decorated
+        test_request(mut c, 10, 6, [], mut seq)?
+        assert c.surfaces[0].decorated
+        test_request(mut c, 13, 2, [], mut seq)?
+        let reset = c.serial
+        test_request(mut c, 11, 4, [reset], mut seq)?
         test_request(mut c, 10, 6, [], mut seq)?
         assert c.surfaces[0].decorated
         test_request(mut c, 13, 0, [], mut seq)?
@@ -55,6 +59,49 @@ priv fn map_test_window(mut c: Peer, sid: u32, popup_parent: u32, mut seq: u64)
     test_request(mut c, sid+1, 4, [token], mut seq)?
     test_request(mut c, sid, 1, [4,0,0], mut seq)?
     test_request(mut c, sid, 6, [], mut seq)?
+}
+
+test "minimized windows follow the mapped toplevel and close only the requested scope" {
+    provide { std.sys.SystemFs, Linux, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-minimized")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Server.open("${tmp.path()}/display", 64, 48, false)?
+        defer Server.close(move s)
+        s.peers.push(window_peer()?)
+        s.peers.push(window_peer()?)
+        map_test_window(mut s.peers[0], 10, 0, mut s.sequence)?
+        map_test_window(mut s.peers[0], 20, 0, mut s.sequence)?
+        map_test_window(mut s.peers[1], 30, 0, mut s.sequence)?
+        select_front(mut s)
+        let front = s.generation()
+        let id = s.peers[0].surfaces[0].order
+        let list = Vec.new<WindowInfo>()
+        assert !s.sync_minimized(mut list) && !s.close_minimized(id, true)
+        test_request(mut s.peers[0], 12, 13, [], mut s.sequence)?
+        assert s.sync_minimized(mut list) && list.len() == 1 && list[0].order == id
+        assert !s.sync_minimized(mut list)
+        s.peers[0].surfaces[0].title = "Second title"
+        assert s.sync_minimized(mut list) && list[0].title == "Second title"
+        s.peers[0].io.tx.clear()
+        s.peers[1].io.tx.clear()
+        assert s.close_minimized(id, false)
+        assert event_at(s.peers[0].io.tx.view_of(), 12, 1)?.is_some()
+        assert event_at(s.peers[0].io.tx.view_of(), 22, 1)?.is_none()
+        assert !s.sync_minimized(mut list) && s.generation() == front
+        s.peers[0].io.tx.clear()
+        assert s.close_minimized(id, true)
+        assert event_at(s.peers[0].io.tx.view_of(), 12, 1)?.is_some()
+        assert event_at(s.peers[0].io.tx.view_of(), 22, 1)?.is_some()
+        assert s.peers[1].io.tx.is_empty() && s.generation() == front
+        assert s.focus_window(id)
+        assert s.sync_minimized(mut list) && list.is_empty()
+        s.window_action(s.generation(), .Minimize)
+        assert s.sync_minimized(mut list) && list.len() == 1 && list[0].order != id
+        assert !s.close_minimized(id, true)
+        test_request(mut s.peers[0], 10, 1, [0,0,0], mut s.sequence)?
+        test_request(mut s.peers[0], 10, 6, [], mut s.sequence)?
+        assert s.sync_minimized(mut list) && list.is_empty()
+    }
 }
 
 test "Qt can destroy and recreate a tooltip on the same surface with a fresh configure" {

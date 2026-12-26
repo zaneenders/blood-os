@@ -47,7 +47,7 @@ const scenes={
  'Session header':[still('header','Hover session'),...motion('collapse','Collapse'),...motion('expand','Expand')],
  'Tab rename':[still('01-hover','Hover tab'),still('02-tab-menu','Right-click'),still('03-rename','Enter a draft'),still('04-cleared','Escape · clear'),still('05-dismissed','Escape · dismiss')],
  'Floating pane':[still('06-floating','Floating terminal'),...motion('minimize','Minimize',8),still('08-chip','Chip'),still('09-restored','Click chip · restored')],
- 'Window':[still('09-restored','Rex window'),still('10-thumbnail','Click yellow control'),still('11-window','Click thumbnail')]
+ 'Window':[still('09-restored','Rex window'),still('10-minimized','Click yellow control'),still('11-window','Click the Rex icon beside the space number')]
 };
 let frames=[], index=0, tick=0, refURL='', video=null, offset=null;
 function stop(){

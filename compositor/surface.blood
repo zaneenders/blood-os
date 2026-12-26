@@ -14,6 +14,9 @@ priv struct Workspace {
     priv after_space: WaitingInput = WaitingInput {},
     priv tiles: Tiles = Tiles {},
     priv switcher: Switcher = Switcher {},
+    priv min_menu: Option<MinMenu> = .None,
+    priv background_close: Option<(MinimizedId,bool)> = .None,
+    priv menu_right_press: bool = false,
     priv launcher: Launcher = Launcher {},
     priv desktop_press: bool = false,
     priv way: WayView = WayView {},
@@ -99,6 +102,7 @@ priv fn size_window(mut w: Workspace, maximize: bool) {
 }
 
 priv fn owns_shortcut(w: Workspace, code: u32, mods: u8, origin: blood_rex.KeyOrigin = blood_rex.KeyOrigin {}) -> bool {
+    if w.min_menu.is_some() { return true }
     if tile_shortcut(w, code, mods) || close_pane_shortcut(w, code, mods) { return true }
     if window_shortcut(w, code, mods).is_some() || (w.minimized && code == terminal.KEY_TAB && console.window_modifier(mods)) { return true }
     if desktop_shortcut(w, code, mods) || w.launcher.open { return true }
@@ -132,6 +136,7 @@ priv fn accept_waiting(mut q: WaitingInput, bytes: u64) -> bool {
 }
 
 priv fn desktop_paste(mut w: Workspace, text: str) {
+    if w.min_menu.is_some() { return }
     if w.next_space != 0 {
         if accept_waiting(mut w.after_space, text.len()) { w.after_space.events.push(.Paste(text.clone())) }
         return
@@ -191,6 +196,15 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
     origin: blood_rex.KeyOrigin = blood_rex.KeyOrigin {}) {
     if code == terminal.KEY_ESCAPE && mods == (terminal.MOD_CTRL | terminal.MOD_ALT) && kind == terminal.KEY_PRESS {
         w.done = true
+        return
+    }
+    if w.min_menu is .Some(menu) {
+        if kind == terminal.KEY_RELEASE { return }
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+            min_menu_move(mut w, code == terminal.KEY_DOWN)
+        } else if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS {
+            min_menu_select(mut w, menu, menu.selected, false)
+        } else if code == terminal.KEY_ESCAPE { dismiss_min_menu(mut w) }
         return
     }
     if w.switcher.until != 0 && kind == terminal.KEY_PRESS && code != terminal.KEY_TAB {
@@ -362,6 +376,7 @@ priv fn inside(w: Workspace) -> bool {
 priv fn wheel(mut w: Workspace, delta: f64, mods: u8) {
     if w.capture == .Toolbar { return }
     if !std.f64.is_finite(delta) || delta == 0.0 { return }
+    if w.min_menu.is_some() { min_menu_move(mut w, delta > 0.0); return }
     if w.launcher.open { launch_move(mut w, delta > 0.0); return }
     if w.way.shown { way_scroll(mut w, 0, delta*120.0); return }
     let panel = w.picker.open
@@ -403,7 +418,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
         .Reset => reset_pointer(mut w),
         .Wheel(value) => wheel(mut w, value / 120.0, mods),
         .Scroll { value, finger } => {
-            if !w.way.shown || w.launcher.open { wheel(mut w, value / 12.0, mods) }
+            if !w.way.shown || w.launcher.open || w.min_menu.is_some() { wheel(mut w, value / 12.0, mods) }
             else if finger && w.way.browser { browser_scroll(mut w, value) }
             else { way_scroll(mut w, if finger { 1 } else { 2 }, value) }
         },
@@ -411,7 +426,9 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
             if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
             let on_add = w.picker.open && over_bounds(w, new_button(w))
             let on_close = w.picker.open && over_bounds(w, hide_button(w))
-            let old_control = window_hit(w, bar_controls(w))
+            let spaces = space_bar(w)
+            let old_control = window_hit(w, spaces.controls)
+            let old_icon = minimized_hit(w, spaces)
             let hover_capture = capture_hit(w)
             let hover_tray = tray_hit(w)
             let was_title = !w.home && inside(w) && w.py.to_u64() < f.y + bar
@@ -419,6 +436,15 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
             w.px = std.num.clamp(if absolute { x } else { w.px + x * speed }, 0.0, (w.width - 1).to_f64())
             w.py = std.num.clamp(if absolute { y } else { w.py + y * speed }, 0.0, (w.height - 1).to_f64())
             w.pointer_dirty = true
+            if w.min_menu is .Some(menu) {
+                if min_menu_hit(w, menu) is .Some(index) && index != menu.selected {
+                    let next = menu
+                    next.selected = index
+                    w.min_menu = .Some(next)
+                    w.redraw = true
+                }
+                return
+            }
             if hover_tray != tray_hit(w) { w.redraw = true }
             if w.launcher.open {
                 if launch_hit(w) is .Some(index) && index != w.launcher.selected {
@@ -429,7 +455,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
             }
             if hover_capture != capture_hit(w) { w.redraw = true }
             if w.capture == .Toolbar { return }
-            if old_control != window_hit(w, bar_controls(w)) { w.redraw = true }
+            if old_control != window_hit(w, spaces.controls) || old_icon != minimized_hit(w, spaces) { w.redraw = true }
             if w.way.shown {
                 way_mouse(mut w, 0, false)
                 return
@@ -457,6 +483,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
                 let owned = std.mem.replace(mut w.desktop_press, false)
                 if !down && owned { return }
             }
+            if min_menu_button(mut w, code, down) { return }
             if down && code == 0x110 && w.switcher.until != 0 {
                 for i in 0..switch_count(w) {
                     if !over_bounds(w, switch_card(w, i)) { continue }
@@ -503,11 +530,12 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
                 zone_search(mut w, "")
                 return
             }
-            let strip = space_strip(w)
-            if down && code == 0x110 && w.capture != .Toolbar && over_bounds(w, strip) {
+            let spaces = space_bar(w)
+            if down && code == 0x110 && w.capture != .Toolbar && over_bounds(w, spaces.strip) {
                 w.desktop_press = true
-                let slot = (w.px.to_u64()-strip.x)/(3*w.cell_width)
-                request_space(mut w, visible_spaces(w)[slot])
+                for number in visible_spaces(w) {
+                    if over_bounds(w, spaces.items[number-1]) { request_space(mut w, number); break }
+                }
                 return
             }
             if down && code == 0x110 && tile_click(mut w) { w.desktop_press = true; return }
@@ -529,11 +557,6 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
             }
             if w.picker.open {
                 if code == 0x110 { picker_click(mut w) }
-                return
-            }
-            if code == 0x110 && rex_thumbnail(w) is .Some(card) && over_bounds(w, card) {
-                w.desktop_press = true
-                launch_rex(mut w)
                 return
             }
             if !inside(w) { return }

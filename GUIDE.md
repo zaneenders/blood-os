@@ -177,16 +177,20 @@ To start a shell, click **+** beside a saved host. An empty host also shows **Ne
 
 Session creation, switching, renaming and file actions now use that host. **Super+Shift+L** returns to the original local session. If a disconnect interrupts input, check the terminal before pressing **Enter** to resume. See [saved hosts and recovery](rex/CLIENT.md#saved-hosts-and-recovery).
 
-Hover over the red, yellow and green controls beside the Blood OS icon to see their symbols. These controls operate the focused Wayland app or maximized Rex window. A floating Rex window keeps them in its title bar. Browsers may also draw their own buttons inside the tab strip.
+The active space number shares a rounded highlight with the red, yellow and green window controls. Hover over the controls to see their symbols. They operate the focused Wayland app or maximized Rex window. When the space numbers are hidden, the controls sit beside the Blood OS icon. A floating Rex window keeps them in its title bar. Browsers may also draw their own buttons inside the tab strip.
 
 | Button | Action | Shortcut |
 | --- | --- | --- |
 | Red | Close the focused window | **Alt+F4** |
-| Yellow | Minimize. Use **Command+Tab** to bring the window back | **Command+M** |
+| Yellow | Minimize to an icon beside the space number | **Command+M** |
 | Green | Enter or leave full screen within the desktop work area | **Control+Command+F** |
 | Option-click green | Zoom or restore the window | **Command+Enter** |
 
-**Command+Q** asks the focused Wayland client to close all its windows on this connection. The client can prompt you to save changes.
+Minimized windows keep running. Hover over an icon to see the window title. Click to switch to its space and restore the window, or use **Command+Tab** in that space. If the icons run out of room, click the count or **…** in the bar for a list. Scroll or use the arrow keys to select a window.
+
+Right-click an icon or a window in the list for **Restore**, **Close** or **Quit**. **Close** asks the app to close just that window. **Quit** asks the Wayland client to close all its windows on that connection, like **Command+Q**. The icon stays until the window closes or is restored. If an app needs you to save changes, restore it to answer the prompt.
+
+In Rex, **Close** hides the window and **Quit** detaches the client. Your Rex sessions keep running. In `--standalone` mode, the menu marks **Quit** as **End local shells**. It hangs up that space's local shells, so save your work first.
 
 **Super+Shift+Space** returns from an app or switches between Rex and the desktop while the shell keeps running. **Ctrl+Alt+Esc** exits the desktop and ends a graphical login. **Ctrl+Alt+Fn** switches virtual consoles.
 

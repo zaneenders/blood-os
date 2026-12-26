@@ -49,7 +49,9 @@ Click the Wi-Fi, Bluetooth and battery icons or search for them in Settings.
 Super+Shift+5 opens screen capture. Enter saves a screenshot, R starts recording.
 Press Super+Shift+5 again to stop. Esc dismisses the toolbar.
 Captures go to ~/Pictures/Screenshots and ~/Videos/Recordings.
-Drag the title bar to move. Super+Enter or the square toggles maximize.
+Drag the title bar to move. Super+Enter toggles maximize.
+Yellow or Super+M minimizes to the bar. Click the icon to restore it.
+Right-click a minimized icon to restore, close or quit.
 Caps Lock acts as Left Ctrl on the native desktop.
 Ctrl+Alt+Esc returns to the console. Ctrl+] detaches from a Rex session.
 """
@@ -112,7 +114,8 @@ priv fn live(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, 
         refresh_catalog(mut w, mut transport, wl, spaces, mut indexes, painted)
         let indexed = host.now()
         preference_turn(mut w, mut wall)
-        update_occupancy(mut w, w.space, transport.active() || w.way.front != 0)
+        let title = minimized_rex_title(w)
+        publish_space(mut w, wl, w.space, transport.active() || w.way.front != 0, title)
         clipboard_turn(mut clips, mut w, mut wl, rendered)
         RadioLoop.tick(mut radios, mut w, rendered)
         let composed = host.now()
@@ -173,7 +176,7 @@ priv fn changed_regions(mut frame: Canvas, w: Workspace) -> Vec<Bounds> {
     if !w.native_desktop { return [] }
     let size = frame.ch*3/2
     let here = box(w.px.to_u64(), w.py.to_u64(), size, size)
-    if w.way.shown && !w.launcher.open && w.capture != .Toolbar && w.way.cursor is .Some(sprite) {
+    if client_pointer(w) && w.way.cursor is .Some(sprite) {
         let (x,y,width,height) = sprite.bounds(frame.width, frame.height, here.x, here.y)
         here = box(x,y,width,height)
     }
@@ -185,11 +188,16 @@ priv fn changed_regions(mut frame: Canvas, w: Workspace) -> Vec<Bounds> {
     [box(0, 0, frame.width, client_bounds(w).y), area, old, here]
 }
 
+priv fn client_pointer(w: Workspace) -> bool {
+    w.way.shown && !w.launcher.open && w.min_menu.is_none() && w.capture != .Toolbar &&
+        w.py.to_u64() >= 2*w.cell_height
+}
+
 priv fn paint_pointer(mut frame: Canvas, w: Workspace) {
     if !w.native_desktop { return }
     let x = w.px.to_u64()
     let y = w.py.to_u64()
-    if w.way.shown && !w.launcher.open && w.capture != .Toolbar && w.way.cursor is .Some(sprite) {
+    if client_pointer(w) && w.way.cursor is .Some(sprite) {
         sprite.draw(mut frame.pixels, mut frame.under, frame.width, x, y, false)
         return
     }
@@ -201,7 +209,7 @@ priv fn paint_pointer(mut frame: Canvas, w: Workspace) {
         for i in x..right { frame.under.push(frame.pixels[j * frame.width + i]) }
     }
     let area = client_bounds(w)
-    if w.rex && !w.home && !w.launcher.open && !w.picker.open && !w.way.shown &&
+    if w.rex && !w.home && !w.launcher.open && !w.picker.open && !w.way.shown && w.min_menu.is_none() &&
         x >= area.x && y >= area.y && x < area.x+area.w && y < area.y+area.h &&
         w.client.resize_axis(x-area.x, y-area.y) is .Some(vertical) && size >= 12 {
         // Stay inside the pointer backing store so restoring it leaves no trails.
@@ -222,7 +230,7 @@ priv fn restore_pointer(mut frame: Canvas, w: Workspace) {
     if !w.native_desktop { return }
     let x = w.px.to_u64()
     let y = w.py.to_u64()
-    if w.way.shown && !w.launcher.open && w.capture != .Toolbar && w.way.cursor is .Some(sprite) {
+    if client_pointer(w) && w.way.cursor is .Some(sprite) {
         sprite.draw(mut frame.pixels, mut frame.under, frame.width, x, y, true)
         return
     }

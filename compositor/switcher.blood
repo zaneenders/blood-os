@@ -5,7 +5,7 @@ priv struct Switcher {
     priv cards: Vec<wayland.WindowInfo> = [], priv icons: Vec<Vec<u32>> = [],
 }
 
-priv fn app_icon(app: str, catalog: Catalog) -> Vec<u32> needs { std.sys.Fs, std.sys.Env } {
+priv fn app_icon(app: str, catalog: Catalog, side: u64 = 24) -> Vec<u32> needs { std.sys.Fs, std.sys.Env } {
     let name = std.text.lower(app)
     if name.contains("chromium") { name = "chromium" }
     for item in catalog.apps {
@@ -26,12 +26,12 @@ priv fn app_icon(app: str, catalog: Catalog) -> Vec<u32> needs { std.sys.Fs, std
     for path in paths {
         let data = std.sys.Fs.read_regular_bounded(path, 524288) ?? continue
         let icon = image.decode(data.view_of(), image.Caps { max_pixels: 512*512 }) ?? continue
-        let scaled = image.resize(icon, 24, 24) ?? continue
+        let scaled = image.resize(icon, side.to_u32(), side.to_u32()) ?? continue
         let pixels = Vec.new<u32>()
-        for j in 0..576u64 {
+        for j in 0..side*side {
             let i = j*4
-            let rgb = 0xff000000 | (scaled.pixels[i].to_u32()<<16) | (scaled.pixels[i+1].to_u32()<<8) | scaled.pixels[i+2].to_u32()
-            pixels.push(mix(0xff282335, rgb, scaled.pixels[i+3].to_u32()))
+            let rgb = (scaled.pixels[i].to_u32()<<16) | (scaled.pixels[i+1].to_u32()<<8) | scaled.pixels[i+2].to_u32()
+            pixels.push((scaled.pixels[i+3].to_u32()<<24) | rgb)
         }
         return move pixels
     }
@@ -63,12 +63,16 @@ priv fn show_switcher(mut w: Workspace, server: wayland.Server, now: u64) needs 
     w.redraw = true
 }
 
-priv fn preview_pixels(mut c: Canvas, b: Bounds, pixels: Vec<u32>, width: u64, height: u64) {
+priv fn preview_pixels(mut c: Canvas, b: Bounds, pixels: Vec<u32>, width: u64, height: u64, transparent: bool = false) {
     if pixels.len() != width*height || b.x+b.w > c.width || b.y+b.h > c.height { return }
     for y in 0..b.h {
         let row = (b.y+y)*c.width+b.x
         let src = y*height/b.h*width
-        for x in 0..b.w { c.pixels[row+x] = pixels[src+x*width/b.w] }
+        for x in 0..b.w {
+            let pixel = pixels[src+x*width/b.w]
+            if transparent && (pixel>>24) < 255 { c.pixels[row+x] = mix(c.pixels[row+x],pixel,pixel>>24) }
+            else { c.pixels[row+x] = pixel }
+        }
     }
 }
 
@@ -82,7 +86,7 @@ priv fn draw_switcher(mut c: Canvas, w: Workspace) needs { Display } {
         preview_pixels(mut c, box(b.x+cw,b.y+cw,b.w-2*cw,b.h-3*ch), win.preview, 192, 120)
         let y = b.y+b.h-2*ch
         let icon = w.switcher.icons[i]
-        if !icon.is_empty() { preview_pixels(mut c, box(b.x+cw,y,2*cw,2*cw), icon, 24, 24) }
+        if !icon.is_empty() { preview_pixels(mut c, box(b.x+cw,y,2*cw,2*cw), icon, 24, 24, true) }
         else if win.local { label(mut c, b.x+cw, y, ">_", accent(w), 1) }
         else { symbol(mut c, b.x+cw, y, 2*cw, '🌐', SESSION_INK) }
         let title = if win.local { w.client.window_caption() } else if win.title.is_empty() { win.app.clone() } else { win.title.clone() }

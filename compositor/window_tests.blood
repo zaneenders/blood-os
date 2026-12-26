@@ -10,7 +10,9 @@ test "Rex and Wayland share desktop controls even with client-side decorations" 
     w.way.shown = true
     w.way.generation = 42
     assert bar_controls(w).x == controls.x && bar_controls(w).w == controls.w
-    assert controls.w != 0 && controls.x+controls.w <= space_strip(w).x
+    let active = space_bar(w).items[w.space-1]
+    assert controls.w != 0 && controls.x >= active.x+3*w.cell_width
+    assert controls.x+controls.w <= active.x+active.w
     assert controls.x+controls.w <= capture_bar_button(w).x
     for action in [wayland.WindowAction.Close, .Minimize, .Fullscreen] {
         let b = window_button(controls, action)
@@ -22,6 +24,35 @@ test "Rex and Wayland share desktop controls even with client-side decorations" 
     }
     w.capture = .Toolbar
     assert bar_controls(w).w == 0
+}
+
+test "desktop controls follow the active space and leave adjacent spaces clickable" {
+    let w = sample()
+    toggle_size(mut w)
+    let cw = w.cell_width
+    for n in [1u64,4,9] { update_occupancy(mut w, n, true) }
+    for active in [1u64,4,9] {
+        w.space = active
+        let x = 5*cw
+        for n in [1u64,4,9] {
+            let item = space_bar(w).items[n-1]
+            assert item.x == x
+            if n == active {
+                let buttons = bar_controls(w)
+                assert item.w == 11*cw && buttons.x == x+3*cw+cw/2
+                assert buttons.x+buttons.w < x+item.w
+            } else { assert item.w == 3*cw }
+            click_at(mut w, x+cw, w.cell_height)
+            let expected = if n == active { 0u64 } else { n }
+            assert w.next_space == expected
+            w.next_space = 0
+            x += item.w
+        }
+        assert x == space_bar(w).end
+    }
+    w.way.dedicated = true
+    w.way.shown = true
+    assert space_bar(w).strip.w == 0 && bar_controls(w).x == 5*cw
 }
 
 test "native window shortcuts bypass the client and keep Ctrl Alt F4 for the console" {

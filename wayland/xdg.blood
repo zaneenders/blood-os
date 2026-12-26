@@ -64,7 +64,7 @@ priv fn configure(mut c: Peer, i: u64) fails { Invalid } {
         b.push_u32_le(states.len().to_u32()*4)
         put_words(mut b, states.view_of())
         packet(mut c.io, s.role, 0, b)
-        if s.decoration != 0 { event(mut c.io, s.decoration, 0, [if s.server_frame { 2 } else { 1 }]) }
+        if s.decoration != 0 { event(mut c.io, s.decoration, 0, [2]) }
     } else if popup {
         let r = s.desired
         event(mut c.io, s.role, 0, [bits(r.x), bits(r.y), bits(r.w), bits(r.h)])
@@ -76,7 +76,7 @@ priv fn configure(mut c: Peer, i: u64) fails { Invalid } {
     c.surfaces[i].configured = true
     c.surfaces[i].configures.push(token)
     if !popup {
-        let frame = c.surfaces[i].decoration != 0 && c.surfaces[i].server_frame
+        let frame = c.surfaces[i].decoration != 0
         c.surfaces[i].frame_modes.push(frame)
     }
 }

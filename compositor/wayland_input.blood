@@ -7,6 +7,7 @@ priv enum WayEvent {
     Scroll { x: i64, y: i64, source: u32, value: i64, steps: i64 },
     ReleaseKeys,
     Mouse { x: i64, y: i64, button: u32, down: bool },
+    CloseMinimized { target: u64, quit: bool },
     Window { target: u64, action: wayland.WindowAction }, Next, Leave,
 }
 
@@ -161,7 +162,7 @@ priv fn desktop_console_input(mut k: console.Keys, mut w: Workspace, data: [u8])
     k.window_keys = true
     if !w.way.enabled { console.input(mut k, mut w, data); return }
     for n in 0..data.len {
-        if !w.way.shown || w.capture == .Toolbar || w.launcher.open || w.next_space != 0 {
+        if !w.way.shown || w.capture == .Toolbar || w.launcher.open || w.min_menu.is_some() || w.next_space != 0 {
             console.input(mut k, mut w, data[n..n+1])
             if w.done { break }
             continue

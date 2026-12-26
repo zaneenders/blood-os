@@ -1,0 +1,152 @@
+namespace desktop
+
+// A target opens the three window actions. With no target, list every
+// minimized window on displays too narrow to show all the icons.
+@derive(Copy)
+priv struct MinMenu {
+    priv target: Option<MinimizedId>, priv x: u64,
+    priv first: u64 = 0, priv selected: u64 = 0,
+}
+
+priv fn min_menu_count(w: Workspace, menu: MinMenu) -> u64 {
+    if menu.target.is_some() { 3 } else { space_bar(w).count }
+}
+
+priv fn min_menu_rows(w: Workspace, menu: MinMenu) -> u64 {
+    std.num.min(min_menu_count(w, menu), std.num.min(9u64, (w.rows-6)/2))
+}
+
+priv fn min_menu_bounds(w: Workspace, menu: MinMenu) -> Bounds {
+    let cw = w.cell_width
+    let ch = w.cell_height
+    let width = std.num.min(34u64,w.cols-2)*cw
+    let x = std.num.clamp(menu.x, 2*cw, w.width-width)-cw
+    box(x,2*ch+ch/4,width,(3+2*min_menu_rows(w, menu))*ch)
+}
+
+priv fn min_row(w: Workspace, menu: MinMenu, row: u64) -> Bounds {
+    let b = min_menu_bounds(w, menu)
+    let ch = w.cell_height
+    box(b.x+w.cell_width/2, b.y+ch*5/2+row*2*ch, b.w-w.cell_width, 2*ch)
+}
+
+priv fn min_menu_hit(w: Workspace, menu: MinMenu) -> Option<u64> {
+    for i in 0..min_menu_rows(w, menu) {
+        if over_bounds(w, min_row(w, menu, i)) { return .Some(menu.first+i) }
+    }
+    .None
+}
+
+priv fn min_list_item(w: Workspace, index: u64) -> Option<MinimizedId> {
+    let at = index
+    for n in 1..10u64 {
+        let count = minimized_count(w, n)
+        if at < count { return .Some(minimized_at(w, n, at)) }
+        at -= count
+    }
+    .None
+}
+
+priv fn open_min_menu(mut w: Workspace, target: Option<MinimizedId>) {
+    reset_pointer(mut w)
+    w.switcher = Switcher {}
+    if w.way.shown { w.way.events.push(.ReleaseKeys) }
+    w.min_menu = .Some(MinMenu { target, x: w.px.to_u64() })
+    w.redraw = true
+}
+
+priv fn dismiss_min_menu(mut w: Workspace) {
+    if w.min_menu.is_none() { return }
+    w.min_menu = .None
+    w.redraw = true
+}
+
+priv fn min_menu_move(mut w: Workspace, down: bool) {
+    let .Some(menu) = w.min_menu else { return }
+    let count = min_menu_count(w, menu)
+    let rows = min_menu_rows(w, menu)
+    if count == 0 { dismiss_min_menu(mut w); return }
+    if down { menu.selected = (menu.selected+1)%count }
+    else { menu.selected = (menu.selected+count-1)%count }
+    if menu.selected < menu.first { menu.first = menu.selected }
+    if menu.selected >= menu.first+rows { menu.first = menu.selected+1-rows }
+    w.min_menu = .Some(menu)
+    w.redraw = true
+}
+
+priv fn min_menu_select(mut w: Workspace, menu: MinMenu, index: u64, right: bool) {
+    dismiss_min_menu(mut w)
+    if menu.target is .Some(id) {
+        if right || !minimized_exists(w, id) { return }
+        if index == 0 { restore_minimized(mut w, id) }
+        else if id.space == w.space { close_minimized(mut w, id.order, index == 2) }
+        else { w.background_close = .Some((id,index == 2)) }
+    } else if min_list_item(w, index) is .Some(id) {
+        if right { open_min_menu(mut w, .Some(id)) }
+        else { restore_minimized(mut w, id) }
+    }
+}
+
+priv fn min_menu_button(mut w: Workspace, code: u32, down: bool) -> bool {
+    let right = code == 0x111
+    if right && !down && std.mem.replace(mut w.menu_right_press, false) { return true }
+    if w.min_menu is .Some(menu) {
+        if !down { return true }
+        if right { w.menu_right_press = true }
+        if code == 0x110 { w.desktop_press = true }
+        if (right || code == 0x110) && min_menu_hit(w, menu) is .Some(index) {
+            min_menu_select(mut w, menu, index, right)
+        } else { dismiss_min_menu(mut w) }
+        return true
+    }
+    if !down || (!right && code != 0x110) || w.launcher.open || w.py.to_u64() >= 2*w.cell_height { return false }
+    let bar = space_bar(w)
+    let target = minimized_hit(w, bar)
+    if target.is_none() && !over_bounds(w, bar.overflow) { return false }
+    if right { w.menu_right_press = true } else { w.desktop_press = true }
+    w.switcher = Switcher {}
+    if !right && target is .Some(id) { restore_minimized(mut w, id) }
+    else { open_min_menu(mut w, target) }
+    true
+}
+
+priv fn draw_min_menu(mut c: Canvas, w: Workspace, menu: MinMenu) needs { Display } {
+    // The overlay replaces client pixels. Repaint the whole frame on
+    // dismissal even when the client itself hasn't drawn anything new.
+    c.rex_space = 0
+    c.scene_space = 0
+    c.content_damage = .None
+    let b = min_menu_bounds(w, menu)
+    let cw = c.cw
+    let ch = c.ch
+    let rows = min_menu_rows(w, menu)
+    let count = min_menu_count(w, menu)
+    pill(mut c, b, ch/2, 0xff201b2c, 0xff584c69, std.num.max(1u64,cw/10))
+    if menu.target is .Some(id) {
+        draw_min_icon(mut c, w, id, box(b.x+cw/2,b.y,3*cw,2*ch))
+        clipped_label(mut c,b.x+4*cw,b.y+ch/2,minimized_title(w,id),b.w/cw-5,SESSION_INK,1)
+    } else {
+        label(mut c,b.x+cw,b.y+ch/2,"Minimized windows",SESSION_INK,1)
+        let pos = "${menu.selected+1}/$count"
+        label(mut c,b.x+b.w-(pos.len()+1)*cw,b.y+ch/2,pos,SESSION_MUTED,0)
+    }
+    rect(mut c,b.x+cw,b.y+2*ch,b.w-2*cw,1,0xff453c54)
+    for row in 0..rows {
+        let r = min_row(w, menu, row)
+        let i = menu.first+row
+        if i == menu.selected { rounded(mut c,r,ch/3,0xff533752,0xff432f47) }
+        if menu.target is .Some(target) {
+            let name = if i == 0 { "Restore" } else if i == 1 { "Close" } else { "Quit" }
+            let detail = if i == 0 { "Space ${target.space}" }
+                else if i == 1 { if target.order == 0 { "Hide window" } else { "This window" } }
+                else if target.order != 0 { "All app windows" }
+                else if w.rex { "Detach client" } else { "End local shells" }
+            label(mut c,r.x+cw,r.y+ch/2,name,if i == 2 { 0xffff9da6 } else { SESSION_INK },0)
+            label(mut c,r.x+r.w-(detail.len()+1)*cw,r.y+ch/2,detail,SESSION_MUTED,0)
+        } else if min_list_item(w, i) is .Some(id) {
+            label(mut c,r.x+cw,r.y+ch/2,"${id.space}",accent(w),1)
+            draw_min_icon(mut c,w,id,box(r.x+2*cw,r.y,3*cw,2*ch))
+            clipped_label(mut c,r.x+6*cw,r.y+ch/2,minimized_title(w,id),r.w/cw-7,SESSION_INK,0)
+        }
+    }
+}

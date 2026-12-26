@@ -1,0 +1,145 @@
+/// The bar, pointer hit tests and hover labels use the same pixel bounds.
+namespace desktop
+
+priv struct SpaceBar {
+    priv items: [Bounds; 9] = [box(0,0,0,0); 9],
+    priv strip: Bounds = box(0,0,0,0),
+    priv controls: Bounds = box(0,0,0,0),
+    priv overflow: Bounds = box(0,0,0,0),
+    priv count: u64 = 0, priv end: u64 = 0,
+}
+
+priv fn space_bar(w: Workspace) -> SpaceBar {
+    let cw = w.cell_width
+    let h = 2*w.cell_height
+    let bar = SpaceBar { end: 5*cw }
+    let extra = if show_bar_controls(w) { 8*cw } else { 0u64 }
+    let limit = capture_bar_button(w).x
+    let spaces = 0u64
+    for i in 0..9u64 {
+        if w.space == i+1 || w.occupied[i] { spaces += 1 }
+        if w.capture != .Toolbar { bar.count += minimized_count(w, i+1) }
+    }
+    let base = bar.end+extra
+    let reserve = if bar.count > 0 { 3*cw } else { 0u64 }
+    let numbers = !w.way.dedicated && base+3*cw*spaces+reserve+cw <= limit
+    let width = if numbers { 3*cw*spaces } else { 0u64 }
+    let collapse = bar.count != 0 && base+width+3*cw*bar.count+cw > limit
+    for i in 0..9u64 {
+        let active = i+1 == w.space
+        let x = bar.end
+        if numbers && (active || w.occupied[i]) { bar.end += 3*cw }
+        if active && extra != 0 {
+            bar.controls = box(bar.end + if numbers { cw/2 } else { 0u64 }, 0, 7*cw, h)
+            bar.end += extra
+        }
+        if !collapse && bar.count != 0 { bar.end += 3*cw*minimized_count(w, i+1) }
+        bar.items[i] = box(x,0,bar.end-x,h)
+    }
+    if numbers { bar.strip = box(5*cw,0,bar.end-5*cw,h) }
+    if collapse {
+        bar.overflow = box(bar.end,0,3*cw,h)
+        bar.end += 3*cw
+    }
+    bar
+}
+
+priv fn minimized_bounds(w: Workspace, bar: SpaceBar, number: u64, index: u64) -> Bounds {
+    let item = bar.items[number-1]
+    let width = 3*w.cell_width
+    let count = minimized_count(w, number)
+    if bar.overflow.w != 0 || bar.count == 0 || index >= count { return box(0,0,0,0) }
+    box(item.x+item.w-(count-index)*width, 0, width, item.h)
+}
+
+priv fn minimized_hit(w: Workspace, bar: SpaceBar) -> Option<MinimizedId> {
+    if bar.count == 0 || bar.overflow.w != 0 || w.py.to_u64() >= 2*w.cell_height { return .None }
+    for n in 1..10u64 {
+        if !over_bounds(w, bar.items[n-1]) { continue }
+        for j in 0..minimized_count(w, n) {
+            if over_bounds(w, minimized_bounds(w, bar, n, j)) { return .Some(minimized_at(w, n, j)) }
+        }
+    }
+    .None
+}
+
+priv fn draw_min_icon(mut c: Canvas, w: Workspace, id: MinimizedId, b: Bounds) needs { Display } {
+    let side = std.num.min(2*c.cw,c.ch)
+    let x = b.x+(b.w-side)/2
+    let y = b.y+(b.h-side)/2
+    if id.order == 0 {
+        pill(mut c, box(x,y,side,side), side/4, 0xff191522, 0xffa999cc, std.num.max(1u64,side/20))
+        let stroke = std.num.max(1u64, side/12)
+        for i in 0..side/4 {
+            rect(mut c, x+side/5+i,y+side/4+i,stroke,stroke,0xffc4fdd7)
+            rect(mut c, x+side/5+i,y+side*3/4-i,stroke,stroke,0xffc4fdd7)
+        }
+        rect(mut c,x+side/2,y+side*3/4,side/4,stroke,0xffc4fdd7)
+        return
+    }
+    for win in w.status.minimized.spaces[id.space-1].windows {
+        if win.order != id.order { continue }
+        if w.status.minimized.icons.get_view(win.app) is .Some(icon) && !icon.is_empty() {
+            preview_pixels(mut c, box(x,y,side,side), icon, side, side, true)
+            return
+        }
+        if std.text.lower(win.app).contains("ladybird") {
+            // The packaged Ladybird icon is an SVG. Keep a recognizable
+            // fallback when the desktop's PNG icon search has no result.
+            let r = std.num.max(1u64,side/10)
+            rounded(mut c,box(x+side/4,y,side/2,side/2),side/4,0xff16121d,0xff16121d)
+            rounded(mut c,box(x,y+side/5,side,side*4/5),side*2/5,0xffff655f,0xffdd233b)
+            rect(mut c,x+side/2,y+side/5,r,side*4/5,0xff28172a)
+            for dx in [side/4, side*3/4] {
+                for dy in [side*2/5,side*7/10] {
+                    rounded(mut c,box(x+dx-r,y+dy-r,2*r,2*r),r,0xff231626,0xff231626)
+                }
+            }
+            return
+        }
+        rounded(mut c,box(x,y,side,side),side/4,0xff74648e,0xff453e63)
+        let parts = win.app.split(".")
+        let name = if win.app.is_empty() { win.title.clone() } else { parts[parts.len()-1].clone() }
+        let left = b.x+(b.w-c.cw)/2
+        let top = b.y+(b.h-c.ch)/2
+        for cp in name.chars() {
+            if cp > 32 { glyph(mut c,left,top,cp,SESSION_INK,1); return }
+        }
+        glyph(mut c,left,top,'?',SESSION_INK,1)
+        return
+    }
+}
+
+priv fn draw_spaces(mut c: Canvas, w: Workspace, bar: SpaceBar) needs { Display } {
+    let cw = c.cw
+    let ch = c.ch
+    for n in 1..10u64 {
+        let item = bar.items[n-1]
+        if item.w == 0 { continue }
+        let active = w.space == n
+        if bar.strip.w != 0 {
+            let bg = box(item.x, ch/4, item.w, ch*3/2)
+            if active {
+                let radius = if item.w > 3*cw { ch/2 } else { ch/3 }
+                rounded(mut c, bg, radius, 0xff553348, 0xff442940)
+            } else if item.w > 3*cw {
+                let gap = std.num.max(1u64,cw/5)
+                rounded(mut c, box(bg.x+gap,bg.y,bg.w-2*gap,bg.h), ch/2, 0xff292339, 0xff211c2d)
+            }
+            label(mut c, item.x+cw, ch/2, "$n", if active { accent(w) } else { 0xffb799ca }, 1)
+        }
+        if bar.count == 0 || bar.overflow.w != 0 { continue }
+        for j in 0..minimized_count(w, n) {
+            let b = minimized_bounds(w, bar, n, j)
+            if over_bounds(w, b) {
+                rounded(mut c,box(b.x,ch/4,b.w,3*ch/2),ch/2,0xff655074,0xff513f61)
+            }
+            draw_min_icon(mut c, w, minimized_at(w, n, j), b)
+        }
+    }
+    if bar.overflow.w != 0 {
+        let text = if bar.count < 10 { "+${bar.count}" } else { "…" }
+        label(mut c,bar.overflow.x+cw/2,ch/2,text,accent(w),1)
+    }
+    draw_window_controls(mut c, w, bar.controls, if w.way.shown { w.way.fullscreen } else { w.fullscreen })
+}

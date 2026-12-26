@@ -269,11 +269,11 @@ test "desktop bar targets agree with the displayed spaces and launcher" {
     assert w.launcher.open
     click_at(mut w, 1, 1)
     assert !w.launcher.open
-    assert space_strip(w).w == 3*w.cell_width
+    assert space_bar(w).strip.w == 3*w.cell_width
     w.space = 2
     update_occupancy(mut w, 3, true)
     update_occupancy(mut w, 9, true)
-    let strip = space_strip(w)
+    let strip = space_bar(w).strip
     assert strip.w == 9*w.cell_width && visible_spaces(w)[0] == 2
     click_at(mut w, strip.x+1, 5)
     assert w.next_space == 0
@@ -281,7 +281,7 @@ test "desktop bar targets agree with the displayed spaces and launcher" {
     assert w.next_space == 3
     w.space = w.next_space
     w.next_space = 0
-    let remaining = space_strip(w)
+    let remaining = space_bar(w).strip
     assert remaining.w == 6*w.cell_width && visible_spaces(w)[0] == 3
     click_at(mut w, remaining.x+remaining.w-1, 5)
     assert w.next_space == 9

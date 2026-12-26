@@ -99,14 +99,13 @@ priv fn compose(mut c: Canvas, wall: Canvas, w: Workspace, incremental: bool = f
         if !tiled_rex_visible(w) { return }
     }
     if w.way.dedicated {
-        let message = "Opening application"
+        let message = if minimized_count(w, w.space) > 0 { "Click the icon above to restore" } else { "Opening application" }
         label(mut c, (w.width-message.len()*c.cw)/2, (w.height-c.ch)/2, message, 0xfffff6f3, 1)
         return
     }
     if w.home {
         if w.picker.open { draw_picker(mut c, w); return }
         if w.capture == .Toolbar { return }
-        if rex_thumbnail(w) is .Some(card) { draw_rex_thumbnail(mut c, w, card) }
         if w.rex_failed {
             label(mut c, (c.width - 26 * c.cw) / 2, (c.height-c.ch)/2, "Rex unavailable. Try again", 0xffffa4a8, 1)
         }

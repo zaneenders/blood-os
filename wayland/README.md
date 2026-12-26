@@ -53,7 +53,7 @@ Native modes need seat access on a foreground VT. Nested mode can run alongside 
 | --- | --- |
 | **Super+B** | Launch Ladybird if no app window is mapped, otherwise switch between Rex and the app |
 | **Super+Tab** | Cycle windows in this space, including Rex |
-| **Super+M** | Minimize the focused window. Cycle back to restore it |
+| **Super+M** | Minimize to the space bar. Click the window icon or cycle back to restore it |
 | **Super+Enter** | Toggle between maximized and the app's preferred size |
 | **Ctrl+Super+F** | Toggle full screen within the desktop work area |
 | **Super+W** | Send **Ctrl+W** to the focused app to close the active tab |
@@ -67,7 +67,9 @@ Native modes need seat access on a foreground VT. Nested mode can run alongside 
 
 Nested mode also accepts **Alt+B** and **Alt+Tab** for switching when an app window is open. With no app open, **Alt+B** moves back a word in Blood Shell. The native console uses **Ctrl+Alt+Fn** for VT switching. **Super+Shift+5** opens the capture toolbar.
 
-Rex displays Blood OS window controls in its title bar. Wayland clients can negotiate [server-side decorations](https://wayland.app/protocols/xdg-decoration-unstable-v1) to use the same controls at the left of the desktop bar beside the Blood OS icon. The desktop keeps the client area unchanged. Clients that select client-side decorations or skip negotiation retain their own controls. The window shortcuts work in either mode.
+Blood OS groups window controls with the active space number in the desktop bar for Wayland windows and maximized Rex windows. An unmaximized Rex window has controls in its title bar. Blood OS requires [server-side decorations](https://wayland.app/protocols/xdg-decoration-unstable-v1) whenever a client negotiates decorations, even if it requests client-side controls. Apps that skip negotiation or embed controls in their toolbars may still show extra buttons. Window shortcuts work in either case.
+
+Minimizing from an app's own controls or the desktop puts an icon beside its space number. Right-click the icon to restore the window, close it, or ask every mapped toplevel on the same Wayland connection to close. The desktop sends normal `xdg_toplevel.close` events and waits for the app to unmap its windows. See [the desktop guide](../GUIDE.md) for the overflow list and Rex behavior.
 
 ## Protocol references
 
@@ -84,7 +86,7 @@ Ladybird uses Qt popups for link previews. The server allows Qt to reuse a surfa
 | `wl_output` | 4 | One work area below the desktop bar, scale 1, 60 Hz, name and description |
 | `wl_seat` | 11 | Pointer, button grabs, high-resolution wheel and touchpad scroll, cursor surfaces, keyboard focus, modifiers and repeat |
 | `xdg_wm_base` | 7 | Configure and remap, activation, size hints, constrained edges, window geometry, maximize, fullscreen, popup placement, grabs, dismissal and reposition |
-| `zxdg_decoration_manager_v1` | 1 | Client or desktop window controls, applied on commit after configure acknowledgment |
+| `zxdg_decoration_manager_v1` | 1 | Server-side decorations, applied on commit after configure acknowledgment |
 | `wl_subcompositor` | 1 | Synchronized and desynchronized commits, parent-relative positions and stacking |
 | `wl_fixes` | 2 | Registry destruction and validation of removal acknowledgements for a fixed set of globals |
 | `wl_data_device_manager` | 4 | Clipboard offers between focused clients and pointer drags within the visible window tree |

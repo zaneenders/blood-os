@@ -378,6 +378,12 @@ pub fn Transport.step(mut t: Transport, mut c: Client, now: u64)
         std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
 {
     if t.links.is_empty() {
+        // A standalone desktop owns its PTYs. An explicit Quit hangs them
+        // up using the normal shutdown path. Attached sessions stay remote.
+        if c.state.detach_requested && !c.state.rex {
+            close_shells(std.mem.replace(mut t.shells, Vec.new_linear<pty.Pty>()))
+            return
+        }
         if c.state.shell != t.shell { c.state.shell = t.shell.clone() }
         if c.state.display_env.is_empty() && !t.display_env.is_empty() { c.state.display_env = t.display_env.clone() }
         if !sync_windows(mut c.state, mut t.shells, "") { fail rex_error("Could not open a shell.") }

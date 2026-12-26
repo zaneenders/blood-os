@@ -500,7 +500,8 @@ test "native session picker lists without creating, switches by keyboard and mou
             let minimize = window_button(if w.maximized { bar_controls(w) } else { local_controls(w) }, .Minimize)
             click_at(mut w, minimize.x+minimize.w/2, minimize.y+minimize.h/2)
             assert w.home && w.minimized
-            let .Some(card) = rex_thumbnail(w) else { assert false; return }
+            let card = minimized_bounds(w, space_bar(w), w.space, 0)
+            assert card.w > 0
             click_at(mut w, card.x+card.w/2, card.y+card.h/2)
             assert !w.home && !w.minimized && w.client.session() == original && !w.client.pane_modal()
             click_at(mut w, minimize.x+minimize.w/2, minimize.y+minimize.h/2)

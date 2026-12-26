@@ -56,3 +56,27 @@ pub fn Server.focus_window(mut s: Server, order: u64) -> bool {
     }
     false
 }
+
+// Keep the desktop's minimized list current without copying titles or
+// producing thumbnails on every frame. Rex has its own local window state.
+pub fn Server.sync_minimized(s: Server, mut windows: Vec<WindowInfo>) -> bool {
+    let changed = false
+    let count = 0u64
+    for c in s.peers {
+        if c.local_window { continue }
+        for win in c.surfaces {
+            if !mapped_minimized(win) { continue }
+            if count >= windows.len() || windows[count].order != win.order ||
+                windows[count].title != win.title || windows[count].app != win.app_id {
+                let item = WindowInfo { order: win.order, title: win.title.clone(), app: win.app_id.clone(),
+                    local: false, active: false }
+                if count == windows.len() { windows.push(move item) }
+                else { windows[count] = move item }
+                changed = true
+            }
+            count += 1
+        }
+    }
+    while windows.len() > count { let _ = windows.pop() ?? break; changed = true }
+    changed
+}

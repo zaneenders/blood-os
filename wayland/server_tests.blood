@@ -42,6 +42,7 @@ test "the public socket supports discovery, xdg configure, shm, presentation and
         event(mut socket, 8, 1, [9])
         fake_bind(mut socket, 11, "zxdg_decoration_manager_v1", 1, 14)
         event(mut socket, 14, 1, [15,9])
+        event(mut socket, 15, 1, [1]) // Request client-side controls. Expect server-side mode below.
         event(mut socket, 14, 0, [])
         event(mut socket, 7, 6, [])
         event(mut socket, 1, 0, [10])

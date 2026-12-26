@@ -1,0 +1,346 @@
+namespace desktop
+
+priv fn right_click_icon(mut w: Workspace, b: Bounds) {
+    pointer_report(mut w, .Motion { x: (b.x+b.w/2).to_f64(), y: (b.y+b.h/2).to_f64(), absolute: true }, 0)
+    pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
+    pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
+}
+
+priv fn add_minimized(mut w: Workspace, space: u64, order: u64, app: str, title: str) {
+    update_occupancy(mut w, space, true)
+    w.status.minimized.spaces[space-1].windows.push(wayland.WindowInfo {
+        order, title: title.clone(), app: app.clone(), local: false, active: false
+    })
+}
+
+test "minimized icons stay with their space and target individual windows" {
+    let w = sample()
+    w.way.enabled = true
+    w.way.shown = true
+    w.way.generation = 80
+    w.space = 3
+    add_minimized(mut w, 1, 7, "chromium", "First")
+    add_minimized(mut w, 3, 7, "chromium", "Second")
+    add_minimized(mut w, 3, 9, "chromium", "Third")
+    update_occupancy(mut w, 8, true)
+    let bar = space_bar(w)
+    let first = minimized_bounds(w, bar, 1, 0)
+    let second = minimized_bounds(w, bar, 3, 0)
+    let third = minimized_bounds(w, bar, 3, 1)
+    assert first.x == 8*w.cell_width && first.x+first.w == bar.items[2].x
+    assert bar.controls.x+bar.controls.w <= second.x
+    assert second.x+second.w == third.x && third.x+third.w == bar.items[7].x
+    assert bar.end < capture_bar_button(w).x
+    right_click_icon(mut w, third)
+    let .Some(menu) = w.min_menu else { assert false; return }
+    assert menu.target == .Some(MinimizedId { space: 3, order: 9 })
+    w.way.events.clear()
+    desktop_paste(mut w,"invisible")
+    handle_key(mut w,'q',terminal.MOD_SUPER,terminal.KEY_PRESS,.None)
+    pointer_report(mut w,.Scroll { value: 12.0, finger: true },0)
+    assert w.way.events.is_empty()
+    let close = min_row(w,menu,1)
+    click_at(mut w,close.x+1,close.y+1)
+    assert w.min_menu.is_none() && w.way.events.len() == 1
+    assert w.way.events[0] is .CloseMinimized { target: 9, quit: false }
+    assert w.way.generation == 80 && w.way.focus_order == 0
+    right_click_icon(mut w, second)
+    w.way.events.clear()
+    handle_key(mut w,terminal.KEY_UP,0,terminal.KEY_PRESS,.None)
+    handle_key(mut w,terminal.KEY_ENTER,0,terminal.KEY_PRESS,.None)
+    assert w.way.events.len() == 1 && w.way.events[0] is .CloseMinimized { target: 7, quit: true }
+    right_click_icon(mut w, first)
+    handle_key(mut w,terminal.KEY_ESCAPE,0,terminal.KEY_PRESS,.None)
+    assert w.min_menu.is_none() && w.next_space == 0
+    right_click_icon(mut w, first)
+    click_at(mut w,w.width-1,w.height-1)
+    assert w.min_menu.is_none() && !w.way.held
+    click_at(mut w,first.x+1,first.y+1)
+    assert w.next_space == 1 && w.status.focus_after_switch == .Some((7u64,false))
+}
+
+test "minimized terminal is restorable from the bar alongside an active Wayland window" {
+    let w = sample()
+    w.rex = false
+    toggle_size(mut w)
+    let yellow = window_button(bar_controls(w),.Minimize)
+    click_at(mut w,yellow.x+1,yellow.y+1)
+    assert w.home && w.minimized && bar_controls(w).w == 0
+    let icon = minimized_bounds(w,space_bar(w),1,0)
+    assert icon.w == 3*w.cell_width && icon.x == 8*w.cell_width
+    right_click_icon(mut w,icon)
+    let .Some(menu) = w.min_menu else { assert false; return }
+    let restore = min_row(w,menu,0)
+    click_at(mut w,restore.x+1,restore.y+1)
+    assert !w.home && !w.minimized && w.min_menu.is_none()
+    handle_key(mut w,'m',terminal.MOD_SUPER,terminal.KEY_PRESS,.None)
+    w.way.enabled = true
+    show_way(mut w,true)
+    let b = minimized_bounds(w,space_bar(w),1,0)
+    assert b.x == 16*w.cell_width
+    right_click_icon(mut w,b)
+    let .Some(next) = w.min_menu else { assert false; return }
+    let close = min_row(w,next,1)
+    click_at(mut w,close.x+1,close.y+1)
+    assert !w.minimized && w.home && w.way.shown && !w.done
+    assert space_bar(w).count == 0
+}
+
+test "dedicated apps restore without a space strip or a phantom terminal" {
+    let w = sample()
+    w.rex = false
+    w.way.enabled = true
+    w.way.dedicated = true
+    w.way.front = 3
+    add_minimized(mut w,1,3,"test","App")
+    handle_key(mut w,'m',terminal.MOD_SUPER,terminal.KEY_PRESS,.None)
+    let bar = space_bar(w)
+    assert bar.strip.w == 0 && bar.controls.w == 0 && bar.count == 1 && !w.minimized
+    let icon = minimized_bounds(w,bar,1,0)
+    assert icon.x == 5*w.cell_width
+    click_at(mut w,icon.x+1,icon.y+1)
+    assert w.way.focus_order == 3 && w.next_space == 0
+}
+
+test "minimized overflow works with a full tray and compact desktop" {
+    let w = layout(400,300,10,19,true)
+    w.status.clock = "11:12"
+    w.status.battery = .Some(Battery { percent: 90, charging: false })
+    w.way.shown = true
+    for n in 1..16u64 { add_minimized(mut w,1,n,"test","Window $n") }
+    let bar = space_bar(w)
+    assert bar.overflow.w != 0 && bar.end <= capture_bar_button(w).x
+    assert bar.controls.x+bar.controls.w < bar.overflow.x
+    click_at(mut w,bar.overflow.x+1,5)
+    let .Some(list) = w.min_menu else { assert false; return }
+    let panel = min_menu_bounds(w,list)
+    assert list.target.is_none() && panel.x+panel.w <= w.width && panel.y+panel.h <= w.height
+    handle_key(mut w,terminal.KEY_UP,0,terminal.KEY_PRESS,.None)
+    let .Some(last) = w.min_menu else { assert false; return }
+    assert last.selected == 14 && last.first > 0
+    right_click_icon(mut w,min_row(w,last,last.selected-last.first))
+    let .Some(actions) = w.min_menu else { assert false; return }
+    assert actions.target == .Some(MinimizedId { space: 1, order: 15 })
+    handle_key(mut w,terminal.KEY_ENTER,0,terminal.KEY_PRESS,.None)
+    assert w.way.focus_order == 15 && w.min_menu.is_none()
+    w.capture = .Toolbar
+    assert space_bar(w).count == 0 && space_bar(w).overflow.w == 0
+}
+
+test "minimized standalone Quit releases only the selected space's local shells" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, wayland.Linux,
+        std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena,
+        linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            let w = sample()
+            w.rex = false
+            let h = empty_way()
+            defer close_way(move h)
+            let t = blood_rex.Transport.new("","")
+            defer blood_rex.Transport.close(move t)
+            let spaces = Vec.new_linear<Space>()
+            defer close_spaces(move spaces)
+            let grid = [0u32;4]
+            assert linuxvt.Console.offscreen(mut grid,1280,800,16)
+            defer linuxvt.Console.close()
+            desktop_turn(mut w,mut t,std.perf.now_ns())
+            assert t.active()
+            handle_key(mut w,'m',terminal.MOD_SUPER,terminal.KEY_PRESS,.None)
+            request_space(mut w,2)
+            spaces_turn(mut spaces,mut w,mut t,mut h,.Disabled,std.perf.now_ns())
+            assert w.space == 2 && w.occupied[0] && spaces[0].transport.active()
+            launch_rex(mut w)
+            desktop_turn(mut w,mut t,std.perf.now_ns())
+            assert t.active() && !w.home
+            let icon = minimized_bounds(w,space_bar(w),1,0)
+            assert icon.w != 0
+            right_click_icon(mut w,icon)
+            let .Some(menu) = w.min_menu else { assert false; return }
+            let quit = min_row(w,menu,2)
+            click_at(mut w,quit.x+1,quit.y+1)
+            spaces_turn(mut spaces,mut w,mut t,mut h,.Disabled,std.perf.now_ns())
+            assert w.space == 2 && t.active() && !w.home && !w.done
+            assert !spaces[0].transport.active() && !w.occupied[0] && space_bar(w).count == 0
+        }
+    }
+}
+
+test "minimized app menu repaints over a cached frame and leaves no pixels after dismissal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, linuxvt.Native, std.Unsafe } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let grid = [0u32;4]
+                assert linuxvt.Console.offscreen(mut grid,2560,1600,25)
+                defer linuxvt.Console.close()
+                let cw = grid[2].to_u64()
+                let ch = grid[3].to_u64()
+                let w = layout(2560,1600,cw,ch,true)
+                w.native_desktop = true
+                w.space = 2
+                w.way.shown = true
+                w.way.pixels = Vec.filled<u32>(w.width*(w.height-2*ch),0xff14101f)
+                w.status.clock = "11:25"
+                w.status.minimized.spaces[0].rex_title = "Build logs"
+                update_occupancy(mut w,1,true)
+                add_minimized(mut w,2,8,"chromium","New Tab - Chromium")
+                add_minimized(mut w,3,9,"org.ladybird.Ladybird","Ladybird")
+                w.status.minimized.icons.insert("chromium",app_icon("chromium",w.status.catalog,std.num.min(2*cw,ch)))
+                let frame = canvas(w)
+                let wall = canvas(w)
+                compose(mut frame,wall,w,true)
+                assert frame.scene_space == 2
+                let b = minimized_bounds(w,space_bar(w),2,0)
+                right_click_icon(mut w,b)
+                let .Some(menu) = w.min_menu else { assert false; return }
+                let row = min_row(w,menu,0)
+                pointer_report(mut w,.Motion { x: (row.x+cw).to_f64(), y: (row.y+ch).to_f64(), absolute: true },0)
+                // A cached frame with no changes from the Wayland client.
+                frame.content_damage = .Some(box(0,0,0,0))
+                draw_min_menu(mut frame,w,menu)
+                assert frame.scene_space == 0 && frame.content_damage.is_none()
+                assert frame.pixels[(row.y+ch)*w.width+row.x+cw] != 0xff14101f
+                if std.sys.Env.var("BLOOD_MINIMIZED_PREVIEW") is .Some(path) { save(frame,path)? }
+                handle_key(mut w,terminal.KEY_ESCAPE,0,terminal.KEY_PRESS,.None)
+                assert w.min_menu.is_none() && w.redraw
+                compose(mut frame,wall,w,true)
+                assert frame.pixels[(row.y+ch)*w.width+row.x+cw] == 0xff14101f
+                assert frame.scene_space == 2 && frame.content_damage.is_none()
+            }
+        }
+    }
+}
+
+// Locate the painted control in the built desktop's Kitty output, independent
+// of the hit-test helpers. The 160 × 50 host fits 8 × 16 pixels per cell.
+priv fn bar_pixel_column(pixels: [u8], width: u64, rgba: u32) -> Option<u64> {
+    for y in 1..32u64 {
+        for x in 1..250u64 {
+            if std.bytes.load_u32_be(pixels,(y*width+x)*4) == rgba { return .Some(x/8+1) }
+        }
+    }
+    .None
+}
+
+priv fn nested_bar_column(mut job: pty.Pty, mut screen: vt.Terminal, rgba: u32, stage: str) -> u64
+    needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, image.Error }
+{
+    let seq = screen.sink.kitty.images[0].root_gen
+    let deadline = std.perf.now_ns()+6_000_000_000
+    while std.perf.now_ns() < deadline {
+        seq = read_frame(mut job,mut screen,seq,stage)?
+        let frame = screen.sink.kitty.images[0]
+        if frame.root is .Png { bytes, .. } {
+            let pic = image.png_decode(bytes.view_of(), image.Caps {}, .Libpng)?
+            if bar_pixel_column(pic.pixels.view_of(),pic.w.to_u64(),rgba) is .Some(col) { return col }
+        } else if frame.root is .Rgba(data) {
+            if bar_pixel_column(data.view_of(),frame.width.to_u64(),rgba) is .Some(col) { return col }
+        }
+    }
+    fail std.sys.io(.TimedOut, stage)
+}
+
+test "built nested desktop restores the same shell through the painted yellow button and icon" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc, pty.PtySys } {
+        let root = std.sys.Fs.resolve(".")?
+        let dir = std.test.TempDir.with_prefix("nested-minimize")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.write_text("$home/.bashrc", "PS1='ready> '\n")?
+        let env: Vec<(str,str)> = [("HOME",home.clone()), ("XDG_RUNTIME_DIR",home.clone()),
+            ("TERM","xterm-kitty"), ("LANG","C.UTF-8"), ("PATH",std.sys.Env.var("PATH") ?? "/usr/bin")]
+        let job = pty.Pty.spawn("$root/bin/blood-os", ["--nested","--standalone"],
+            pty.SpawnOptions { env: .Clear(move env), cwd: home.clone(), size: pty.WinSize.new(50,160) })?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        let screen = vt.Terminal.new(50,160)
+        let _ = read_frame(mut job,mut screen,0)?
+        job.write_all(b"token=original; touch ready\r")?
+        wait_nested_marker(mut job,mut screen,"$home/ready")?
+        job.write_all(b"\x1b[13;9u")?
+        let yellow = nested_bar_column(mut job,mut screen,0xffbd2eff,"maximized controls")?
+        job.write_all("\x1b[<0;${yellow};2M\x1b[<0;${yellow};2m")?
+        let icon = nested_bar_column(mut job,mut screen,0xc4fdd7ff,"minimized Rex icon")?
+        job.write_all("\x1b[<0;${icon};2M\x1b[<0;${icon};2m")?
+        assert nested_bar_column(mut job,mut screen,0xffbd2eff,"restored controls")? == yellow
+        job.write_all("echo $$token > restored\r")?
+        wait_nested_marker(mut job,mut screen,"$home/restored")?
+        assert std.sys.Fs.read_text("$home/restored")? == "original\n"
+        job.write_all(b"\x1b[24~")?
+        wait_display_exit(mut job,0)?
+    }
+}
+
+test "minimized browser icons restore across spaces and request a clean exit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, wayland.Linux,
+        std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena,
+        linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            for chromium in [true,false] {
+                let flag = if chromium { "BLOOD_TEST_CHROMIUM" } else { "BLOOD_TEST_LADYBIRD" }
+                if std.sys.Env.var(flag) != .Some("1") { continue }
+                let dir = std.test.TempDir.new_in("/tmp","minimize-browser")?
+                defer std.test.TempDir.close_quiet(move dir)
+                let w = sample()
+                w.home = true
+                w.way.enabled = true
+                let h = open_way(w)?
+                defer close_way(move h)
+                let spaces = Vec.new_linear<Space>()
+                defer close_spaces(move spaces)
+                let t = blood_rex.Transport.new("","")
+                defer blood_rex.Transport.close(move t)
+                h.profile = ""
+                h.chromium_dir = dir.path().clone()
+                if chromium {
+                    launch_way_client(mut h,"",["chromium","--ozone-platform=wayland","--user-data-dir=${dir.path()}",
+                        "--no-first-run","--disable-background-networking","about:blank"],false,.Chromium)?
+                } else { launch_way_client(mut h,"about:blank",[],false)? }
+                let until = std.perf.now_ns()+20_000_000_000
+                while !w.way.shown {
+                    way_turn(mut h,mut w,std.perf.now_ns())
+                    assert std.perf.now_ns() < until && (!h.chromium.is_empty() || !h.clients.is_empty())
+                    let _ = std.sys.SleepSys.usleep(10000)
+                }
+                let first = w.way.generation
+                let yellow = window_button(bar_controls(w),.Minimize)
+                click_at(mut w,yellow.x+yellow.w/2,yellow.h/2)
+                way_turn(mut h,mut w,std.perf.now_ns())
+                publish_space(mut w,h,1,true)
+                assert !w.way.shown && space_bar(w).count == 1
+                assert minimized_at(w,1,0).order == first
+                request_space(mut w,3)
+                spaces_turn(mut spaces,mut w,mut t,mut h,.Required,std.perf.now_ns())
+                assert w.space == 3 && space_bar(w).count == 1 && w.occupied[0]
+                let icon = minimized_bounds(w,space_bar(w),1,0)
+                click_at(mut w,icon.x+icon.w/2,icon.h/2)
+                spaces_turn(mut spaces,mut w,mut t,mut h,.Required,std.perf.now_ns())
+                way_turn(mut h,mut w,std.perf.now_ns())
+                publish_space(mut w,h,w.space,true)
+                assert w.space == 1 && w.way.shown && w.way.generation != first && space_bar(w).count == 0
+                handle_key(mut w,'m',terminal.MOD_SUPER,terminal.KEY_PRESS,.None)
+                way_turn(mut h,mut w,std.perf.now_ns())
+                publish_space(mut w,h,1,true)
+                assert !w.way.shown && space_bar(w).count == 1
+                // Close Chromium locally. Quit Ladybird from a different
+                // space, without bringing its window back into focus.
+                if !chromium {
+                    request_space(mut w,3)
+                    spaces_turn(mut spaces,mut w,mut t,mut h,.Required,std.perf.now_ns())
+                    assert w.space == 3 && spaces.len() == 1 && !spaces[0].host.clients.is_empty()
+                }
+                right_click_icon(mut w,minimized_bounds(w,space_bar(w),1,0))
+                let .Some(menu) = w.min_menu else { assert false; return }
+                let row = min_row(w,menu,if chromium { 1 } else { 2 })
+                click_at(mut w,row.x+row.w/2,row.y+row.h/2)
+                let deadline = std.perf.now_ns()+12_000_000_000
+                while !h.chromium.is_empty() || !spaces[0].host.clients.is_empty() || space_bar(w).count != 0 {
+                    spaces_turn(mut spaces,mut w,mut t,mut h,.Required,std.perf.now_ns())
+                    way_turn(mut h,mut w,std.perf.now_ns())
+                    publish_space(mut w,h,w.space,w.way.front != 0)
+                    assert std.perf.now_ns() < deadline
+                    let _ = std.sys.SleepSys.usleep(10000)
+                }
+                assert w.space == (if chromium { 1u64 } else { 3u64 }) && w.home && !w.way.shown && !w.occupied[0]
+            }
+        }
+    }
+}

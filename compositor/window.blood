@@ -9,12 +9,12 @@ priv fn local_controls(w: Workspace) -> Bounds {
     box(w.frame.x+w.cell_width/2, w.frame.y, 7*w.cell_width, 2*w.cell_height)
 }
 
-// Keep the desktop controls fixed as focus moves between Rex and Wayland
-// clients, including browsers that draw buttons inside their tab strip.
+priv fn show_bar_controls(w: Workspace) -> bool {
+    w.capture != .Toolbar && (w.way.shown || (w.maximized && !w.home && !w.way.dedicated))
+}
+
 priv fn bar_controls(w: Workspace) -> Bounds {
-    let visible = w.way.shown || (w.maximized && !w.home && !w.way.dedicated)
-    if !visible || w.capture == .Toolbar { return box(0,0,0,0) }
-    box(5*w.cell_width, 0, 7*w.cell_width, 2*w.cell_height)
+    space_bar(w).controls
 }
 
 priv fn window_button(b: Bounds, action: wayland.WindowAction) -> Bounds {
@@ -73,6 +73,7 @@ priv fn draw_window_controls(mut c: Canvas, w: Workspace, controls: Bounds, full
 }
 
 priv fn window_shortcut(w: Workspace, code: u32, mods: u8) -> Option<wayland.WindowAction> {
+    if w.way.dedicated && !w.way.shown { return .None }
     if !w.way.shown && w.home && !w.picker.open && w.target is .None { return .None }
     if mods == terminal.MOD_ALT && code == terminal.KEY_F1+3 { return .Some(.Close) }
     if mods == terminal.MOD_SUPER && (code == 'q' || code == 'Q') { return .Some(.Quit) }
@@ -112,26 +113,4 @@ priv fn window_action(mut w: Workspace, action: wayland.WindowAction) {
             w.home = true
         },
     }
-}
-
-priv fn rex_thumbnail(w: Workspace) -> Option<Bounds> {
-    if !w.home || !w.minimized || w.picker.open || w.way.shown || w.capture == .Toolbar ||
-        w.rex_failed || w.width < 16*w.cell_width || w.height < 10*w.cell_height { return .None }
-    let cw = w.cell_width
-    let ch = w.cell_height
-    let width = std.num.min(22*cw, w.width-2*cw)
-    let height = std.num.min(8*ch, w.height-4*ch)
-    .Some(box(w.width-width-cw, w.height-height-ch, width, height))
-}
-
-priv fn draw_rex_thumbnail(mut c: Canvas, w: Workspace, b: Bounds) needs { Display } {
-    let cw = c.cw
-    let ch = c.ch
-    pill(mut c, b, cw, 0xff282335, 0xff655c77, std.num.max(1u64, cw/5))
-    let width = w.client.cols()*cw
-    let height = w.client.rows()*ch
-    if width > 0 && height > 0 && b.h > 3*ch && b.w > 2*cw {
-        preview_pixels(mut c, box(b.x+cw, b.y+ch/2, b.w-2*cw, b.h-3*ch), w.client.frame_pixels(), width, height)
-    }
-    label(mut c, b.x+cw, b.y+b.h-2*ch, ">_ Rex", SESSION_INK, 1)
 }

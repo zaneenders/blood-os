@@ -66,6 +66,14 @@ priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.T
     needs { wayland.Linux, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock,
         std.sys.Dns, std.sys.TlsRoots, pty.PtySys, linuxvt.Console, linuxvt.Fonts, std.Unsafe, std.mem.Arena, std.sys.Fs }
 {
+    if std.mem.replace(mut w.background_close, .None) is .Some((id,quit)) {
+        for entry in mut spaces {
+            if entry.desktop.space == id.space {
+                close_minimized(mut entry.desktop, id.order, quit)
+                break
+            }
+        }
+    }
     route_browser(mut spaces, mut w, h)
     let number = std.mem.replace(mut w.next_space, 0u64)
     if number != 0 {
@@ -140,7 +148,7 @@ priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.T
         }
         way_turn(mut host, mut desktop, now)
         share_selection(mut w.status.clip, mut host, desktop.space, now)
-        update_occupancy(mut w, desktop.space, transport.active() || desktop.way.front != 0)
+        publish_space(mut w, host, desktop.space, transport.active() || desktop.way.front != 0, minimized_rex_title(desktop))
         spaces.push_linear(Space { desktop: move desktop, transport: move transport, host: move host })
         let last = spaces.len()-1
         if i != last { spaces.swap(i, last) }

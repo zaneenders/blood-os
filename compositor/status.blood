@@ -10,6 +10,7 @@ priv struct Battery {
 }
 
 priv struct DesktopStatus {
+    priv minimized: MinimizedApps = MinimizedApps {},
     priv prefs: Preferences = Preferences {}, priv save_prefs: bool = false, priv wallpaper: u64 = 0,
     priv focus_after_switch: Option<(u64, bool)> = .None,
     priv catalog: Catalog = Catalog {},
@@ -126,22 +127,13 @@ priv fn visible_spaces(w: Workspace) -> Vec<u64> {
     move numbers
 }
 
-priv fn space_strip(w: Workspace) -> Bounds {
-    let cw = w.cell_width
-    let x = if bar_controls(w).w == 0 { 5*cw } else { 13*cw }
-    let width = 3*cw*visible_spaces(w).len()
-    if w.way.dedicated || capture_bar_button(w).x < x+width+cw { width = 0 }
-    box(x, 0, width, 2*w.cell_height)
-}
-
 priv fn desktop_bar(mut c: Canvas, w: Workspace, overlay: bool) needs { Display } {
     let ch = c.ch
     let cw = c.cw
     let margin = std.num.min(ch, 2*cw)
     rect(mut c, 0, 0, c.width, 2*ch, BAR_BG)
     symbol(mut c, margin, ch/2, 2*cw, '🩸', BAR_FG)
-    let controls = bar_controls(w)
-    if controls.w != 0 { draw_window_controls(mut c, w, controls, if w.way.shown { w.way.fullscreen } else { w.fullscreen }) }
+    let bar = space_bar(w)
 
     let right = c.width - margin - w.status.clock.len()*cw
     label(mut c, right, ch/2, w.status.clock, BAR_FG, 1)
@@ -157,20 +149,10 @@ priv fn desktop_bar(mut c: Canvas, w: Workspace, overlay: bool) needs { Display 
         if battery.charging { symbol(mut c, text - cw, ch/2, cw, '⚡', ink) }
     }
 
-    let strip = space_strip(w)
-    if strip.w != 0 {
-        let numbers = visible_spaces(w)
-        for i in 0..numbers.len() {
-            let x = strip.x+3*i*cw
-            let number = numbers[i]
-            let active = w.space == number
-            if active { rounded(mut c, box(x, ch/4, 3*cw, ch*3/2), ch/3, 0xff553348, 0xff442940) }
-            label(mut c, x+cw, ch/2, "$number", if active { accent(w) } else { 0xffb799ca }, 1)
-        }
-    }
+    draw_spaces(mut c, w, bar)
     let recording = overlay && w.capture == .Recording
     draw_capture_bar(mut c, w, recording)
-    let left = strip.x+strip.w
+    let left = bar.end
     let right_edge = capture_bar_button(w).x
     let room = (right_edge-std.num.min(right_edge, left+cw))/cw
     let hint = if recording {
@@ -181,6 +163,11 @@ priv fn desktop_bar(mut c: Canvas, w: Workspace, overlay: bool) needs { Display 
         else if room >= 6 { "Failed" } else { "!" }
     } else if w.capture == .Toolbar {
         "Capture entire screen"
+    } else if minimized_hit(w, bar) is .Some(id) {
+        let title = minimized_title(w, id)
+        let length = std.num.min(room, std.text.char_count(title))
+        clipped_label(mut c, left+(room-length)*cw/2, ch/2, title, length, BAR_FG, 0)
+        return
     } else if w.way.opening { "Opening Ladybird…" }
     else if w.way.shown { way_bar(w, room) }
     else { return }

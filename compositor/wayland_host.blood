@@ -366,6 +366,7 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
                 h.servers[0].window_action(target, action)
                 w.way.refresh = true
             },
+            .CloseMinimized { target, quit } => { let _ = h.servers[0].close_minimized(target, quit) },
             .Next => h.servers[0].cycle(),
             .Leave => h.servers[0].leave(),
         }

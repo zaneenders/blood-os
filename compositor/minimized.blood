@@ -1,0 +1,109 @@
+/// Order zero identifies this space's embedded terminal. Wayland orders
+/// identify one mapping on one display, never a process or an app name.
+namespace desktop
+
+@derive(Copy, Eq)
+priv struct MinimizedId { priv space: u64, priv order: u64 }
+
+priv struct MinimizedSpace {
+    priv rex_title: str = "",
+    priv windows: Vec<wayland.WindowInfo> = [],
+}
+
+priv struct MinimizedApps {
+    priv spaces: Vec<MinimizedSpace> = Vec.filled<MinimizedSpace>(9, MinimizedSpace {}),
+    priv icons: Map<str,Vec<u32>> = Map.new<str,Vec<u32>>(),
+}
+
+priv fn minimized_rex_title(w: Workspace) -> str {
+    if !w.minimized { return "" }
+    if !w.rex { return "Blood Rex" }
+    let title = w.client.window_caption()
+    if title.is_empty() { "Rex" } else { move title }
+}
+
+// The status moves with the display. Publish background windows alongside
+// the corresponding space number without moving the actual clients.
+priv fn publish_space(mut w: Workspace, h: WayHost, number: u64, occupied: bool, rex_title: str = "")
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let i = number-1
+    let changed = w.status.minimized.spaces[i].rex_title != rex_title
+    if changed { w.status.minimized.spaces[i].rex_title = rex_title.clone() }
+    if !h.servers.is_empty() && h.servers[0].sync_minimized(mut w.status.minimized.spaces[i].windows) {
+        changed = true
+        for win in w.status.minimized.spaces[i].windows {
+            if win.app.is_empty() || win.app.contains("/") || w.status.minimized.icons.contains(win.app) { continue }
+            if w.status.minimized.icons.len() >= 128 { break }
+            let icon = app_icon(win.app, w.status.catalog, std.num.min(2*w.cell_width, w.cell_height))
+            w.status.minimized.icons.insert(win.app.clone(), move icon)
+        }
+    }
+    update_occupancy(mut w, number, occupied || !rex_title.is_empty() || !w.status.minimized.spaces[i].windows.is_empty())
+    if changed {
+        w.redraw = true
+        if w.min_menu is .Some(menu) {
+            if menu.target is .Some(id) {
+                if !minimized_exists(w, id) { dismiss_min_menu(mut w) }
+            } else if space_bar(w).overflow.w == 0 || menu.first+min_menu_rows(w,menu) > space_bar(w).count {
+                dismiss_min_menu(mut w)
+            }
+        }
+    }
+}
+
+priv fn minimized_rex(w: Workspace, number: u64) -> bool {
+    if number == w.space { w.minimized } else { !w.status.minimized.spaces[number-1].rex_title.is_empty() }
+}
+
+priv fn minimized_count(w: Workspace, number: u64) -> u64 {
+    w.status.minimized.spaces[number-1].windows.len() + if minimized_rex(w, number) { 1u64 } else { 0u64 }
+}
+
+priv fn minimized_at(w: Workspace, number: u64, index: u64) -> MinimizedId {
+    let first = if minimized_rex(w, number) { 1u64 } else { 0u64 }
+    let order = if index < first { 0u64 } else { w.status.minimized.spaces[number-1].windows[index-first].order }
+    MinimizedId { space: number, order }
+}
+
+priv fn minimized_exists(w: Workspace, id: MinimizedId) -> bool {
+    if id.order == 0 { return minimized_rex(w, id.space) }
+    for win in w.status.minimized.spaces[id.space-1].windows {
+        if win.order == id.order { return true }
+    }
+    false
+}
+
+priv fn minimized_title(w: Workspace, id: MinimizedId) -> str {
+    if id.order == 0 {
+        if id.space == w.space { return minimized_rex_title(w) }
+        return w.status.minimized.spaces[id.space-1].rex_title.clone()
+    }
+    for win in w.status.minimized.spaces[id.space-1].windows {
+        if win.order != id.order { continue }
+        if !win.title.is_empty() { return win.title.clone() }
+        if !win.app.is_empty() { return win.app.clone() }
+    }
+    "Window"
+}
+
+priv fn restore_minimized(mut w: Workspace, id: MinimizedId) {
+    if !minimized_exists(w, id) { return }
+    if id.space == w.space { focus_result(mut w, id.order, id.order == 0) }
+    else {
+        request_space(mut w, id.space)
+        w.status.focus_after_switch = .Some((id.order, id.order == 0))
+    }
+}
+
+// Closing a minimized item must never redirect the action to the current
+// foreground window. Keep its icon until the client actually unmaps it.
+priv fn close_minimized(mut w: Workspace, order: u64, quit: bool) {
+    if order != 0 {
+        w.way.events.push(.CloseMinimized { target: order, quit })
+    } else if w.minimized {
+        w.minimized = false
+        if quit && (!w.rex || w.client.in_app()) { w.client.request_detach() }
+        w.redraw = true
+    }
+}

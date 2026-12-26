@@ -53,11 +53,11 @@ test "Rex uses the program title and keeps the session label through title and f
                 let id = w.client.session()
                 let minus = window_button(bar_controls(w), .Minimize)
                 click_at(mut w, minus.x+minus.w/2, minus.y+minus.h/2)
-                let .Some(card) = rex_thumbnail(w) else { assert false; return }
+                let card = minimized_bounds(w, space_bar(w), w.space, 0)
+                assert card.w > 0 && card.y == 0
                 compose(mut frame, wall, w)
-                let preview = (card.y+w.cell_height/2)*w.width+card.x+w.cell_width
-                assert !w.client.frame_pixels().is_empty()
-                assert frame.pixels[preview] == w.client.frame_pixels()[0]
+                assert frame.pixels.contains(0xffc4fdd7)
+                assert frame.pixels[w.width*(w.height-1)] == wall.pixels[w.width*(w.height-1)]
                 click_at(mut w, card.x+card.w/2, card.y+card.h/2)
                 assert w.client.session() == id && !w.home && !w.minimized
                 handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
@@ -72,6 +72,19 @@ test "Rex uses the program title and keeps the session label through title and f
                     let _ = std.sys.SleepSys.usleep(5000)
                 }
                 assert w.client.label() == "editor" && w.client.session() == id
+                // Quit from the minimized icon releases this attachment,
+                // leaving the private server and its session available.
+                handle_key(mut w,'m',terminal.MOD_SUPER,terminal.KEY_PRESS,.None)
+                assert minimized_title(w,minimized_at(w,w.space,0)) == "Second title"
+                right_click_icon(mut w,minimized_bounds(w,space_bar(w),w.space,0))
+                let .Some(menu) = w.min_menu else { assert false; return }
+                let quit = min_row(w,menu,2)
+                click_at(mut w,quit.x+quit.w/2,quit.y+quit.h/2)
+                desktop_turn(mut w,mut t,std.perf.now_ns())
+                assert !t.active() && !w.minimized && w.home && !w.picker.open
+                let sessions = t.sessions()?
+                let kept = for entry in sessions { if entry.id == id { break true } } else { false }
+                assert kept
             }
         }
     }

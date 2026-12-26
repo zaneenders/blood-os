@@ -15,19 +15,17 @@ priv fn decoration_request(mut c: Peer, req: Request, obj: Object, data: [u8]) f
         if s.front.w != 0 || (s.pending ?? 0) != 0 { fail protocol_error(req.id, 0, "decoration after buffer") }
         create(mut c, id, Object { kind: .Decoration, surface: top.surface })?
         c.surfaces[i].decoration = id
-        c.surfaces[i].server_frame = true
         if c.surfaces[i].configured { configure(mut c, i)? }
         return
     }
     let i = index_of(c, obj.surface)?
-    let mode = 2u32
+    // Validate client preferences, but always configure negotiated windows for SSD.
     if req.op == 1 {
         exact(data, 1)?
-        mode = word(data, 0)?
+        let mode = word(data, 0)?
         if mode != 1 && mode != 2 { fail protocol_error(req.id, 3, "invalid decoration mode") }
     } else if req.op == 2 { exact(data, 0)? }
     else { fail bad("invalid decoration request") }
-    c.surfaces[i].server_frame = mode == 2
     if c.surfaces[i].configured { configure(mut c, i)? }
 }
 
@@ -48,6 +46,26 @@ priv fn request_quit(mut c: Peer) {
         let role = c.surfaces[j].role
         if c.surfaces[j].kind == .Top && role != 0 && c.surfaces[j].order != 0 { event(mut c.io, role, 1, []) }
     }
+}
+
+priv fn mapped_minimized(win: Surface) -> bool {
+    win.minimized && win.kind == .Top && win.order != 0 && win.role != 0 && !win.pixels.is_empty()
+}
+
+// A restore assigns a fresh order. Discard a delayed menu action if its
+// original window was restored, unmapped or replaced in the meantime.
+pub fn Server.close_minimized(mut s: Server, target: u64, quit: bool) -> bool {
+    for c in mut s.peers {
+        if c.local_window { continue }
+        for i in 0..c.surfaces.len() {
+            if c.surfaces[i].order != target || !mapped_minimized(c.surfaces[i]) { continue }
+            let role = c.surfaces[i].role
+            if quit { request_quit(mut c) }
+            else { event(mut c.io, role, 1, []) }
+            return true
+        }
+    }
+    false
 }
 
 // A queued click belongs to the window the user saw, even if a new client

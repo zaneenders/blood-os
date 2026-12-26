@@ -132,8 +132,9 @@ test "isolated Rex frame sequence" {
 
             let minus = window_button(if w.maximized { bar_controls(w) } else { local_controls(w) }, .Minimize)
             click_at(mut w, minus.x+minus.w/2, minus.y+minus.h/2)
-            let .Some(card) = rex_thumbnail(w) else { fail std.sys.io(.Invalid, "Missing Rex thumbnail") }
-            rex_frame(mut w, wall, dir, "10-thumbnail", std.perf.now_ns())?
+            let card = minimized_bounds(w, space_bar(w), w.space, 0)
+            assert card.w > 0
+            rex_frame(mut w, wall, dir, "10-minimized", std.perf.now_ns())?
             click_at(mut w, card.x+card.w/2, card.y+card.h/2)
             assert !w.home && !w.minimized && w.client.session() == id
             expect(mut w, mut t, "Floating-42")?
