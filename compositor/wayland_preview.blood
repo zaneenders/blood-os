@@ -1,5 +1,5 @@
 /// A real, offline Qt smoke test. The page only signals success after the
-/// compositor has delivered a pointer click, a key and a UTF-8 paste.
+/// compositor has scrolled the page, clicked, typed and pasted UTF-8.
 namespace desktop
 
 priv const WAY_PAGE: str = """
@@ -27,6 +27,14 @@ i:nth-child(4) { transform:scale(.42) translateX(56%); background:linear-gradien
 <input id="probe" style="opacity:0;position:fixed;top:0;left:0" aria-label="Input test">
 <script>
 const probe = document.getElementById('probe')
+document.body.style.minHeight = '300vh'
+window.onscroll = () => {
+  if (scrollY > 0) {
+    window.onscroll = null
+    document.body.style.minHeight = ''
+    document.title = 'Blood OS | Scrolled'
+  }
+}
 document.onclick = () => {
   probe.value = ''
   probe.focus()
@@ -93,7 +101,12 @@ priv fn way_preview(mut w: Workspace, path: str) -> u8
                 if !h.clients.is_empty() { std.sys.Stdio.eprintln("Ladybird did not close in time."); return 1 }
                 if !w.way.failure.is_empty() { std.sys.Stdio.eprintln(w.way.failure); return 1 }
                 return 0
-            } else if stage <= 1 && w.way.title.contains("Ready") {
+            } else if stage == 0 && w.way.title.contains("Ready") {
+                pointer_report(mut w, .Motion { x: 530.0, y: 410.0, absolute: true }, 0)
+                for _ in 0..48 { pointer_report(mut w, .Scroll { value: 0.25, finger: true }, 0) }
+                pointer_report(mut w, .Scroll { value: 0.0, finger: true }, 0)
+                stage = 1
+            } else if stage == 1 && w.way.title.contains("Scrolled") {
                 let x = w.width.to_f64()/3.0
                 let y = w.height.to_f64()*0.6
                 pointer_report(mut w, .Motion { x, y, absolute: true }, 0)

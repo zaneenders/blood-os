@@ -19,7 +19,8 @@ test "a collapsed session stays compact across refresh, search and activity unti
     assert c.state.sidebar.part == .Toggle
     c.mouse(terminal.MOUSE_PRESS, 0, 1180, 48, 0)
     assert c.state.sidebar.entries.len() == count-1 && c.state.sidebar.entries[1].folded
-    assert c.state.sidebar.entries[2].current && sidebar_hit(c.state, 108, 4) == .Some(2)
+    assert c.state.sidebar.entries[2].current && sidebar_hit(c.state, 108, 3) == .Some(2)
+    assert sidebar_hit(c.state, 108, 2) == .Some(1)
     assert !selecting_session(c.state.sidebar) && c.take_input().is_empty()
     refresh_sessions(mut c.state.sidebar, "active", .Some(sessions.clone()), 2)
     c.toggle_activity()
@@ -30,7 +31,7 @@ test "a collapsed session stays compact across refresh, search and activity unti
     assert c.state.sidebar.entries.len() == 2 && c.state.sidebar.entries[1].block == "next"
     c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
     assert c.state.sidebar.entries[1].folded
-    c.mouse(terminal.MOUSE_PRESS, 0, 1180, 54, 0)
+    c.mouse(terminal.MOUSE_PRESS, 0, 1040, 54, 0)
     assert c.state.sidebar.entries[1].block == "other" && c.state.sidebar.entries[2].block == "next"
     assert c.state.sidebar.entries[3].current && !selecting_session(c.state.sidebar)
 }
@@ -176,11 +177,28 @@ test "sidebar switches to the exact background tab, closes another terminal and 
             for i in 0..5u64 { let _ = update_activity(mut c, mut w, i)? }
             assert w.sidebar.entries[2].block == first && w.sidebar.entries[3].block == second
             assert w.sidebar.entries[1].block == foreground
-            session_menu(mut w, 1, 106, 3, false)
-            assert w.actions.menu.items.len() == 5
-            assert w.actions.menu.items[2].id == "up" && w.actions.menu.items[2].disabled && !w.actions.menu.items[3].disabled
-            menu_step(mut w.actions.menu, false, 2)
-            assert w.actions.menu.selected == 3
+            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 2, 106, 2)
+            assert w.actions.menu.items.len() == 6 && w.actions.menu.items[2].id == "copy"
+            assert w.actions.menu.items[3].disabled && !w.actions.menu.items[4].disabled
+            menu_step(mut w.actions.menu, false, 3)
+            assert w.actions.menu.selected == 4
+            w.actions.menu.selected = 2
+            submit_context(mut w)
+            assert w.files.clipboard == "rex://session/$local"
+            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 2, 106, 3)
+            assert w.actions.menu.items.len() == 7 && w.actions.menu.items[0].id == "tab.rename"
+            assert w.actions.menu.items[3].disabled && w.actions.menu.items[4].disabled
+            let parent = menu_geometry(w)
+            let target_y = popup_top(w.actions.menu, parent, 5)+parent.step/2
+            assert action_mouse(mut w, terminal.MOUSE_MOVE, 0, parent.x/w.cell_width+1, target_y/w.cell_height, 0, target_y%w.cell_height)
+            assert w.actions.menu.destination == .Some(0)
+            assert w.actions.menu.destinations[0].id == background
+            assert destination_key(mut w, terminal.KEY_ESCAPE)
+            assert w.actions.menu.destination is .None
+            w.actions.menu.selected = 5
+            submit_context(mut w)
+            assert w.actions.menu.operation == "tab.transfer"
+            assert w.actions.menu.items[0].id == background
             close_menu(mut w)
             let ready = std.perf.now_ns() + 3_000_000_000
             while !foreground_shell(session_terminal_rpc(mut c, (background.clone(), second.clone()), "process", "{}")?) {
@@ -189,20 +207,65 @@ test "sidebar switches to the exact background tab, closes another terminal and 
             }
             let _ = update_activity(mut c, mut w, 4_000_000_000)?
             assert w.sidebar.entries[1].caption.title == "bash ~"
-            mouse_at(mut w, terminal.MOUSE_MOVE, 0, 117, 8, 0, 0, 0)
+            // A background edit must never rename or reorder the active shell.
+            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 2, 105, 9)
+            let edit = w.actions.menu.context.clone()
+            submit_context(mut w)
+            assert w.actions.menu.kind == .Argument && w.actions.menu.query.is_empty()
+            assert w.actions.menu.hint == edit.label
+            let box = menu_geometry(w)
+            assert box.rename && box.x == (content_cols(w)-box.width)/2 && box.y < w.rows/4
+            let restore = menu_line(w.actions.menu, box, 2)
+            assert restore.text == "Restore Default Title" && restore.ink is .Selected
+            handle_paste(mut w, "Compile")
+            assert menu_line(w.actions.menu, box, 2).text == "Rename to “Compile”"
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            service_context(mut c, mut w, home)?
+            let inspect = "{\"session_id\":${quoted(background)}}"
+            assert rex_layout(rpc(mut c, "session.view", inspect)?).windows[1].label == "Compile"
+            for i in 0..4u64 { let _ = update_activity(mut c, mut w, 5_000_000_000+i)? }
+            assert w.sidebar.entries[3].caption.title == "Compile"
+            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 2, 105, 9)
+            submit_context(mut w)
+            assert w.actions.menu.hint == "Compile" && w.actions.menu.query.is_empty()
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            service_context(mut c, mut w, home)?
+            let restored = rex_layout(rpc(mut c, "session.view", inspect)?)
+            assert explicit_window_label(restored.windows[1]).is_empty()
+            for i in 0..4u64 { let _ = update_activity(mut c, mut w, 6_000_000_000+i)? }
+            assert w.sidebar.entries[3].caption.title != "Compile"
+            edit.operation = "tab.up"
+            run_tab_action(mut c, mut w, edit)?
+            assert rex_layout(rpc(mut c, "session.view", inspect)?).blocks == [second.clone(), first.clone()]
+            edit.operation = "tab.down"
+            run_tab_action(mut c, mut w, edit)?
+            assert rex_layout(rpc(mut c, "session.view", inspect)?).blocks == [first.clone(), second.clone()]
+            edit.operation = "tab.transfer"
+            edit.value = local.clone()
+            run_tab_action(mut c, mut w, edit)?
+            assert rex_layout(rpc(mut c, "session.view", inspect)?).blocks == [first.clone()]
+            edit.session = local.clone()
+            edit.value = background.clone()
+            run_tab_action(mut c, mut w, edit)?
+            assert rex_layout(rpc(mut c, "session.view", inspect)?).blocks == [first.clone(), second.clone()]
+            assert active_block(w) == foreground && c.session == local
+            mouse_at(mut w, terminal.MOUSE_MOVE, 0, 117, 9, 0, 0, 0)
             // A running program still gets a confirmation with Cancel selected.
             w.sidebar.entries[3].activity = .Working
-            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 8, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_PRESS, 2, 117, 9, 0, 0, 0)
+            assert !w.actions.menu.items[3].disabled && w.actions.menu.items[4].disabled
+            w.actions.menu.selected = 6
+            submit_context(mut w)
+            service_context(mut c, mut w, home)?
             assert actions_open(w) && w.actions.menu.kind == .Context && w.actions.menu.items[0].id == "cancel"
             menu_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
             w.sidebar.entries[3].activity = .None
             // Releasing outside the original close target cancels it.
-            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 8, 0, 0, 0)
-            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 117, 6, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 9, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 117, 7, 0, 0, 0)
             assert w.sidebar.context.operation.is_empty() && !actions_open(w)
-            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 8, 0, 0, 0)
-            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 117, 8, 0, 0, 0)
-            assert w.sidebar.context.operation == "close.check"
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, 9, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 117, 9, 0, 0, 0)
             service_context(mut c, mut w, home)?
             assert !actions_open(w) && w.notice.contains("undo")
             assert c.session == local && active_block(w) == foreground
@@ -221,14 +284,14 @@ test "sidebar switches to the exact background tab, closes another terminal and 
             assert rex_sessions(mut c)?.len() == 1 && c.session == local && active_block(w) == foreground
             test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?
             assert rex_sessions(mut c)?.len() == 2 && c.session == local
-            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 105, 6)
+            sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 105, 7)
             assert w.sidebar.target == .Some(background.clone()) && w.sidebar.target_block == first
             switch_session(mut c, mut w, mut streams, opts)?
             assert c.session == background && active_block(w) == first && !sidebar_focused(w)
             sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, 105, 9)
             assert active_block(w) == second && !sidebar_focused(w)
             // The other session's New Tab must own the very next keystroke.
-            session_menu(mut w, 1, 104, 3, false)
+            session_menu(mut w, 1, 104, 2, false)
             menu_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
             assert selecting_session(w.sidebar)
             handle_key(mut w, 'x', 0, terminal.KEY_PRESS, .None)
@@ -249,8 +312,51 @@ test "sidebar switches to the exact background tab, closes another terminal and 
             let _ = rpc(mut c, "session.new_window", "{\"session_id\":$sid,\"layout\":${shell_layout(w,home)}}")?
             assert (try run_context(mut c, mut w, stale, home)) is .Err(_)
             assert rex_sessions(mut c)?.len() == 2
+            // Return to the exact tab even when session labels collide.
+            discard_input(mut w.views[w.active])
+            w.sidebar.target = .Some(background.clone())
+            w.sidebar.target_block = first.clone()
+            w.sidebar.keep_open = true
+            switch_session(mut c, mut w, mut streams, opts)?
+            assert w.previous_terminal.block == tab
+            let prior = quoted(local)
+            let original = quoted(foreground)
+            let _ = rpc(mut peer, "session.attach", "{\"session_id\":$prior}")?
+            let _ = rpc(mut peer, "session.focus_block", "{\"session_id\":$prior,\"block_id\":$original}")?
+            let jobs = Vec.new_linear<DirectoryJob>()
+            defer stop_directory(move jobs)
+            assert w.layout.windows.len() == 3
+            test_pane_command(mut c, mut w, mut streams, "client.tab.close", "")?
+            assert w.layout.windows.len() == 2
+            session_menu(mut w, 2, 105, 5, false)
+            assert w.actions.menu.context.session == background
+            w.actions.menu.selected = 5
+            submit_context(mut w)
+            assert w.panes.command == "session.close" && w.panes.confirm.is_empty()
+            let _ = rex_connected_turn(mut c, mut w, mut streams, mut jobs, opts, std.perf.now_ns())?
+            assert !pane_dialog(w) && !w.done
+            assert c.session == local && active_block(w) == tab && w.sidebar.open && !w.panes.empty
         } catch {
             RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
         }
     }
+}
+
+test "one sidebar tab per window follows pane focus and preserves manual markers" {
+    let w = pane_fixture()?
+    let a = ProgramRow { block: "editor", window: "one", caption: Caption { title: "A" }, activity: .Idle }
+    let b = ProgramRow { block: "docs", window: "one", caption: Caption { title: "B" }, focused: true, activity: .Idle }
+    let rows: Vec<ProgramRow> = [a,b]
+    let tabs = sidebar_windows(rows, "")
+    assert tabs.len() == 1 && tabs[0].block == "docs"
+    assert sidebar_windows(rows, "editor")[0].block == "editor"
+    let target = ContextTarget { window: w.layout.windows[1].id.clone() }
+    submit_tab_menu(mut w, target, "tab.mark")
+    assert bar_tab(w, 2) == .Some((false, true))
+    choose(mut w, 2)
+    assert !w.sidebar.marked.contains(target.window)
+    submit_tab_menu(mut w, target, "tab.mute")
+    assert w.sidebar.muted.contains(target.window)
+    submit_tab_menu(mut w, target, "tab.mute")
+    assert !w.sidebar.muted.contains(target.window)
 }

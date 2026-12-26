@@ -1,0 +1,138 @@
+namespace desktop
+priv fn close_pane_shortcut(w: Workspace, code: u32, mods: u8) -> bool {
+    w.rex && !w.home && !w.way.shown && !w.picker.open &&
+        mods == (terminal.MOD_CTRL | terminal.MOD_SUPER) && (code == 'w' || code == 'W')
+}
+
+priv fn local_controls(w: Workspace) -> Bounds {
+    if w.maximized { return box(0,0,0,0) }
+    box(w.frame.x+w.cell_width/2, w.frame.y, 7*w.cell_width, 2*w.cell_height)
+}
+
+// Keep the desktop controls fixed as focus moves between Rex and Wayland
+// clients, including browsers that draw buttons inside their tab strip.
+priv fn bar_controls(w: Workspace) -> Bounds {
+    let visible = w.way.shown || (w.maximized && !w.home && !w.way.dedicated)
+    if !visible || w.capture == .Toolbar { return box(0,0,0,0) }
+    box(5*w.cell_width, 0, 7*w.cell_width, 2*w.cell_height)
+}
+
+priv fn window_button(b: Bounds, action: wayland.WindowAction) -> Bounds {
+    let index = match action {
+        .Close => 0u64, .Minimize => 1u64, .Fullscreen => 2u64,
+        .Quit | .ToggleSize => return box(0,0,0,0),
+    }
+    let left = index*b.w/3
+    box(b.x+left, b.y, (index+1)*b.w/3-left, b.h)
+}
+
+priv fn window_hit(w: Workspace, controls: Bounds) -> Option<wayland.WindowAction> {
+    if !over_bounds(w, controls) { return .None }
+    for action in [wayland.WindowAction.Close, .Minimize, .Fullscreen] {
+        if over_bounds(w, window_button(controls, action)) { return .Some(action) }
+    }
+    .None
+}
+
+priv fn draw_light(mut c: Canvas, b: Bounds, action: wayland.WindowAction, hover: bool, full: bool) {
+    let side = 2*std.num.max(4u64, std.num.min(c.cw*3/4, c.ch*2/5))
+    let x = b.x+(b.w-side)/2
+    let y = b.y+(b.h-side)/2
+    let color = match action {
+        .Close => 0xffff5f57u32, .Minimize => 0xffffbd2eu32, .Fullscreen => 0xff28c840u32,
+        .Quit | .ToggleSize => return,
+    }
+    rounded(mut c, box(x,y,side,side), side/2, color, color)
+    if !hover { return }
+    let edge = std.num.max(1u64, side/9)
+    let half = side/2
+    let start = (half-edge)/2
+    if action == .Close {
+        for i in 0..half {
+            rect(mut c, x+start+i, y+start+i, edge, edge, 0xff67100e)
+            rect(mut c, x+start+i, y+side-start-edge-i, edge, edge, 0xff67100e)
+        }
+    } else if action == .Minimize {
+        rect(mut c, x+side/4, y+half-edge, half, 2*edge, 0xff704600)
+    } else {
+        for i in 0..half-1 {
+            let length = half-1-i
+            let dx = if full { start+i } else { start }
+            rect(mut c, x+dx, y+start+i, length, 1, 0xff095819)
+            rect(mut c, x+side-dx-length, y+side-start-1-i, length, 1, 0xff095819)
+        }
+    }
+}
+
+priv fn draw_window_controls(mut c: Canvas, w: Workspace, controls: Bounds, full: bool) {
+    if controls.w == 0 { return }
+    let hover = over_bounds(w, controls)
+    for action in [wayland.WindowAction.Close, .Minimize, .Fullscreen] {
+        draw_light(mut c, window_button(controls, action), action, hover, full)
+    }
+}
+
+priv fn window_shortcut(w: Workspace, code: u32, mods: u8) -> Option<wayland.WindowAction> {
+    if !w.way.shown && w.home && !w.picker.open && w.target is .None { return .None }
+    if mods == terminal.MOD_ALT && code == terminal.KEY_F1+3 { return .Some(.Close) }
+    if mods == terminal.MOD_SUPER && (code == 'q' || code == 'Q') { return .Some(.Quit) }
+    if mods == terminal.MOD_SUPER && (code == 'w' || code == 'W') { return .Some(.Close) }
+    if !w.way.shown && w.picker.open { return .None }
+    if mods == (terminal.MOD_CTRL | terminal.MOD_SUPER) && (code == 'f' || code == 'F') { return .Some(.Fullscreen) }
+    if mods != terminal.MOD_SUPER { return .None }
+    if code == 'm' || code == 'M' { return .Some(.Minimize) }
+    if code == terminal.KEY_ENTER { return .Some(.ToggleSize) }
+    .None
+}
+
+priv fn window_click(mut w: Workspace, action: wayland.WindowAction, mods: u8) {
+    w.desktop_press = true
+    if action == .Fullscreen && (mods & terminal.MOD_ALT) != 0 { window_action(mut w, .ToggleSize) }
+    else { window_action(mut w, action) }
+}
+
+priv fn window_action(mut w: Workspace, action: wayland.WindowAction) {
+    if w.way.shown {
+        w.way.events.push(.Window { target: w.way.generation, action })
+        return
+    }
+    match action {
+        .ToggleSize => toggle_size(mut w),
+        .Fullscreen => toggle_fullscreen(mut w),
+        .Minimize => { switch_view(mut w); w.minimized = true },
+        .Close | .Quit => {
+            w.minimized = false
+            w.target = .None
+            w.waiting = WaitingInput {}
+            close_picker(mut w)
+            reset_pointer(mut w)
+            if !w.home { w.client.focus(false) }
+            if action == .Quit && w.rex && w.client.in_app() {
+                w.client.request_detach()
+            }
+            w.home = true
+        },
+    }
+}
+
+priv fn rex_thumbnail(w: Workspace) -> Option<Bounds> {
+    if !w.home || !w.minimized || w.picker.open || w.way.shown || w.capture == .Toolbar ||
+        w.rex_failed || w.width < 16*w.cell_width || w.height < 10*w.cell_height { return .None }
+    let cw = w.cell_width
+    let ch = w.cell_height
+    let width = std.num.min(22*cw, w.width-2*cw)
+    let height = std.num.min(8*ch, w.height-4*ch)
+    .Some(box(w.width-width-cw, w.height-height-ch, width, height))
+}
+
+priv fn draw_rex_thumbnail(mut c: Canvas, w: Workspace, b: Bounds) needs { Display } {
+    let cw = c.cw
+    let ch = c.ch
+    pill(mut c, b, cw, 0xff282335, 0xff655c77, std.num.max(1u64, cw/5))
+    let width = w.client.cols()*cw
+    let height = w.client.rows()*ch
+    if width > 0 && height > 0 && b.h > 3*ch && b.w > 2*cw {
+        preview_pixels(mut c, box(b.x+cw, b.y+ch/2, b.w-2*cw, b.h-3*ch), w.client.frame_pixels(), width, height)
+    }
+    label(mut c, b.x+cw, b.y+b.h-2*ch, ">_ Rex", SESSION_INK, 1)
+}

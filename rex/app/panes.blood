@@ -101,7 +101,7 @@ priv fn single_layer(block: str, area: CellRect) -> PaneLayer {
     PaneLayer { id: "", floating: false, area, panes: [PanePlace { block: block.clone(), area }] }
 }
 
-priv fn pane_grid(w: Workspace, slot: u64) -> Vec<PaneLayer> {
+priv fn pane_grid(w: Workspace, slot: u64, preview: bool = false) -> Vec<PaneLayer> {
     let full = full_area(w)
     let layers = Vec.new<PaneLayer>()
     if slot == 0 || slot > w.layout.windows.len() {
@@ -129,6 +129,18 @@ priv fn pane_grid(w: Workspace, slot: u64) -> Vec<PaneLayer> {
             let selected = first_leaf(layer, 0)
             for node in layer.nodes { if node.block == window.focused { selected = node.block.clone() } }
             frame.panes.push(PanePlace { block: selected, area: body })
+        } else if preview && w.panes.drag is .Some(.Split(border)) && w.panes.guide is .Some(guide) {
+            // Only the display follows the drag. The original grid remains authoritative
+            // for hit testing, stale-target checks and the final resize request.
+            let proposed = layer.clone()
+            for i in 0..proposed.nodes.len() {
+                if proposed.nodes[i].split != border.id || proposed.nodes[i].before == 0 { continue }
+                let r = border.parent
+                let span = if border.vertical { r.rows } else { r.cols }
+                let delta = if border.vertical { guide.y-r.y } else { guide.x-r.x }
+                proposed.nodes[i].ratio = delta.to_f64()/(span-1).to_f64()
+            }
+            layout_node(mut frame, proposed, 0, proposed.nodes.len(), body, window.focused)
         } else { layout_node(mut frame, layer, 0, layer.nodes.len(), body, window.focused) }
         layers.push(move frame)
     }

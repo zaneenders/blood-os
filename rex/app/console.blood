@@ -30,6 +30,7 @@ priv fn retry_console(deadline: u64) -> bool needs { std.os.Libc } {
 }
 
 priv struct ConsoleKeys {
+    priv window_keys: bool = false,
     priv active: bool = false,
     priv seat: PointerSeat = PointerSeat {},
     priv layout: [u16; 512] = [0u16; 512],
@@ -151,7 +152,8 @@ priv fn console_event(mut k: ConsoleKeys, byte: u8) -> ConsoleEvent {
     let shift = (mods & terminal.MOD_SHIFT) != 0
     let num = ((k.leds & 2) != 0) != shift
     if console_special(key, num) is .Some(code) {
-        if code >= terminal.KEY_F1 && (mods == terminal.MOD_ALT || mods == (terminal.MOD_CTRL | terminal.MOD_ALT)) {
+        let close = k.window_keys && mods == terminal.MOD_ALT && code == terminal.KEY_F1 + 3
+        if !close && code >= terminal.KEY_F1 && (mods == terminal.MOD_ALT || mods == (terminal.MOD_CTRL | terminal.MOD_ALT)) {
             // The keyboard driver normally handles Alt+Fn on virtual consoles.
             k.down = [false; 128]
             k.consumed = [false; 128]

@@ -63,6 +63,20 @@ test "partial Rex and cursor updates match full frames including edges, overlays
                 w.space = 2
                 w.way.local_pixels[0] = 0xffedef23
                 check_present(mut scanout, mut frame, wall, w, 0)
+                w.way.shown = true
+                w.way.pixels = Vec.filled<u32>(w.width*(w.height-2*w.cell_height), 0xff234567)
+                check_present(mut scanout, mut frame, wall, w, 0)
+                w.redraw = false
+                w.px = 1279.0
+                w.py = 799.0
+                check_present(mut scanout, mut frame, wall, w, 2)
+                w.redraw = true
+                w.way.pixels[2*w.width+8] = 0xffabcdef
+                w.way.scene_damage = .Some((2,3))
+                check_present(mut scanout, mut frame, wall, w, 4)
+                w.space = 3
+                w.way.pixels[0] = 0xffeeeeee
+                check_present(mut scanout, mut frame, wall, w, 0)
             }
         }
     }
@@ -117,7 +131,7 @@ test "the desktop keeps input out of the hidden PTY while it receives output" {
     assert w.home && !w.redraw
     pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
     pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
-    assert !w.home && w.client.take_input().is_empty()
+    assert w.home && w.client.take_input().is_empty()
 }
 
 test "capture shortcut stays local to the desktop and ignores repeats" {
@@ -204,7 +218,7 @@ test "maximize and restore keep the terminal and PTY grids aligned" {
 
 test "drag clamps to the desktop and never reaches the client" {
     let w = sample()
-    w.px = (w.frame.x + 10).to_f64()
+    w.px = (w.frame.x + 14*w.cell_width).to_f64()
     w.py = (w.frame.y + 5).to_f64()
     pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
     pointer_report(mut w, .Motion { x: -55.0, y: -25.0, absolute: true }, 0)
@@ -234,7 +248,7 @@ test "VT keycodes and terminal queries produce child input, emergency exit stays
     }
 }
 
-test "Command slash opens the native picker once and never reaches the shell" {
+test "Command slash requests Rex once and never reaches the shell" {
     provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
         provide { linuxvt.Driver } {
             provide { KeyboardDriver } {
@@ -243,8 +257,8 @@ test "Command slash opens the native picker once and never reaches the shell" {
                 k.layout[53] = '/'
                 w.client.feed(b"\x1b[>1u")
                 console_input(mut k, mut w, b"\x7d\x35\x35\xfd\x35\xb5\x35\xb5")
-                assert w.picker.open && w.client.take_input().is_empty()
-                assert w.waiting.events.len() == 1
+                assert !w.picker.open && w.target is .Some(SessionRequest { mode: .Launch, .. }) && w.client.take_input().is_empty()
+                assert w.waiting.events.is_empty()
                 console_input(mut k, mut w, b"\x7e\x35\xb5\xfe")
                 assert !w.picker.open && w.waiting.events.is_empty()
                 k.layout[38] = 'l'
@@ -262,10 +276,10 @@ test "mouse reports are relative to client content and release outside its bound
     w.px = w.frame.x.to_f64()
     w.py = (w.frame.y + 2 * w.cell_height).to_f64()
     pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
-    assert (w.client.take_input().to_str() ?? "") == "\x1b[<0;1;1M"
+    assert w.client.take_input().is_empty()
     w.px = 0.0
     pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
-    assert (w.client.take_input().to_str() ?? "") == "\x1b[<0;1;1m"
+    assert (w.client.take_input().to_str() ?? "") == "\x1b[<0;1;1M\x1b[<0;1;1m"
     assert w.held is .None
 }
 
@@ -281,7 +295,7 @@ test "nested resize fits the display and terminal input survives split packets" 
     assert w.done
 }
 
-priv fn read_frame(mut job: pty.Pty, mut screen: vt.Terminal, after: u64) -> u64
+priv fn read_frame(mut job: pty.Pty, mut screen: vt.Terminal, after: u64, stage: str = "nested") -> u64
     needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError }
 {
     let deadline = std.perf.now_ns() + 5_000_000_000
@@ -299,7 +313,7 @@ priv fn read_frame(mut job: pty.Pty, mut screen: vt.Terminal, after: u64) -> u64
             return screen.sink.kitty.images[0].root_gen
         }
     }
-    std.sys.Stdio.eprintln("frame after $after, revision ${screen.kitty_revision()}, images ${screen.kitty_image_count()}, placements ${screen.kitty_placement_count()}")
+    std.sys.Stdio.eprintln("$stage frame after $after, revision ${screen.kitty_revision()}, images ${screen.kitty_image_count()}, placements ${screen.kitty_placement_count()}")
     for row in 0..screen.rows() {
         let text = screen.row_text(row)
         if !text.is_empty() { std.sys.Stdio.eprintln(text) }
@@ -341,11 +355,23 @@ test "built desktop opens real Blood Rex, accepts input, resizes and retires its
         std.sys.write_text("$home/Pictures", "occupied")?
         job.write_all(b"\x1b[53;10u\r")?
         seq = read_frame(mut job, mut screen, seq)?
+        // The PTY can still contain shell echo or status frames. Send a
+        // marker through the shell before retrying so the two shortcuts
+        // cannot be consumed in one input batch and cancel each other.
+        job.write_all(b"printf done > attempted\r")?
+        wait_nested_marker(mut job, mut screen, "$home/attempted")?
         assert std.sys.Fs.read_text("$home/Pictures")? == "occupied"
         std.sys.Fs.remove("$home/Pictures")?
         job.write_all(b"\x1b[53;10;37u\r")?
         seq = read_frame(mut job, mut screen, seq)?
         let dir_path = "$home/Pictures/Screenshots"
+        // A status update or shell echo can already be queued. A frame by
+        // itself does not mean that the screenshot request has completed.
+        let saved_by = std.perf.now_ns()+5_000_000_000
+        while !std.sys.Fs.exists(dir_path)? || std.sys.Fs.list(dir_path)?.is_empty() {
+            if std.perf.now_ns() >= saved_by { fail std.sys.io(.TimedOut, dir_path) }
+            seq = read_frame(mut job, mut screen, seq, "screenshot")?
+        }
         let files = std.sys.Fs.list(dir_path)?
         assert files.len() == 1
         let name = files[0].name
@@ -353,14 +379,14 @@ test "built desktop opens real Blood Rex, accepts input, resizes and retires its
         let saved = image.png_decode(shot.view_of(), image.Caps {}, .Libpng)?
         assert saved.w == 1280 && saved.h == 800
         job.resize(pty.WinSize.new(28, 90))?
-        seq = read_frame(mut job, mut screen, seq)?
+        seq = read_frame(mut job, mut screen, seq, "resize")?
         // A normal exit while recording must still finalize the movie.
         job.write_all(b"\x1b[53;10ur")?
         let videos = "$home/Videos/Recordings"
         // A second resize frame may already be in the PTY.
         let deadline = std.perf.now_ns() + 5_000_000_000
         loop {
-            seq = read_frame(mut job, mut screen, seq)?
+            seq = read_frame(mut job, mut screen, seq, "record")?
             if std.sys.Fs.exists(videos)? && !std.sys.Fs.list(videos)?.is_empty() { break }
             if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, videos) }
         }
@@ -368,7 +394,12 @@ test "built desktop opens real Blood Rex, accepts input, resizes and retires its
         assert movies.len() == 1
         let filename = movies[0].name
         let video = "$videos/$filename"
-        assert std.sys.Fs.read(video)?.len() > 36
+        // A queued resize can arrive while the recorder is still encoding
+        // the first JPEG after writing the QuickTime header.
+        while std.sys.Fs.read(video)?.len() <= 36 {
+            if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, video) }
+            let _ = std.sys.SleepSys.usleep(1000)
+        }
         job.write_all(b"\x1b[24~")?
         let buf = std.bytes.Bytes.new()
         while !job.is_eof() {

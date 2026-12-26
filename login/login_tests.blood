@@ -1,5 +1,24 @@
 namespace blood_login
 
+test "Touch ID requires a successful fingerprint and retains login account and session checks" {
+    let policy = touch_policy()
+    assert policy.starts_with("#%PAM-1.0\n# Managed by blood-login --graphical --touch-id\n")
+    assert policy.contains("auth [success=ok default=die] pam_fprintd.so max-tries=1 timeout=10")
+    assert policy.contains("auth requisite pam_faillock.so preauth")
+    assert policy.contains("account include login\nsession include login")
+    assert !policy.contains("pam_permit") && !policy.contains("sufficient")
+}
+
+test "graphical login skips the idle wait and recognizes the previous managed drop-in" {
+    let previous = "# Managed by blood-login --graphical\n[Service]\nRestartSec=1\nExecStart=\nExecStart=$GREETER --tty1"
+    assert graphical_unit().contains("[Service]\nType=simple\n")
+    assert !unit().contains("Type=")
+    assert managed_graphical(graphical_unit())
+    assert managed_graphical(previous)
+    assert !managed_graphical("$previous\n[Unit]\nAfter=local.service")
+    assert !managed_graphical(graphical_unit().replace("Type=simple", "Type=idle"))
+}
+
 test "native tty1 inherits the getty terminal and selects an account without shell interpolation" {
     assert account_config("alex")? == "alex\n"
     assert graphical_unit().contains("ExecStart=\nExecStart=$GREETER --tty1")

@@ -7,10 +7,7 @@ priv fn start_workspace(mut w: Workspace, selection: str, native: bool) {
     if !w.rex { return }
     if selection.is_empty() {
         if native { toggle_size(mut w) }
-        open_picker(mut w)
-        // Wait for the local socket before issuing a single create request.
-        // A later detach, disconnect or manual search must never create a shell.
-        w.picker.start_new = native
+        else { open_picker(mut w) }
     }
     else { w.target = .Some(SessionRequest { name: selection.clone(), mode: .Resolve }) }
 }
@@ -19,6 +16,7 @@ priv fn return_home(mut w: Workspace, failed: bool) {
     reset_pointer(mut w)
     w.client.reset()
     w.rex_failed = failed
+    w.minimized = false
     w.home = true
     w.redraw = true
     if w.rex {
@@ -29,26 +27,39 @@ priv fn return_home(mut w: Workspace, failed: bool) {
 }
 
 priv fn desktop_turn(mut w: Workspace, mut t: blood_rex.Transport, now: u64, exit_with_shell: bool = false)
-    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, pty.PtySys, linuxvt.Console }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, pty.PtySys, linuxvt.Console }
 {
-    if w.picker.open && now >= w.picker.refresh_at {
-        refresh_picker(mut w, t, now)
-        if w.picker.start_new && w.picker.loaded {
-            w.picker.start_new = false
-            w.target = .Some(SessionRequest { name: "", mode: .Start })
-        }
-        if w.target is .None { replay_waiting(mut w) }
+    if w.picker.starting && now < w.picker.refresh_at { return }
+    if (w.target is .Some(_) || (w.picker.open && now >= w.picker.refresh_at)) && t.starting() {
+        // Keep input and drawing live while the socket is queued by systemd.
+        // Retain an explicit selection and cancel it if the picker is dismissed.
+        if !w.picker.open && !(w.target is .Some(request) && request.mode == .Launch) { open_picker(mut w) }
+        w.picker.refresh_at = now + 100_000_000
+        if !w.picker.starting { w.picker.starting = true; w.redraw = true }
+        return
+    }
+    w.picker.starting = false
+    if w.picker.open && now >= w.picker.refresh_at && w.target is .None {
+        refresh_picker(mut w, mut t, now)
+        replay_waiting(mut w)
+    }
+    if w.target is .Some(request) && request.mode == .Launch && t.waiting_for_shared() {
+        w.target = .None
+        open_picker(mut w)
+        refresh_picker(mut w, mut t, now)
+        return
     }
     if std.mem.replace(mut w.target, .None) is .Some(target) {
         let ready = try {
             if (target.mode != .Open && target.mode != .Pick) || target.name != w.client.session() {
-                t.attach(mut w.client, target.name, target.mode)?
+                t.attach(mut w.client, target.name, target.mode, target.argv, target.cwd)?
             }
             true
         } catch {
             blood_rex.RexError { .. } => false,
         }
         if ready {
+            w.minimized = false
             w.home = false
             w.rex_failed = false
             close_picker(mut w)
@@ -73,14 +84,17 @@ priv fn desktop_turn(mut w: Workspace, mut t: blood_rex.Transport, now: u64, exi
     if w.client.take_connection_event() is .Some(change) { diagnose(mut w, .Connection(change)) }
     if !ok || w.client.done() {
         if !ok { diagnose(mut w, .RexTransportFailed) }
+        let quit = w.home && w.client.done() && ok
         t.detach()
         return_home(mut w, !ok)
+        if quit || (w.rex && ok) { close_picker(mut w) }
         // Exiting the only shell may end a nested standalone run. A second
         // space or a graphical application keeps the desktop alive.
         if exit_with_shell && !w.rex && w.way.front == 0 && !w.way.launch && !w.way.opening { w.done = true }
         return
     }
-    if w.way.focused && !w.home && !w.way.shown && render_client(mut w.client, now) {
+    if w.way.focused && !w.home && (!w.way.shown || tiled_rex_visible(w)) && render_client(mut w.client, now) {
+        w.way.repaint_band = if w.way.local_dirty { .None } else { w.client.repaint_band() }
         w.way.local_dirty = true
         w.redraw = true
     }
@@ -139,7 +153,7 @@ priv fn private_server(home: str, socket: str) -> pty.Pty
 }
 
 @derive(Copy, Eq)
-priv enum RexScene { Terminal, Panes, Palette, Launcher, Activity, SessionMenu }
+priv enum RexScene { Terminal, Panes, Palette, Launcher, Activity, SessionMenu, TabMenu }
 
 /// Exercise a real server and client, with a disposable login directory and no saved sessions.
 priv fn preview(mut w: Workspace, output: str, scene: RexScene)
@@ -156,22 +170,23 @@ priv fn preview(mut w: Workspace, output: str, scene: RexScene)
     let t = blood_rex.Transport.new(socket, home)
     defer blood_rex.Transport.close(move t)
     start_workspace(mut w, "", true)
+    w.target = .Some(SessionRequest { name: "", mode: if scene == .Terminal { .Create } else { .Start } })
     desktop_turn(mut w, mut t, std.perf.now_ns())
     if !t.active() { fail std.sys.io(.Invalid, "Rex startup") }
+    update_occupancy(mut w, w.space, true)
     expect(mut w, mut t, "blood-os >")?
     if scene != .Terminal {
         preview_panes(mut w, mut t)?
         if scene == .Activity {
             w.client.toggle_activity()
             desktop_turn(mut w, mut t, std.perf.now_ns())
-        } else if scene == .SessionMenu {
-            let b = client_bounds(w)
+        } else if scene == .SessionMenu || scene == .TabMenu {
             let x = rail_edge(w)+3*w.cell_width
-            let y = b.y+4*w.cell_height
+            let y = preview_header(w)+(if scene == .TabMenu { w.client.sidebar_pitch() } else { 0u64 })
             pointer_report(mut w, .Motion { x: x.to_f64(), y: y.to_f64(), absolute: true }, 0)
             pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
             pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
-            if !w.client.actions_open() { fail std.sys.io(.Invalid, "Rex session menu") }
+            if !w.client.sidebar_menu_open(scene == .TabMenu) { fail std.sys.io(.Invalid, "Rex sidebar menu") }
         } else if scene == .Palette {
             w.client.title_command(.Palette)
             if !w.client.actions_open() { fail std.sys.io(.Invalid, "Rex command palette") }
@@ -186,19 +201,30 @@ priv fn preview(mut w: Workspace, output: str, scene: RexScene)
     }
     let _ = render_client(mut w.client, std.perf.now_ns())
     let wall = canvas(w)
-    wallpaper(mut wall)
+    software_wallpaper(mut wall)
     let frame = canvas(w)
     compose(mut frame, wall, w)
-    if scene == .Launcher { w.way.enabled = true; toggle_launcher(mut w); draw_launcher(mut frame, w) }
+    if scene == .Launcher {
+        w.way.enabled = true
+        w.status.catalog.apps = discover_apps(app_dirs(std.sys.Env.var("HOME") ?? ""))
+        toggle_launcher(mut w)
+        draw_launcher(mut frame, w)
+    }
     arrow(mut frame, w.px.to_u64(), w.py.to_u64())
     save(frame, output)?
     std.sys.Stdio.eprintln("Verified native Blood Rex through a private Rex server. Wrote $output")
 }
 
+// The sample session follows Local and the Blood OS group.
+priv fn preview_header(w: Workspace) -> u64 {
+    let pitch = w.client.sidebar_pitch()
+    client_bounds(w).y + (13*pitch+8)/16 + pitch + pitch/2
+}
+
 /// A reproducible three-pane scene driven through the same input and Rex
 /// paths as the desktop. OSC reports stand in for Codex on this test server.
 priv fn preview_panes(mut w: Workspace, mut t: blood_rex.Transport)
-    needs { std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, linuxvt.Console, std.sys.Process,
+    needs { std.sys.Env, std.sys.Fs, std.sys.SleepSys, std.os.Libc, pty.PtySys, linuxvt.Console, std.sys.Process,
         std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError }
 {
@@ -234,11 +260,13 @@ priv fn preview_panes(mut w: Workspace, mut t: blood_rex.Transport)
     let deadline = std.perf.now_ns() + 3_000_000_000
     loop {
         desktop_turn(mut w, mut t, std.perf.now_ns())
-        if w.client.tab_activity(2) == .Working && w.client.window_caption() == "Rex client" && w.client.codex_active() { break }
+        if w.client.tab_activity(2) == .Working && w.client.window_caption() == "Rex client" &&
+            w.client.codex_active() && !w.client.sidebar_animating() { break }
         if std.perf.now_ns() >= deadline {
             if w.client.window_caption() != "Rex client" { fail std.sys.io(.TimedOut, "Rex preview focus or title") }
             if w.client.tab_activity(2) != .Working { fail std.sys.io(.TimedOut, "Rex preview activity") }
-            fail std.sys.io(.TimedOut, "Rex preview Codex badge")
+            if !w.client.codex_active() { fail std.sys.io(.TimedOut, "Rex preview Codex badge") }
+            fail std.sys.io(.TimedOut, "Rex preview tab animation")
         }
         let _ = std.sys.SleepSys.usleep(5000)
     }

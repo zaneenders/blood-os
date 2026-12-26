@@ -27,11 +27,46 @@ priv fn request_space(mut w: Workspace, n: u64) {
     w.next_space = n
 }
 
+priv fn update_occupancy(mut w: Workspace, number: u64, occupied: bool) {
+    if w.occupied[number-1] != occupied {
+        w.occupied[number-1] = occupied
+        w.redraw = true
+    }
+}
+
+// Both browsers forward subsequent launches to the process holding the
+// profile. Follow its Wayland display, including while the first window maps.
+priv fn route_browser(mut spaces: Vec<Space>, mut w: Workspace, h: WayHost) {
+    if w.next_space != 0 || w.way.dedicated { return }
+    let name = if w.way.launch_chromium { "chromium" } else if w.way.launch { "ladybird" }
+        else if w.way.pending is .Some(app) && !app.argv.is_empty() { app.argv[0].clone() }
+        else { return }
+    if name != "chromium" && name != "ladybird" { return }
+    if !h.servers.is_empty() && h.servers[0].external_window(name) != 0 { return }
+    for i in 0..spaces.len() {
+        let host = spaces[i].host
+        if host.servers.is_empty() { continue }
+        if name == "ladybird" && host.profile != h.profile { continue }
+        if name == "chromium" && host.chromium_dir != h.chromium_dir { continue }
+        let starting = if name == "chromium" { !host.chromium.is_empty() } else { !host.clients.is_empty() }
+        if !starting && host.servers[0].external_window(name) == 0 { continue }
+        request_space(mut w, spaces[i].desktop.space)
+        if w.way.launch_chromium || w.way.launch {
+            if name == "chromium" { w.way.launch_chromium = false; spaces[i].desktop.way.launch_chromium = true }
+            else { w.way.launch = false; spaces[i].desktop.way.launch = true }
+        } else {
+            std.mem.swap(mut spaces[i].desktop.way.pending, mut w.way.pending)
+        }
+        return
+    }
+}
+
 priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.Transport, mut h: WayHost,
     mode: WayMode, now: u64)
     needs { wayland.Linux, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock,
         std.sys.Dns, std.sys.TlsRoots, pty.PtySys, linuxvt.Console, linuxvt.Fonts, std.Unsafe, std.mem.Arena, std.sys.Fs }
 {
+    route_browser(mut spaces, mut w, h)
     let number = std.mem.replace(mut w.next_space, 0u64)
     if number != 0 {
         // Publish the outgoing selection before the new space can receive
@@ -48,9 +83,12 @@ priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.T
             load_interface_font(mut next.client)
             if w.rex { toggle_size(mut next) }
             let host = start_way(mut next, mode) ?? empty_way()
+            // Keep the login's profile choices even if configuration changes.
+            host.profile = h.profile.clone()
+            host.chromium_dir = h.chromium_dir.clone()
             let transport = blood_rex.Transport.new("", "")
             if !host.servers.is_empty() {
-                transport.wayland_display(host.path, host.xkb)
+                transport.wayland_display(host.path, host.xkb, host.scale)
                 next.way.enabled = true
             }
             transport.local_clipboard(w.status.clip.path)
@@ -78,6 +116,9 @@ priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.T
         w.redraw = true
         w.pointer_dirty = true
         if !w.home && !w.way.shown { w.client.focus(focused) }
+        if std.mem.replace(mut w.status.focus_after_switch, .None) is .Some((order,local)) {
+            focus_result(mut w, order, local)
+        }
         if pending.overflow { capture_notice(mut w, "Input too long. Batch cancelled.") }
         for event in pending.events {
             match event {
@@ -85,6 +126,8 @@ priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.T
                 .Paste(text) => desktop_paste(mut w, text),
             }
         }
+        // A space shortcut and a browser launch can arrive in one batch.
+        route_browser(mut spaces, mut w, h)
     }
     for i in 0..spaces.len() {
         let entry = spaces.swap_remove(i) ?? break
@@ -97,11 +140,7 @@ priv fn spaces_turn(mut spaces: Vec<Space>, mut w: Workspace, mut t: blood_rex.T
         }
         way_turn(mut host, mut desktop, now)
         share_selection(mut w.status.clip, mut host, desktop.space, now)
-        let occupied = transport.active() || desktop.way.front != 0 || desktop.way.opening
-        if w.occupied[desktop.space-1] != occupied {
-            w.occupied[desktop.space-1] = occupied
-            w.redraw = true
-        }
+        update_occupancy(mut w, desktop.space, transport.active() || desktop.way.front != 0)
         spaces.push_linear(Space { desktop: move desktop, transport: move transport, host: move host })
         let last = spaces.len()-1
         if i != last { spaces.swap(i, last) }

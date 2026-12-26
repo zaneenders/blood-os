@@ -1,6 +1,6 @@
 namespace desktop
 
-test "desktop previews and connects to a saved host and creates sessions on the active host with the sidebar hidden" {
+test "desktop directly connects to a saved host and creates sessions on the active host with the sidebar hidden" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
         std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {
@@ -42,50 +42,45 @@ test "desktop previews and connects to a saved host and creates sessions on the 
                 let t = blood_rex.Transport.new(socket, home)
                 defer blood_rex.Transport.close(move t)
                 start_workspace(mut w, "", true)
+                w.target = .Some(SessionRequest { name: "", mode: .Start })
                 desktop_turn(mut w, mut t, std.perf.now_ns())
                 let local = w.client.session()
                 assert !local.is_empty() && w.client.sidebar_open()
                 let x = w.frame.x + w.frame.w - 12*w.cell_width
                 let y = w.frame.y + 2*w.cell_height
-                let pitch = 2*w.cell_height
+                let pitch = w.client.sidebar_pitch()
                 let wall = canvas(w)
                 wallpaper(mut wall)
                 let frame = canvas(w)
-                for connect in [false, true] {
-                    desktop_turn(mut w, mut t, std.perf.now_ns())
-                    // The first click expands the host in place. Going back
-                    // from a preview keeps that group expanded.
-                    if !connect { click_at(mut w, x, y + 7*w.cell_height + pitch/2) }
-                    assert w.client.session() == local && !w.client.previewing_remote() && w.client.can_add_tab()
-                    let deadline = std.perf.now_ns() + 5_000_000_000
-                    loop {
-                        assert std.perf.now_ns() < deadline
-                        desktop_turn(mut w, mut t, std.perf.now_ns())
-                        if !w.client.previewing_remote() {
-                            if connect && std.sys.Env.var("BLOOD_TEST_HOST_PREVIEW") is .Some(path) {
-                                pointer_report(mut w, .Motion { x: (x+6*w.cell_width).to_f64(), y: (y+8*w.cell_height).to_f64(), absolute: true }, 0)
-                                desktop_turn(mut w, mut t, std.perf.now_ns())
-                                compose(mut frame, wall, w)
-                                if !std.sys.Fs.exists(path)? { save(frame, path)? }
-                            }
-                            click_at(mut w, x, y + 9*w.cell_height + pitch/2)
-                        }
-                        else {
-                            compose(mut frame, wall, w)
-                            if frame.pixels.contains(0xff51c9b0) { break }
-                        }
-                        t.wait(w.client, -1, false)
-                    }
-                    assert w.client.label() == "tower / cosmic-willow" && w.client.session() == local
-                    assert w.client.sidebar_open() && !w.client.can_add_tab()
-                    if connect { break }
-                    click_at(mut w, w.frame.x + w.frame.w - 4*w.cell_width, y + pitch/2)
-                    desktop_turn(mut w, mut t, std.perf.now_ns())
-                    assert w.client.sidebar_open() && !w.client.previewing_remote() && w.client.session() == local
-                    expect(mut w, mut t, "blood-os >")?
-                }
-                handle_key(mut w, 'i', 0, terminal.KEY_PRESS, .None)
                 desktop_turn(mut w, mut t, std.perf.now_ns())
+                // Optional agent fixture with a private, Unix-socket-only peer.
+                let agent = std.sys.Env.var("BLOOD_REX_HOST_AGENT") ?? ""
+                if !agent.is_empty() {
+                    if !agent.starts_with("/") { fail std.sys.io(.Invalid, "Use a new absolute BLOOD_REX_HOST_AGENT path") }
+                    std.sys.Fs.create_dir_mode(agent, 0o700)?
+                    drive_rex_surface(mut w, mut t, wall, agent)?
+                    return
+                }
+                // Local, session, tab and the gap before the saved host.
+                let host_y = y + 13*pitch/16 + 2*pitch + 15*pitch/32
+                click_at(mut w, x, host_y + pitch/2)
+                assert w.client.session() == local && !w.client.previewing_remote()
+                let deadline = std.perf.now_ns() + 5_000_000_000
+                // Wait for the actual tab beneath the pointer, then click
+                // once. A heading click during discovery would fold it up.
+                let tab_y = host_y + 13*pitch/16 + pitch + pitch/2
+                let bounds = client_bounds(w)
+                while w.client.sidebar_animating() || w.client.saved_tab_at(x-bounds.x, tab_y-bounds.y) != shell.client.session() {
+                    assert std.perf.now_ns() < deadline
+                    desktop_turn(mut w, mut t, std.perf.now_ns())
+                    assert w.client.session() == local && !w.client.previewing_remote()
+                    t.wait(w.client, -1, false)
+                }
+                click_at(mut w, x, tab_y)
+                desktop_turn(mut w, mut t, std.perf.now_ns())
+                assert !w.client.previewing_remote()
+                compose(mut frame, wall, w)
+                assert frame.pixels.contains(0xff51c9b0)
                 assert w.client.session() == shell.client.session() && w.client.label().contains("Live tower")
                 handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
                 // Submit the entire command before the next frame. Both the

@@ -1,0 +1,16 @@
+[Unit]
+Description=Private Rex HTTPS listener on Blood WireGuard
+After=blood-rex.service
+PartOf=blood-rex.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/usr/bin/bash %h/.local/lib/blood-rex/https/launch.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=blood-rex.service

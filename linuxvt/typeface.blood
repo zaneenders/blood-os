@@ -78,3 +78,24 @@ pub fn Glyph.alpha(g: Glyph, x: u64, y: u64) -> u8 {
     if x >= g.width.to_u64() || y >= g.rows.to_u64() { return 0 }
     g.pixels[y * g.pitch + x]
 }
+
+// Select a named weight through Fontconfig. The first design axis of
+// Adwaita Sans is optical size, and fallback fonts may have no axes at all.
+pub fn Typeface.interface(size: u64, semibold: bool = false) -> Option<Typeface> needs { Fonts, std.Unsafe } {
+    let library = 0u64
+    if Fonts.init(mut library) != 0 { return .None }
+    let face = 0u64
+    let name = if semibold { c"Adwaita Sans,sans-serif:weight=semibold" }
+        else { c"Adwaita Sans,sans-serif:weight=medium" }
+    if !match_face(library, name, mut face) {
+        let _ = Fonts.finish(library)
+        return .None
+    }
+    let slot = std.ffi.Ptr.from_raw<Face>(face).read().glyph
+    if slot == 0 || size == 0 || size > 256 || Fonts.size(face, 0, size.to_u32()) != 0 {
+        let _ = Fonts.close(face)
+        let _ = Fonts.finish(library)
+        return .None
+    }
+    .Some(Typeface { library, face, slot, size, weight: if semibold { 600 } else { 500 } })
+}

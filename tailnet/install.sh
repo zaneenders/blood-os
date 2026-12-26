@@ -9,7 +9,7 @@ if [ "$(id -u)" = 0 ]; then
     exit 2
 fi
 user=$(id -un)
-client=${BTAIL:-../blood-wireguard/.blood/btail}
+client=${BTAIL:-bin/btail}
 helper=bin/blood-tailnet
 key="$HOME/.local/state/blood-os/tailnet/identity"
 dest=/var/lib/blood-tailnet

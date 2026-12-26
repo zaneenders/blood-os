@@ -16,10 +16,6 @@ test "history preserves the draft, filters private entries and searches older ma
     assert h.len() == 3
     let e = Editor { at: h.len() }
     paste(mut e, h, "draft")
-    browse(mut e, h, true)
-    assert e.line.text() == "echo two"
-    browse(mut e, h, false)
-    assert e.line.text() == "draft"
     let reverse = tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }
     let _ = edit(mut e, h, reverse)
     paste(mut e, h, "echo")
@@ -32,6 +28,46 @@ test "history preserves the draft, filters private entries and searches older ma
     assert h.len() == HISTORY_LIMIT && h[0] == "0"
 }
 
+test "Ctrl+P and Ctrl+N leave the current history entry alone" {
+    let h: Vec<str> = ["one", "two"]
+    let e = Editor { at: h.len() }
+    let _ = edit(mut e, h, tui.KeyEvent { code: terminal.KEY_UP })
+    let keys: Vec<u32> = ['p', 'n']
+    for code in keys {
+        let _ = edit(mut e, h, tui.KeyEvent { code, mods: terminal.MOD_CTRL })
+        assert e.line.text() == "two" && e.at == 1
+    }
+}
+
+test "arrows keep the initial prefix and restore the draft and caret" {
+    let h: Vec<str> = ["git add", "echo git", "git status", "pwd"]
+    let e = Editor { at: h.len() }
+    let up = tui.KeyEvent { code: terminal.KEY_UP }
+    let down = tui.KeyEvent { code: terminal.KEY_DOWN }
+    let _ = edit(mut e, h, up)
+    assert e.line.text() == "pwd"
+    let _ = edit(mut e, h, down)
+    paste(mut e, h, "git x")
+    let _ = edit(mut e, h, up)
+    assert e.line.text() == "git x"
+    let _ = edit(mut e, h, tui.KeyEvent { code: terminal.KEY_LEFT })
+    let _ = edit(mut e, h, up)
+    assert e.line.text() == "git status"
+    let _ = edit(mut e, h, up)
+    let _ = edit(mut e, h, up)
+    assert e.line.text() == "git add"
+    let _ = edit(mut e, h, down)
+    assert e.line.text() == "git status"
+    let _ = edit(mut e, h, down)
+    assert e.line.text() == "git x" && e.line.caret() == 4
+    let _ = edit(mut e, h, up)
+    let _ = edit(mut e, h, tui.KeyEvent { code: terminal.KEY_BACKSPACE })
+    let _ = edit(mut e, h, up)
+    assert e.line.text() == "git status"
+    let _ = edit(mut e, h, down)
+    assert e.line.text() == "git statu"
+}
+
 test "single-line paste, grapheme editing and viewports honor terminal boundaries" {
     let e = Editor { at: 0 }
     paste(mut e, [], "a\r\n王\nb\te\u{301}")
@@ -39,11 +75,26 @@ test "single-line paste, grapheme editing and viewports honor terminal boundarie
     let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_BACKSPACE })
     assert e.line.text() == "a 王 b "
     let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_HOME })
+    e.prompt = bsh_tools.prompt("/long/path", "", "", 0, 0)
     for width in 1..15u64 {
-        let line = frame(e, [], "/long/path bsh> ", width)
+        let line = frame(mut e, [], width)
         let end = line.find("\x1b[K") ?? 0u64
         assert end > 0
         assert ui.tokens.str_width_with(line[1..end], .Unicode) < width
+    }
+}
+
+test "emoji occupy two cells and edit as a single grapheme" {
+    for emoji in ["🩸", "😀", "❤️", "👩‍💻", "👍🏽", "🇺🇸", "1️⃣"] {
+        let e = Editor { at: 0 }
+        paste(mut e, [], "a$emoji")
+        assert e.line.text() == "a$emoji"
+        assert frame(mut e, [], 80).ends_with("\x1b[4G")
+        let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_LEFT })
+        assert e.line.caret() == 1
+        let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_RIGHT })
+        let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_BACKSPACE })
+        assert e.line.text() == "a"
     }
 }
 
@@ -55,7 +106,7 @@ test "clipboard controls are stripped in a single TUI edit" {
 }
 
 test "Tab escapes shell operators, extends a shared prefix, and completes inside quotes" {
-    provide { std.sys.SystemFs, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let tmp = std.test.TempDir.new_in("/tmp", "bsh-completion")?
         defer std.test.TempDir.close_quiet(move tmp)
         let path = tmp.path()
@@ -100,25 +151,27 @@ test "directory names with control characters appear as visible escapes in a liv
         let dir = tmp.join("ø\x1b[2J\n")?
         std.sys.Fs.make_dir_all(dir)?
         let path = std.sys.Fs.resolve("./bin/bsh")?
-        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: dir, size: pty.WinSize.new(24, 180) })?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: dir, size: pty.WinSize.new(24, 180),
+            env: .Overlay([("BSH_HISTORY", "off"), ("BSH_CONFIG", "off"), ("NO_COLOR", "1")]) })?
         defer { let _ = pty.Pty.kill_and_close(move child) }
-        observe(mut child, "/ø\\e[2J\\n bsh> ")?
+        observe(mut child, "/ø\\e[2J\\n 🩸 ")?
     }
 }
 
 test "bsh hands a real terminal to foreground commands and recovers after Ctrl+C" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
         let path = std.sys.Fs.resolve("./bin/bsh")?
-        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp" })?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp",
+            env: .Overlay([("BSH_HISTORY", "off"), ("BSH_CONFIG", "off"), ("NO_COLOR", "1")]) })?
         defer { let _ = pty.Pty.kill_and_close(move child) }
-        observe(mut child, "/tmp bsh> ")?
+        observe(mut child, "/tmp 🩸 ")?
         assert child.line_mode() is .RawNoEcho
         // Typeahead after Enter belongs to cat, including its newline.
         child.write_all("cat\rchild-ready\n")?
         observe(mut child, "child-ready\r\n")?
         assert child.line_mode() is .CanonicalEcho
         child.write_all("\x03")?
-        observe(mut child, "[130] /tmp bsh> ")?
+        observe(mut child, "/tmp  [130] 🩸 ")?
         assert child.line_mode() is .RawNoEcho
         child.write_all("exit 19\x03echo $$?\r")?
         observe(mut child, "130\r\n")?
@@ -138,7 +191,7 @@ test "bsh hands a real terminal to foreground commands and recovers after Ctrl+C
 }
 
 test "command positions use the current PATH, deduplicate executables and ignore non-executable files" {
-    provide { std.sys.SystemFs, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let tmp = std.test.TempDir.new_in("/tmp", "bsh-commands")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -166,8 +219,41 @@ test "command positions use the current PATH, deduplicate executables and ignore
     }
 }
 
+test "Tab restores case for literal names and lets ambiguous spellings cycle" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-case")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/Developer")?
+        let env = std.sys.EnvMap.from([("HOME", dir.clone())])?
+        let e = Editor { at: 0 }
+        e.line.set_text("cd ~/dev")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "cd ~/Developer/"
+        e.line.set_text("cd \"$dir/dEv")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "cd \"$dir/Developer/"
+        e.line.set_text("echo $$ho")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "echo $$HOME"
+        e.line.set_text("git STAT")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "git status "
+        std.sys.Fs.make_dir_all("$dir/device")?
+        e.line.set_text("cd ~/dev")
+        complete(mut e, env, 0, false)
+        complete(mut e, env, 0, false)
+        assert e.menu.preview == "Developer/"
+        let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert e.line.text() == "cd ~/dev"
+        complete(mut e, env, 0, true)
+        commit_menu(mut e)
+        assert e.line.text() == "cd ~/device/"
+    }
+}
+
 test "Tab previews, wraps and cancels without editing the draft or expanding variable values" {
-    provide { std.sys.SystemFs, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let env = std.sys.EnvMap.from([("BSH_A", "hidden"), ("BSH_B", "private")])?
         let e = Editor { at: 0 }
         e.line.set_text("echo $$BSH_")
@@ -192,15 +278,15 @@ test "Tab previews, wraps and cancels without editing the draft or expanding var
 
 test "color preserves viewport text and cursor position at every width" {
     let e = Editor { at: 0 }
-    let label = "/長い bsh> "
+    e.prompt = bsh_tools.prompt("~/長い/repo", "studio", "main +2", 3, 130)
     let text = "echo '王 e\u{301}' | cat -n > $$OUT # comment"
     e.line.set_text(text.clone())
     for i in 0..text.len() {
         for cols in 1..50u64 {
             e.color = false
-            let plain = frame(e, [], label, cols)
+            let plain = frame(mut e, [], cols)
             e.color = true
-            let colored = frame(e, [], label, cols)
+            let colored = frame(mut e, [], cols)
             assert terminal.sanitize(colored) == terminal.sanitize(plain)
             let pos = plain.find("\x1b[K")?
             assert colored.ends_with(plain[pos..plain.len()])
@@ -209,16 +295,17 @@ test "color preserves viewport text and cursor position at every width" {
     }
     assert !color_enabled(std.sys.EnvMap.from([("NO_COLOR", "1")])?)
     assert !color_enabled(std.sys.EnvMap.from([("TERM", "dumb")])?)
-    assert paint(label, text, 0, text.len(), true).starts_with("\x1b[1;31m")
+    assert paint(e.prompt, text, 0, text.len()).contains("[130]\x1b[0m 🩸 ")
 }
 
 test "a live colored prompt cycles Tab and Shift+Tab and accepts the preview on Enter" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
         let path = std.sys.Fs.resolve("./bin/bsh")?
         let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp",
-            env: .Overlay([("NO_COLOR", ""), ("TERM", "xterm-256color"), ("BSH_TEST_A", "first"), ("BSH_TEST_B", "second")]) })?
+            env: .Overlay([("BSH_HISTORY", "off"), ("BSH_CONFIG", "off"), ("NO_COLOR", ""),
+                ("TERM", "xterm-256color"), ("BSH_TEST_A", "first"), ("BSH_TEST_B", "second")]) })?
         defer { let _ = pty.Pty.kill_and_close(move child) }
-        observe(mut child, "\x1b[1;36m/tmp bsh> \x1b[0m")?
+        observe(mut child, "\x1b[1;38;2;255;164;184m/tmp\x1b[0m 🩸 ")?
         child.write_all("echo $$BSH_TEST_\t")?
         observe(mut child, "\x1b[1;32mecho\x1b[0m")?
         child.write_all("\t")?
@@ -231,7 +318,7 @@ test "a live colored prompt cycles Tab and Shift+Tab and accepts the preview on 
 }
 
 test "first argument suggestions respect pipes, redirects and later path arguments" {
-    provide { std.sys.SystemFs, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let env = std.sys.EnvMap.empty()
         let e = Editor { at: 0 }
         for (input, expected) in [("git stat", "git status "), ("echo hi | blood bu", "echo hi | blood build "),
@@ -254,18 +341,18 @@ test "plain terminal completion keeps menu controls and suppresses color" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
         let path = std.sys.Fs.resolve("./bin/bsh")?
         let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp",
-            env: .Overlay([("NO_COLOR", "1"), ("TERM", "xterm-256color")]) })?
+            env: .Overlay([("BSH_HISTORY", "off"), ("BSH_CONFIG", "off"), ("NO_COLOR", "1"), ("TERM", "xterm-256color")]) })?
         defer { let _ = pty.Pty.kill_and_close(move child) }
-        observe(mut child, "\r/tmp bsh> \x1b[K")?
+        observe(mut child, "\r/tmp 🩸 \x1b[K")?
         child.write_all("git sta\t\t")?
         observe(mut child, "[1/2] stash  status")?
         child.write_all("\x07")?
-        observe(mut child, "\r/tmp bsh> git sta\x1b[K")?
+        observe(mut child, "\r/tmp 🩸 git sta\x1b[K")?
     }
 }
 
 test "large menus fit narrow screens and preserve text after the caret" {
-    provide { std.sys.SystemFs, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let menu = Menu { names: ["長い名前/", "other"], selected: .Some(0u64) }
         for cols in 1..40u64 {
             let row = menu_row(menu, cols, true)

@@ -62,6 +62,7 @@ priv fn focus_search(mut w: Workspace) {
         w.sidebar.typing = false
     }
     w.sidebar.scrolled = false
+    w.sidebar.inset = 0
     w.sidebar.hover = .None
     w.redraw = true
 }

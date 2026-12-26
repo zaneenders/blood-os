@@ -112,9 +112,10 @@ test "Rex sidebar switches local shells, creates fresh sessions and browses a se
                         d.expect("AT_HOME")?
                         d.send(b"BLOOD_REX_TEST_PROBE=1 ./probe rex-switch\r")?
                         d.expect("WAIT_SWITCH")?
-                        // The old shell gets the click, x and release. The new
-                        // shell gets the command following the selection.
-                        d.send(b"\x1b[<0;1;1Mx\x1b[47;9u\x1b[H\rprintf 'after-%d\\n' \x1b[200~73\x1b[201~\r")?
+                        // Hold the middle button across the switch. Left presses
+                        // are deferred for selection. The old shell gets the
+                        // press, x and synthesized release before the switch.
+                        d.send(b"\x1b[<1;1;1Mx\x1b[47;9u\x1b[H\rprintf 'after-%d\\n' \x1b[200~73\x1b[201~\r")?
                         wait_file("$home/switch-drained")?
                         d.expect("initial-123")?
                         d.expect("after-73")?

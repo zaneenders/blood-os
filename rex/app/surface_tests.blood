@@ -31,6 +31,7 @@ test "incremental terminal pixels match full frames across cursor moves, scrolli
         assert c.render(1)
         c.feed(b"\x1b[3;7Habc")
         assert c.render(2)
+        assert c.repaint_band() == .Some((32u64,160u64))
         assert c.state.graphics.repaint.len() == 12 && c.state.graphics.repaint[9] &&
             c.state.graphics.repaint[2] && !c.state.graphics.repaint[5]
         for input in ["\x1b[?25l", "\x1b[?25h\x1b[8;1H\x1b[41m \x1b[0m", "\x1b[12;1Hbottom\r\nscroll",
@@ -40,6 +41,7 @@ test "incremental terminal pixels match full frames across cursor moves, scrolli
             let partial = c.state.graphics.canvas.pixels.clone()
             c.state.redraw = true
             assert c.render(4) && c.frame_pixels() == partial
+            assert c.repaint_band().is_none()
         }
     }
 }

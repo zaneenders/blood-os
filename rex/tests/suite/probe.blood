@@ -47,17 +47,17 @@ priv fn exercise_child(name: str, fd: std.os.Fd)
         std.sys.Stdio.write_out(b"\x1b[<uKEYS_OK\r\n")?
     } else if name == "rex-pointer" {
         std.sys.Stdio.write_out(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[HWAIT_POINTER")?
-        receive(b"\x1b[<0;7;5M\x1b[<32;11;5M\x1b[<0;11;5m\x1b[<64;11;5M")?
+        receive(b"\x1b[<1;7;5M\x1b[<33;11;5M\x1b[<1;11;5m\x1b[<64;11;5M")?
         std.sys.Stdio.write_out(b"\x1b[?1006l\x1b[?1002l\x1b[?1049lPOINTER_OK\r\n")?
     } else if name == "rex-switch" {
         std.sys.Stdio.write_out(b"\x1b[?1000hWAIT_SWITCH")?
-        receive(b"\x1b[M !!x\x1b[M#!!")?
+        receive(b"\x1b[M!!!x\x1b[M#!!")?
         std.sys.Stdio.write_out(b"\x1b[?1000l")?
         std.sys.Fs.write_atomic("switch-drained", b"")?
     } else if name == "rex-mouse" {
         std.sys.Stdio.write_out(b"\x1b[?1049h\x1b[?1000h\x1b[HWAIT_REX_MOUSE")?
         // Column 99 in the legacy encoding is a single non-UTF-8 byte.
-        receive(b"\x1b[M \x83\x21")?
+        receive(b"\x1b[M \x83\x21\x1b[M#\x83\x21")?
         std.sys.Stdio.write_out(b"\x1b[?1000l\x1b[?1049lREX_MOUSE_OK\r\n")?
     } else if name == "transcript" {
         std.sys.Stdio.write_out(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[21;3H\x1b[6n")?

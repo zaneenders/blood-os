@@ -84,6 +84,28 @@ test "cached masks survive other loads, separate styles and reset on close" {
     }
 }
 
+test "color emoji shape and cache complete clusters in two cells" {
+    provide { Fonts, std.Unsafe } {
+        let f = Font {}
+        defer close_font(mut f)
+        assert open_font(mut f, 20)
+        if f.shaper == 0 { return }
+        for text in ["😀", "❤️", "👩‍💻", "👍🏽", "🇺🇸", "1️⃣"] {
+            let .Some(tile) = emoji_tile(mut f, text) else { assert false; return }
+            assert tile.width <= 2*f.cw.to_u64() && tile.height <= f.ch.to_u64()
+            let color = false
+            for p in tile.data {
+                if (p & 255) != ((p >> 16) & 255) { color = true }
+            }
+            assert color
+            let count = f.colors.len()
+            let .Some(hit) = emoji_tile(mut f, text) else { assert false; return }
+            assert hit.data == tile.data && count == f.colors.len()
+        }
+        assert emoji_tile(mut f, "ab") is .None
+    }
+}
+
 test "scanout honors the pitch and ignores invalid or inactive frames" {
     provide { Drm, std.Unsafe } {
         let addr = Drm.map(0, 4096, 3, 0x22, -1, 0)

@@ -10,14 +10,17 @@ priv struct MenuGeometry {
     priv step: u64,
     priv first: u64,
     priv visible: u64,
+    priv rename: bool = false, priv pixels: bool = false, priv pad: u64 = 0, priv gap: u64 = 0,
 }
 
-priv fn menu_geometry(w: Workspace) -> MenuGeometry {
+priv fn menu_geometry(w: Workspace, text_only: bool = false) -> MenuGeometry {
+    if !text_only && popup_geometry(w) is .Some(popup) { return popup }
     let area = if content_cols(w) >= 38 { content_cols(w) } else { w.cols }
     let step = if w.embedded && w.rows >= 16 && area >= 32 { 2u64 } else { 1u64 }
     if w.actions.menu.kind == .Context {
         let menu = w.actions.menu
-        let width = std.num.min(w.cols, 20u64)
+        let width = std.num.min(w.cols, if menu.items.len() > 3 { 25u64 } else { 20u64 })
+        if menu.items.len()*step > w.rows { step = 1 }
         let height = std.num.min(w.rows, menu.items.len()*step)
         let left = if menu.context.col+width <= w.cols { menu.context.col }
             else if menu.context.col >= width { menu.context.col-width+1 } else { w.cols-width }
@@ -25,6 +28,13 @@ priv fn menu_geometry(w: Workspace) -> MenuGeometry {
             y: std.num.min(menu.context.row, w.rows-height), width, height, step,
             first: 0, visible: height/step }
     }
+    if w.embedded && (w.actions.menu.operation == "tab.rename" || w.actions.menu.operation == "session.rename") &&
+        area >= 32 && w.rows >= 12 && w.cell_width >= 4 && w.cell_height >= 8 {
+        let width = std.num.min(42u64, area-4)
+        return MenuGeometry { x: (area-width)/2, y: std.num.max(1u64, w.rows/9), width,
+            height: 4, step: 2, first: 0, visible: 0, rename: true }
+    }
+    if centered_prompt(w.actions.menu) { area = w.cols }
     let limit_cols = if pane_dialog(w) { 46u64 } else { 66u64 }
     let width = std.num.min(limit_cols, if area > 36 { area - 6 } else { area })
     let space = w.rows / step
@@ -37,10 +47,11 @@ priv fn menu_geometry(w: Workspace) -> MenuGeometry {
     let limit = std.num.max(visible, w.actions.menu.matches.len()) - visible
     let first = std.num.min(limit, std.num.min(selected,
         std.num.max(w.actions.menu.first, std.num.max(visible, selected + 1) - visible)))
-    MenuGeometry { x: (area-width)/2, y: (w.rows-tallest)/3, width, height, step, first, visible }
+    let y = if centered_prompt(w.actions.menu) { (w.rows-height)/2 } else { (w.rows-tallest)/3 }
+    MenuGeometry { x: (area-width)/2, y, width, height, step, first, visible }
 }
 
-priv fn action_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64) -> bool {
+priv fn action_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, dx: u64 = 0, dy: u64 = 0) -> bool {
     if w.actions.mouse_down && kind == terminal.MOUSE_DRAG { return true }
     if w.actions.mouse_down && (kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE) {
         w.actions.mouse_down = false
@@ -51,7 +62,11 @@ priv fn action_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64)
     if !w.actions.menu.reply.is_empty() { return true }
     let box = menu_geometry(w)
     w.actions.menu.first = box.first
+    let px = col*w.cell_width+dx
+    let py = row*w.cell_height+dy
+    if destination_mouse(mut w, box, kind, button, if box.pixels { px } else { col }, if box.pixels { py } else { row }) { return true }
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        w.actions.menu.destination = .None
         menu_step(mut w.actions.menu, kind == terminal.MOUSE_SCROLL_UP, 1)
         w.redraw = true
         return true
@@ -59,15 +74,37 @@ priv fn action_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64)
     let click = kind == terminal.MOUSE_PRESS && button == 0
     if !click && kind != terminal.MOUSE_MOVE { return true }
     if click { w.actions.mouse_down = true }
+    if box.pixels { popup_mouse(mut w, box, px, py, click); return true }
     if col < box.x || col >= box.x + box.width || row < box.y || row >= box.y + box.height {
         if click { cancel_menu(mut w) }
         return true
     }
     let line = (row - box.y) / box.step
+    if box.rename {
+        if !click { return true }
+        let h = w.cell_height
+        let u = w.cell_width
+        let pad = h/4
+        let right = (box.x+box.width)*u
+        let offset = py-box.y*h
+        if offset >= 2*h+pad && offset < 4*h-pad && px >= box.x*u+pad && px < right-pad {
+            submit_menu(mut w, false)
+        } else if offset >= h/2 && offset < h+h/2 && px >= right-3*u && px < right-u &&
+            !w.actions.menu.query.is_empty() {
+            clear_prompt(mut w.actions.menu)
+            w.redraw = true
+        }
+        return true
+    }
     if w.actions.menu.kind == .Context {
         if line < box.visible && !w.actions.menu.items[line].disabled {
             if w.actions.menu.selected != line { w.actions.menu.selected = line; w.redraw = true }
-            if click { submit_menu(mut w, false) }
+            if w.actions.menu.items[line].id == "tab.to" && destination_box(w, box) is .Some(_) {
+                if w.actions.menu.destination is .None { w.actions.menu.destination = .Some(0); w.redraw = true }
+            } else {
+                w.actions.menu.destination = .None
+                if click { submit_menu(mut w, false) }
+            }
         }
         return true
     }
@@ -112,6 +149,18 @@ priv fn menu_line(menu: ActionMenu, box: MenuGeometry, line: u64) -> MenuLine {
     if line == box.visible + 2 {
         if !menu.error.is_empty() { return MenuLine { text: menu.error.clone(), ink: .Current } }
         if !menu.reply.is_empty() { return MenuLine { text: "Waiting for Rex", ink: .Muted } }
+        if menu.operation == "host.connect" && !menu.query.trim().is_empty() {
+            return MenuLine { text: "Connect", detail: "Enter", ink: .Selected }
+        }
+        if menu.operation == "session.rename" && menu.query.trim().is_empty() {
+            return MenuLine { text: "Type a new session name", ink: .Muted }
+        }
+        if menu.operation == "tab.rename" || menu.operation == "session.rename" {
+            let title = menu.query.trim()
+            let text = if title.is_empty() { "Restore Default Title" }
+                else if menu.operation == "tab.rename" { "Rename to “$title”" } else { "Rename to $title" }
+            return MenuLine { text, detail: "Enter", ink: .Selected }
+        }
         if menu.multiple {
             let label = if menu.confirm.is_empty() { "Confirm" } else { menu.confirm.clone() }
             return MenuLine { text: "$label (${menu.marked.len()})", detail: "Enter toggles   Ctrl+S confirms", ink: .Current }
@@ -141,7 +190,7 @@ priv fn menu_line(menu: ActionMenu, box: MenuGeometry, line: u64) -> MenuLine {
 
 priv fn paint_actions(mut out: std.bytes.Bytes, w: Workspace) {
     if !actions_open(w) && !pane_dialog(w) { return }
-    let box = menu_geometry(w)
+    let box = menu_geometry(w, true)
     let dialog = if pane_dialog(w) { dialog_menu(w) } else { ActionMenu {} }
     for row in 0..box.height {
         let line = if dialog.kind == .Dialog { dialog_line(dialog, row/box.step) }
@@ -169,7 +218,13 @@ priv fn native_actions(mut w: Workspace) needs { Glyphs } {
     if !actions_open(w) && !pane_dialog(w) { return }
     let box = menu_geometry(w)
     if pane_dialog(w) { draw_action_menu(mut w.graphics.canvas, dialog_menu(w), box) }
-    else { draw_action_menu(mut w.graphics.canvas, w.actions.menu, box) }
+    else {
+        draw_action_menu(mut w.graphics.canvas, w.actions.menu, box)
+        if w.actions.menu.destination is .Some(index) && destination_box(w, box) is .Some(child) {
+            let list = ActionMenu { kind: .Context, items: w.actions.menu.destinations.clone(), selected: index }
+            draw_action_menu(mut w.graphics.canvas, list, child)
+        }
+    }
 }
 
 priv fn menu_icon(mut c: Canvas, item: RexCommand, cx: u64, cy: u64, ink: u32, multiple: bool, marked: bool) {
@@ -201,6 +256,8 @@ priv fn menu_icon(mut c: Canvas, item: RexCommand, cx: u64, cy: u64, ink: u32, m
 }
 
 priv fn draw_action_menu(mut c: Canvas, menu: ActionMenu, box: MenuGeometry) needs { Glyphs } {
+    if box.rename { draw_rename(mut c, menu, box); return }
+    if box.pixels { draw_popup(mut c, menu, box); return }
     let x = box.x*c.cw
     let y = box.y*c.ch
     let width = box.width*c.cw
@@ -222,11 +279,11 @@ priv fn draw_action_menu(mut c: Canvas, menu: ActionMenu, box: MenuGeometry) nee
                 menu_card(mut c, x+3*edge, top+3*edge, width-6*edge, step-6*edge, 0xffb84d17)
             }
             let item = menu.items[row]
-            if row > 0 && (item.id == "rename" || item.id == "up" || item.id == "close") {
+            if row > 0 && (item.id == "rename" || item.id == "up" || item.id == "close" || item.id == "tab.up" || item.id == "tab.close") {
                 fill_rect(mut c, x+c.cw, top, width-2*c.cw, edge, 0xff3e374c)
             }
             let color = if item.disabled { 0xff766e82u32 } else if hot { 0xffffffffu32 }
-                else if item.id.starts_with("close") { 0xffffa0aeu32 } else { RAIL_TEXT }
+                else if item.id.starts_with("close") || item.id == "tab.close" || item.id == "host.remove" { 0xffffa0aeu32 } else { RAIL_TEXT }
             rail_line(mut c, x+inset*c.cw, top+(step-c.ch)/2, cols, item.title, "", color, false)
         }
         return
@@ -253,7 +310,7 @@ priv fn draw_action_menu(mut c: Canvas, menu: ActionMenu, box: MenuGeometry) nee
             let item = menu.items[menu.matches[box.first + row - 2]]
             menu_icon(mut c, item, x+3*c.cw, top+step/2, if active { RAIL_ACTIVE } else { RAIL_MUTED },
                 menu.multiple, menu.marked.contains(item.id))
-            rail_line(mut c, x+5*c.cw, baseline, cols-3, item.title, line.detail, color, accent)
+            rail_line(mut c, x+5*c.cw, baseline, cols-3, item.title, line.detail, if item.disabled { 0xff766e82u32 } else { color }, accent)
         } else {
             rail_line(mut c, x+inset*c.cw, baseline, cols, line.text, line.detail, color, accent)
         }

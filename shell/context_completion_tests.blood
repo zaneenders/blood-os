@@ -1,0 +1,23 @@
+namespace blood_shell
+
+test "Rex candidates retain labels with spaces and reject terminal controls" {
+    let hosts = r#"{"hosts":[{"host":{"label":"studio"}},{"host":{"label":"x\u001b[2J"}}]}"#
+    let sessions = r#"{"sessions":[{"label":"Dev work"},{"label":"demo"}]}"#
+    assert rex_labels(hosts, true) == ["studio"]
+    assert rex_labels(sessions, false) == ["Dev work", "demo"]
+    assert rex_labels("offline", true).is_empty()
+}
+
+test "contextual completion understands Git flags and Blood manifests" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let env = std.sys.EnvMap.empty()
+        assert matches_for("git status --sho", env, 0).names.contains("--short")
+        assert matches_for("git log --onel", env, 0).names == ["--oneline"]
+        assert !matches_for("echo git log --onel", env, 0).names.contains("--oneline")
+        assert !matches_for("git log -- --onel", env, 0).names.contains("--oneline")
+        let manifest = "Workspace { members: [\"app\", \"packages/lib\", \"../other\", \"/external\"] }"
+        assert manifest_members(manifest) == ["app", "packages/lib"]
+        assert matches_for("blood test pkg/ui/to", env, 0).names.contains("pkg/ui/tokens")
+        assert matches_for("blood build --release blood_sh", env, 0).names == ["blood_shell.main"]
+    }
+}

@@ -85,7 +85,7 @@ priv fn forget_block(mut cache: ActivityCache, id: str) {
 }
 
 priv fn cache_caption(mut cache: ActivityCache, id: str, caption: Caption) {
-    if !caption.codex && (caption.title == "Terminal" || shell_program(caption.title)) {
+    if needs_process(caption) {
         cache.process_due.insert(id.clone(), 0)
     } else { let _ = cache.process_due.remove(id) }
     if cache.captions.get_cloned(id) != .Some(caption.clone()) { cache.dirty = true }
@@ -190,7 +190,17 @@ priv fn cache_layout(mut cache: ActivityCache, session: str, layout: RexLayout) 
     cache.dirty = true
     let order = Vec.new<ProgramKey>()
     for id in layout.blocks {
-        order.push(ProgramKey { block: id.clone(), split: split_terminal(layout, id) })
+        let key = ProgramKey { block: id.clone(), split: split_terminal(layout, id) }
+        let slot = layout.slots.get_cloned(id) ?? 0
+        if slot > 0 && slot <= layout.windows.len() {
+            let window = layout.windows[slot-1]
+            key.slot = slot
+            key.total = layout.windows.len()
+            key.window = window.id.clone()
+            key.title = explicit_window_label(window)
+            key.focused = window.focused == id
+        }
+        order.push(move key)
     }
     cache.order.insert(session.clone(), move order)
     cache.sessions.insert(session.clone(), activity_order(layout.blocks, layout.focused))
@@ -285,6 +295,7 @@ priv fn update_activity(mut c: RexControl, mut w: Workspace, now: u64) -> bool
         if w.sidebar.open && (w.status_dirty || w.redraw) { update_tabs(mut c, mut w, now) }
         return false
     }
+    if pane_mode(w) { update_chip_titles(mut c, mut w, now)? }
     let budget = 8u64
     let current = c.session.clone()
     // The current layout already came from attach or session.view. Avoid
@@ -351,6 +362,7 @@ priv fn update_activity(mut c: RexControl, mut w: Workspace, now: u64) -> bool
 }
 
 priv fn window_activity(w: Workspace, slot: u64) -> Activity {
+    if slot > 0 && slot <= w.layout.windows.len() && w.sidebar.muted.contains(w.layout.windows[slot-1].id) { return .None }
     let result = Activity.None
     for v in w.views {
         if v.slot == slot && priority(v.activity) > priority(result) { result = v.activity }

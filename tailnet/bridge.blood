@@ -1,0 +1,252 @@
+/// Linux-only Rex bridge. No public listener. Each direction buffers at
+/// most one read, and level-triggered polling applies backpressure.
+namespace blood_tailnet
+
+priv struct Config { priv dir: str, priv local: str, priv account: LocalOwner, priv startup: str = "" }
+
+priv linear struct Channel {
+    priv id: u64
+    priv api: bool
+    priv client: std.os.Fd
+    priv remote: Option<std.os.Fd> = .None
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv deadline: u64
+    priv connecting: bool = false
+    priv sent: bool = false
+    priv received: bool = false
+    priv watching_client: bool = true
+    priv watching_remote: bool = false
+}
+
+priv fn dispose(move c: Channel) needs { std.os.Libc } {
+    let Channel { client, remote, .. } = move c
+    std.os.close_quiet(move client)
+    if move remote is .Some(socket) { std.os.close_quiet(move socket) }
+}
+
+// Linux ifreq. Require the address in the snapshot to still belong to
+// blood0, including during a control refresh or tunnel restart.
+priv fn interface_index(fd: std.os.Fd, local: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let req = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.slice.copy_bytes(mut req.bytes[0..6], b"blood0")
+    let raw = fd.borrow().raw_fd()
+    let _ = std.os.Libc.ioctl(raw, 0x8915, mut req)?
+    let ip = std.sys.Ipv4Addr.parse(local) ?? fail std.os.Errno { code: std.os.EINVAL }
+    if !std.bytes.eq(req.bytes[20..24], ip.octets()) { fail std.os.Errno { code: std.os.EINVAL } }
+    let _ = std.os.Libc.ioctl(raw, 0x8933, mut req)?
+    std.bytes.load_u32_le(req.bytes, 16).to_i32()
+}
+
+priv fn online(local: str) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(std.os.socket_stream() ?? return false)
+    defer std.os.close_quiet(move fd)
+    (interface_index(fd, local) ?? 0) > 0
+}
+
+// Rex queries its own device before binding the Serve socket. Only this
+// one request may use the saved local row while the tunnel is starting.
+priv fn startup_status(cfg: Config, path: str, now: u64) -> str {
+    if path != "/localapi/v0/status?peers=false" || cfg.startup.is_empty() { return "" }
+    lookup(cfg.startup, cfg.account, cfg.local, path, now)
+}
+
+priv fn answer(fd: std.os.Fd, mut cfg: Config, header: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let words = header.split("\r\n")[0].split(" ")
+    let body = ""
+    if words.len() == 3 && words[0] == "GET" && (words[2] == "HTTP/1.1" || words[2] == "HTTP/1.0") {
+        let rows = std.sys.Fs.read_text("${cfg.dir}/owners") ?? ""
+        let now = std.sys.Clock.wall().ns.to_u64()
+        if !rows.is_empty() {
+            cfg.startup = ""
+            if online(cfg.local) { body = lookup(rows, cfg.account, cfg.local, words[1], now) }
+        } else { body = startup_status(cfg, words[1], now) }
+    }
+    let status = if body.is_empty() { "403 Forbidden" } else { "200 OK" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    let _ = try std.os.send_all(fd, out.view_of())
+}
+
+priv fn dial(mut c: Channel, cfg: Config, target: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let invalid = std.os.Errno { code: std.os.EINVAL }
+    let status = std.sys.Fs.read_text("${cfg.dir}/status") ?? fail invalid
+    if !mapped(status, cfg.local, target) { fail invalid }
+    let addr = std.sys.SocketAddr.parse(target) ?? fail invalid
+    let fd = std.os.from_raw(std.os.socket_stream()?)
+    errdefer std.os.close_quiet(move fd)
+    let index = interface_index(fd, cfg.local)?
+    let raw = fd.borrow().raw_fd()
+    // SO_BINDTOIFINDEX prevents fallback to a regular LAN route.
+    let _ = std.os.Libc.setsockopt(raw, 1, 62, std.os.SockOpt { value: index }, 4)?
+    std.os.bind(fd, std.sys.SocketAddr.parse_ip(cfg.local, 0) ?? fail invalid)?
+    std.os.fcntl_nonblocking(raw, true)?
+    let (sa, len) = std.os.sockaddr_encode(addr)
+    let _ = std.os.Libc.connect(raw, sa, len) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EINPROGRESS { fail std.os.Errno { code } }
+            c.connecting = true
+            0i32
+        }
+    }
+    if !c.connecting { c.deadline = 0 }
+    if std.mem.replace(mut c.remote, .Some(move fd)) is .Some(old) { std.os.close_quiet(move old) }
+}
+
+priv fn receive(fd: std.os.Fd, mut queue: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = [0u8; 16384]
+    let n = fd.read(mut buf) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return true }
+            fail std.os.Errno { code }
+        }
+    }
+    queue.push_bytes(buf[0..n])
+    n != 0
+}
+
+priv fn flush(fd: std.os.Fd, mut queue: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    if queue.is_empty() { return }
+    let n = std.os.send(fd, queue.view_of()) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return }
+            fail std.os.Errno { code }
+        }
+    }
+    queue.consume(n)
+}
+
+priv fn advance(mut c: Channel, mut cfg: Config, ev: std.sys.PollEvent) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    let client = ev.token.raw == c.id
+    if ev.error { return false }
+    let .Some(remote) = c.remote else {
+        if !receive(c.client, mut c.tx)? { return false }
+        if c.api {
+            if c.tx.len() > 16384 { return false }
+            if std.bytes.find(c.tx.view_of(), 0, c.tx.len(), b"\r\n\r\n") == c.tx.len() { return true }
+            answer(c.client, mut cfg, c.tx.to_str() ?? "")
+            return false
+        }
+        let end = std.bytes.find_byte(c.tx.view_of(), 0, c.tx.len(), '\n')
+        if end > 24 { return false }
+        if end == c.tx.len() { return true }
+        let line = std.text.from_utf8_slice(c.tx.view_of()[0..end]) ?? return false
+        c.tx.consume(end+1)
+        dial(mut c, cfg, line)?
+        return true
+    }
+    if c.connecting {
+        if client { return !ev.hangup }
+        std.os.tcp_connect_finish(remote)?
+        c.connecting = false
+        c.deadline = 0
+    }
+    if client && !c.sent && c.tx.is_empty() && (ev.readable || ev.hangup) {
+        if !receive(c.client, mut c.tx)? { c.sent = true; std.os.shutdown_write(remote)? }
+    }
+    if !client && !c.received && c.rx.is_empty() && (ev.readable || ev.hangup) {
+        if !receive(remote, mut c.rx)? { c.received = true; std.os.shutdown_write(c.client)? }
+    }
+    flush(remote, mut c.tx)?
+    flush(c.client, mut c.rx)?
+    !(c.sent && c.received)
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: std.os.Fd, id: u64, watching: bool, read: bool, write: bool) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let token = std.sys.Token { raw: id }
+    if !read && !write {
+        if watching { std.sys.Poll.deregister(mut poll, raw)? }
+        return false
+    }
+    let flags = std.sys.Interest.empty()
+    if read { flags = flags.with(.Readable) }
+    if write { flags = flags.with(.Writable) }
+    if watching { std.sys.Poll.modify(mut poll, raw, token, flags)? }
+    else { std.sys.Poll.register(mut poll, raw, token, flags)? }
+    true
+}
+
+priv fn update(mut poll: std.sys.Poller, mut c: Channel) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(remote) = c.remote else { return }
+    c.watching_client = watch(mut poll, c.client, c.id, c.watching_client,
+        !c.connecting && !c.sent && c.tx.is_empty(), !c.rx.is_empty())?
+    c.watching_remote = watch(mut poll, remote, c.id+1, c.watching_remote,
+        !c.connecting && !c.received && c.rx.is_empty(), c.connecting || !c.tx.is_empty())?
+}
+
+priv fn accept_one(mut poll: std.sys.Poller, listener: std.os.Fd, id: u64, api: bool) -> Channel
+    needs { std.os.Libc, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let fd = std.os.unix_accept(listener)?
+    errdefer std.os.close_quiet(move fd)
+    if std.os.current_euid() != .Some(std.os.unix_peer(fd)?.uid()) { fail std.os.Errno { code: std.os.EINVAL } }
+    std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+    let _ = watch(mut poll, fd, id, false, true, false)?
+    Channel { id, api, client: move fd, deadline: std.perf.now_ns()+5_000_000_000 }
+}
+
+priv fn listen(mut poll: std.sys.Poller, path: str, id: u64) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let fd = std.os.unix_listen_with_mode(path, 64, 0o600)?
+    errdefer std.os.close_quiet(move fd)
+    std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true)?
+    let _ = watch(mut poll, fd, id, false, true, false)?
+    move fd
+}
+
+priv fn bridge(dir: str, local: str, cache: str = "")
+    needs { std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let rows = std.sys.Fs.read_text("$dir/owners") ?? ""
+    let startup = ""
+    if rows.is_empty() && !cache.is_empty() {
+        let saved = std.sys.Fs.read_text(cache) ?? ""
+        if saved.is_empty() { fail std.sys.io(.Invalid, cache) }
+        startup = saved.split("\n")[0].clone()
+        rows = startup.clone()
+    }
+    let .Some(account) = local_owner(rows, local, std.sys.Clock.wall().ns.to_u64()) else {
+        fail std.sys.io(.Invalid, "Blood Rex local identity")
+    }
+    let cfg = Config { dir: dir.clone(), local: local.clone(), account: move account, startup }
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let api = listen(mut poll, "$dir/api.sock", 0)?
+    defer std.os.close_quiet(move api)
+    let relay = listen(mut poll, "$dir/dial.sock", 1)?
+    defer std.os.close_quiet(move relay)
+    let channels = Vec.new_linear<Channel>()
+    defer { for c in move channels { dispose(move c) } }
+    let events = Vec.new<std.sys.PollEvent>()
+    let next = 2u64
+    while next < std.u64.MAX - 2 {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))?
+        for event in events {
+            let token = event.token.raw
+            if token < 2 {
+                let channel = if token == 0 { accept_one(mut poll, api, next, true) ?? continue }
+                    else { accept_one(mut poll, relay, next, false) ?? continue }
+                next += 2
+                if channels.len() >= 128 { dispose(move channel) }
+                else { channels.push_linear(move channel) }
+                continue
+            }
+            for i in 0..channels.len() {
+                if channels[i].id != token - token%2 { continue }
+                if !(advance(mut channels[i], mut cfg, event) ?? false) || (try update(mut poll, mut channels[i])).is_err() {
+                    dispose(channels.swap_remove(i) ?? break)
+                }
+                break
+            }
+        }
+        let now = std.perf.now_ns()
+        let i = channels.len()
+        while i > 0 {
+            i -= 1
+            if channels[i].deadline != 0 && channels[i].deadline <= now {
+                dispose(channels.swap_remove(i) ?? break)
+            }
+        }
+    }
+}

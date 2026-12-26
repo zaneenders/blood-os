@@ -1,10 +1,36 @@
 namespace blood_rex
 
+test "cached local and remote groups keep the attached session names and tab order" {
+    let p = local_sidebar(true)
+    p.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Δ / Build"},{"session_id":"b","label":"tools/git"},{"session_id":"c","label":"Δ / Shell"}]"#)?
+    p.programs.insert("a", [
+        ProgramRow { window: "one", block: "first", caption: Caption { title: "Neovim", neovim: true }, activity: .Idle },
+        ProgramRow { window: "two", block: "second", caption: Caption { title: "bash ~" }, activity: .Idle }])
+    p.programs.insert("b", [])
+    p.programs.insert("c", [
+        ProgramRow { window: "three", block: "third", caption: Caption { title: "zsh" }, activity: .Idle }])
+    let _ = p.collapsed.insert("c")
+    build_directory(mut p, "a")
+    for id in ["", "host:Laptop"] {
+        let group = HostSection { id: id.clone(), label: "Laptop", endpoints: [] }
+        snapshot_section(mut group, p)
+        let rows = Vec.new<DirectoryEntry>()
+        append_children(mut rows, group, Preview {}, "", [], 0)
+        assert rows.len() == 7
+        assert rows[0].kind is .Heading && rows[0].group == "Δ" && rows[0].home == id.is_empty()
+        assert entry_name(rows[1]) == entry_name(p.entries[2]) && entry_name(rows[1]) == "Build"
+        assert rows[2].caption.neovim && rows[2].block == "first" && rows[3].block == "second"
+        assert rows[4].folded && !rows[4].empty && entry_name(rows[4]) == "Shell"
+        assert rows[5].label == "Other sessions" && rows[6].label == "tools/git" && rows[6].empty
+    }
+}
+
 priv fn click_host_row(mut client: Client, name: str, plus: bool = false) fails { RexError } {
     let x = client.cols() - (if plus { 6u64 } else { 12u64 })
     for y in 0..client.rows() {
         let index = sidebar_hit(client.state, x, y) ?? continue
-        if client.state.sidebar.entries[index].label != name { continue }
+        let item = client.state.sidebar.entries[index]
+        if item.label != name && item.block != name && item.id != name { continue }
         let px = x*client.state.cell_width
         let py = y*client.state.cell_height+client.state.cell_height/2
         client.mouse(terminal.MOUSE_MOVE, 0, px, py, 0)
@@ -24,7 +50,13 @@ priv fn wait_sections(mut t: Transport, mut client: Client)
         remote_step(mut t, mut client)?
         let ready = true
         for group in client.state.sidebar.expanded {
+            if group.hidden { continue }
             if !group.failed && group.sessions.is_null() { ready = false }
+            if group.sessions.is_array() {
+                for session in local_sessions(group.sessions, false) {
+                    if !group.folded.contains(session.id) && !group.windows.contains(session.id) { ready = false }
+                }
+            }
         }
         if ready && !client.state.sidebar.expanded.is_empty() { return }
         t.wait(client, -1, false)
@@ -32,9 +64,10 @@ priv fn wait_sections(mut t: Transport, mut client: Client)
     fail rex_error("Timed out waiting for host groups")
 }
 
-test "inline host groups expand independently, preview, create on a validated peer and return" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+test "inline host groups expand independently, attach, create on a validated peer and return" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
         std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        try {
         let dir = std.test.TempDir.new_in("/tmp", "inline-host")?
         defer std.test.TempDir.close_quiet(move dir)
         let home = dir.path()
@@ -45,6 +78,15 @@ test "inline host groups expand independently, preview, create on a validated pe
         defer stop_test_server(move local)
         let other = test_server("$home/peer", peer)?
         defer stop_test_server(move other)
+        let laptop = "$home/laptop/rex.sock"
+        std.sys.Fs.make_dir_all("$home/laptop")?
+        let third = test_server("$home/laptop", laptop)?
+        defer stop_test_server(move third)
+        let laptop_owner = Transport.new(laptop, "$home/laptop")
+        defer Transport.close(move laptop_owner)
+        let work = Client.new(100, 32, 8, 16)
+        laptop_owner.attach(mut work, "build", .Create)?
+        wait_remote(mut laptop_owner, mut work, "REX_READY>")?
         let owner = Transport.new(peer, "$home/peer")
         defer Transport.close(move owner)
         let t = Transport.new(socket, home)
@@ -58,6 +100,8 @@ test "inline host groups expand independently, preview, create on a validated pe
             "{\"host\":{\"label\":\"Studio\",\"endpoints\":[\"unix://$home/missing\",\"unix://$peer\"]}}")?
         let _ = rpc(mut t.links[0].control, "hosts.put",
             "{\"host\":{\"label\":\"Offline\",\"endpoints\":[\"unix://$home/offline\"]}}")?
+        let _ = rpc(mut t.links[0].control, "hosts.put",
+            "{\"host\":{\"label\":\"Laptop\",\"endpoints\":[\"unix://$laptop\"]}}")?
         toggle_sidebar(mut client.state)
         remote_step(mut t, mut client)?
         click_host_row(mut client, "Studio")?
@@ -68,7 +112,8 @@ test "inline host groups expand independently, preview, create on a validated pe
         assert client.state.sidebar.expanded[1].failed
         assert client.state.sidebar.typing && client.session() == here && owner.sessions()?.is_empty()
         click_host_row(mut client, "Studio")?
-        assert client.state.sidebar.expanded.len() == 1 && client.state.sidebar.expanded[0].label == "Offline"
+        assert client.state.sidebar.expanded.len() == 2 && client.state.sidebar.expanded[0].hidden
+        assert !client.state.sidebar.expanded[1].hidden && client.state.sidebar.expanded[1].label == "Offline"
         click_host_row(mut client, "Studio")?
         wait_sections(mut t, mut client)?
         click_host_row(mut client, "New session")?
@@ -86,10 +131,80 @@ test "inline host groups expand independently, preview, create on a validated pe
             if e.kind is .Remote && e.remote_session == opened { break e.label.clone() }
         } else { "" }
         assert !label.is_empty()
-        click_host_row(mut client, label)?
-        wait_remote(mut t, mut client, "")?
-        assert client.previewing_remote() && client.session() == here
-        client.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        let child = for e in client.state.sidebar.entries {
+            if e.remote_session == opened && !e.block.is_empty() { break e.block.clone() }
+        } else { "" }
+        assert !child.is_empty()
+        // Collapse and reopen the parent while its child session is folded.
+        let col = client.cols()-2
+        let row = for y in 0..client.rows() {
+            let index = sidebar_hit(client.state, col, y) ?? continue
+            let e = client.state.sidebar.entries[index]
+            if e.remote_session == opened && e.block.is_empty() { break y }
+        } else { fail rex_error("Missing child header") }
+        sidebar_mouse(mut client.state, terminal.MOUSE_PRESS, 0, col, row)
+        assert client.state.sidebar.expanded[0].folded.contains(opened)
+        click_host_row(mut client, "Studio")?
+        assert client.state.sidebar.expanded[0].hidden && !client.state.remote.returning
+        for e in client.state.sidebar.entries { assert e.remote_session != opened }
+        assert owner.sessions()?.len() == 1 && client.session() == here && active_block(client.state) == block
+        click_host_row(mut client, "Studio")?
+        wait_sections(mut t, mut client)?
+        assert client.state.sidebar.expanded[0].folded.contains(opened)
+        sidebar_mouse(mut client.state, terminal.MOUSE_PRESS, 0, col, row)
+        wait_sections(mut t, mut client)?
+        click_host_row(mut client, child)?
+        client.paste("touch unintended")
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert !client.previewing_remote() && client.session() == opened
+        assert client.state.remote.host == "Studio"
+        client.paste("echo DIRECT_$((4+3))")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        wait_remote(mut t, mut client, "DIRECT_7")?
+        click_host_row(mut client, "Laptop")?
+        wait_sections(mut t, mut client)?
+        let other_block = active_block(work.state)
+        // The inactive peer gets its real shell caption before any click
+        // attaches it, without changing the current server or focus.
+        let title_deadline = std.perf.now_ns()+4_000_000_000
+        loop {
+            let tab = for e in client.state.sidebar.entries {
+                if e.remote_session == work.session() && e.block == other_block { break e.caption.title.clone() }
+            } else { "" }
+            if tab == "bash ~" { break }
+            assert std.perf.now_ns() < title_deadline
+            remote_step(mut t, mut client)?
+            t.wait(client, -1, false)
+        }
+        assert client.state.remote.host == "Studio" && client.session() == opened
+        click_host_row(mut client, other_block)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert client.session() == work.session() && client.state.remote.home_session == here
+        assert client.state.remote.home_block == block
+        click_host_row(mut client, block)?
+        assert client.state.remote.returning
+        remote_step(mut t, mut client)?
+        wait_sections(mut t, mut client)?
+        assert client.session() == here && active_block(client.state) == block
+        click_host_row(mut client, "build")?
+        assert !client.state.sidebar.connect
+        click_host_row(mut client, "build")?
+        let laptop_tab = for e in client.state.sidebar.entries {
+            if e.remote_session == work.session() && !e.block.is_empty() { break e.block.clone() }
+        } else { fail rex_error("Missing laptop tab") }
+        click_host_row(mut client, laptop_tab)?
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert client.state.remote.host == "Laptop" && client.session() == work.session()
+        let header = for y in 0..client.rows() {
+            let hit = sidebar_hit(client.state, client.cols()-12, y) ?? continue
+            if client.state.sidebar.entries[hit].id == client.state.sidebar.live_id { break y }
+        } else { fail rex_error("Missing connected host") }
+        sidebar_mouse(mut client.state, terminal.MOUSE_PRESS, 2, client.cols()-12, header)
+        assert client.state.actions.menu.items.len() == 4 && client.state.actions.menu.items[2].disabled
+        client.state.actions.menu.selected = 1
+        submit_context(mut client.state)
+        assert client.state.remote.returning
+        remote_step(mut t, mut client)?
         wait_sections(mut t, mut client)?
         click_host_row(mut client, "Offline", true)?
         assert client.state.sidebar.new_after_list && !client.state.sidebar.connect
@@ -116,5 +231,47 @@ test "inline host groups expand independently, preview, create on a validated pe
             t.wait(client, -1, false)
         }
         assert client.state.remote.host == "Studio" && owner.sessions()?.len() == 2 && t.sessions()?.len() == 1
+        assert !client.state.sidebar.live_id.is_empty() && client.state.sidebar.home.sessions.len() == 1
+
+        // A saved host is reachable even with no local shells.
+        std.sys.Fs.make_dir_all("$home/blank")?
+        let empty_server = test_server("$home/blank", "$home/blank/rex.sock")?
+        defer stop_test_server(move empty_server)
+        let blank = Transport.new("$home/blank/rex.sock", "$home/blank")
+        defer Transport.close(move blank)
+        let app = Client.new(120, 36, 8, 16)
+        blank.attach(mut app, "", .Launch)?
+        let _ = rpc(mut blank.links[0].control, "hosts.put",
+            "{\"host\":{\"label\":\"Laptop\",\"endpoints\":[\"unix://$laptop\"]}}")?
+        remote_step(mut blank, mut app)?
+        click_host_row(mut app, "Laptop")?
+        wait_sections(mut blank, mut app)?
+        click_host_row(mut app, laptop_tab)?
+        wait_remote(mut blank, mut app, "REX_READY>")?
+        assert app.session() == work.session()
+        app.key('l', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        remote_step(mut blank, mut app)?
+        assert app.state.welcome && app.session().is_empty() && blank.sessions()?.is_empty()
+
+        // With a remote terminal active, the plus on Local must create a
+        // shell on the local server, leaving the peer untouched.
+        wait_sections(mut blank, mut app)?
+        click_host_row(mut app, laptop_tab)?
+        wait_remote(mut blank, mut app, "REX_READY>")?
+        assert app.state.remote.host == "Laptop" && app.session() == work.session()
+        assert app.state.sidebar.entries[0].label == "Local" && app.state.sidebar.entries[1].kind is .NewLocal
+        let x = (app.cols()-6)*app.state.cell_width
+        for kind in [terminal.MOUSE_MOVE, terminal.MOUSE_PRESS, terminal.MOUSE_RELEASE] {
+            app.mouse(kind, 0, x, app.state.cell_height/2, 0)
+        }
+        assert app.state.sidebar.create_local && app.state.remote.returning
+        wait_remote(mut blank, mut app, "REX_READY>")?
+        assert app.state.remote.host.is_empty() && app.session() != work.session()
+        assert blank.sessions()?.len() == 1 && laptop_owner.sessions()?.len() == 1
+        assert !app.state.sidebar.create_local
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+            _ => ?,
+        }
     }
 }

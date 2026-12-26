@@ -3,6 +3,8 @@ namespace blood_rex
 // Context commands follow the row's IDs across polling, scrolling and focus
 // changes. Never use the active terminal as a fallback for a missing target.
 priv struct ContextTarget {
+    priv window: str = "",
+    priv value: str = "",
     priv session: str = "",
     priv label: str = "",
     priv block: str = "",
@@ -12,11 +14,18 @@ priv struct ContextTarget {
     priv scope: str = "",
 }
 
-priv fn session_menu(mut w: Workspace, index: u64, col: u64, row: u64, close: bool) {
+priv fn session_menu(mut w: Workspace, index: u64, col: u64, row: u64, close: bool, dy: u64 = std.u64.MAX) {
     if index >= w.sidebar.entries.len() || !tools_available(w) || pane_pending(w) ||
         selecting_session(w.sidebar) || !w.sidebar.rename.id.is_empty() { return }
     let entry = w.sidebar.entries[index]
+    if entry.kind is .Host && local_hosts(w) { host_menu(mut w, index, col, row); return }
     if !(entry.kind is .Session) || entry.id.is_empty() { return }
+    let part = program_part(w, .Some(index), col, row, dy)
+    if !entry.window.is_empty() && !w.sidebar.activity_view &&
+        (part == .Program || part == .Close) {
+        tab_menu(mut w, index, col, row, close)
+        return
+    }
     let target = ContextTarget { session: entry.id.clone(), label: entry.label.clone(),
         block: entry.block.clone(), col, row }
     if close {
@@ -24,7 +33,6 @@ priv fn session_menu(mut w: Workspace, index: u64, col: u64, row: u64, close: bo
         if entry.current { title_command(mut w, .ClosePane); return }
         let title = if entry.caption.title.is_empty() { "terminal" } else { entry.caption.title.clone() }
         if !entry.split && !entry.caption.codex && entry.activity == .None {
-            target.operation = "close.check"
             target.label = title
             w.sidebar.closing = move target
         } else { confirm_context(mut w, target, "close.block", title) }
@@ -34,28 +42,36 @@ priv fn session_menu(mut w: Workspace, index: u64, col: u64, row: u64, close: bo
     let list = local_sessions(w.sidebar.sessions, false)
     let before = !list.is_empty() && list[0].id == entry.id
     let after = !list.is_empty() && list[list.len()-1].id == entry.id
-    for (id, title) in [("new", "New Tab in Session"), ("rename", "Rename Session..."),
-        ("up", "Move Session Up"), ("down", "Move Session Down"),
-        ("close", "Close Session")] {
+    for (id, title) in [("new", "New Tab in Session"), ("rename", "Rename Session…"), ("copy", "Copy Session Link"),
+        ("up", "Move Session Up"), ("down", "Move Session Down")] {
         let disabled = (id == "up" && before) || (id == "down" && after)
         menu.items.push(RexCommand { id: id.clone(), title: title.clone(), disabled })
     }
+    menu.items.push(RexCommand { id: "close", title: "Close Session" })
     begin_menu(mut w, move menu)
 }
 
-// A background shell can be dismissed with one click. Releasing outside
+// Releasing outside
 // its close button or over a row that changed while pressed cancels it.
-priv fn release_sidebar_close(mut w: Workspace, col: u64, row: u64) {
+priv fn release_sidebar_close(mut w: Workspace, col: u64, row: u64, dy: u64 = std.u64.MAX) {
     let target = std.mem.replace(mut w.sidebar.closing, ContextTarget {})
     if !w.sidebar.open || !action_available(w) || !w.sidebar.context.operation.is_empty() { return }
-    let hit = sidebar_hit(w, col, row)
+    let hit = sidebar_hit(w, col, row, false, dy)
     let .Some(i) = hit else { return }
     let item = w.sidebar.entries[i]
+    if !target.window.is_empty() {
+        if item.id == target.session && item.window == target.window && program_part(w, hit, col, row, dy) == .Close {
+            if w.files.busy { action_notice(mut w, "Finish the transfer first"); return }
+            if target.session == w.session_id && target.window == selected_window(w) {
+                focus_terminal(mut w)
+                queue_pane(mut w, "client.tab.close", "")
+            } else { submit_tab_menu(mut w, target, "tab.dismiss") }
+        }
+        return
+    }
     if item.id != target.session || item.block != target.block || item.current ||
-        program_part(w, hit, col, row) != .Close { return }
-    if item.caption.codex || item.split || item.activity != .None {
-        confirm_context(mut w, target, "close.block", target.label)
-    } else { w.sidebar.context = move target }
+        program_part(w, hit, col, row, dy) != .Close { return }
+    confirm_context(mut w, target, "close.block", target.label)
 }
 
 priv fn foreground_shell(data: std.json.Value) -> bool {
@@ -81,9 +97,28 @@ priv fn submit_context(mut w: Workspace) {
     let target = menu.context.clone()
     close_menu(mut w)
     if op == "cancel" || !tools_available(w) || pane_pending(w) || selecting_session(w.sidebar) { return }
+    if target.operation == "view.pane" {
+        if target.block == active_block(w) { let _ = local_command(mut w, op, "") }
+        return
+    }
+    if op == "copy" { copied(mut w, "rex://session/${target.session}"); return }
+    if op.starts_with("host.") { submit_host_menu(mut w, target, op); return }
+    if op.starts_with("tab.") { submit_tab_menu(mut w, target, op); return }
     if op == "new" { session_new_tab(mut w, target.session); return }
-    if op == "rename" { start_rename(mut w, target.session, target.label); return }
-    if target.session == w.session_id && op == "close" { title_command(mut w, .CloseSession); return }
+    if op == "rename" { rename_palette(mut w, target.session, target.label); return }
+    if op == "close" {
+        if w.files.busy { action_notice(mut w, "Finish the transfer first"); return }
+        if target.session == w.session_id {
+            let scope = close_scope(w, "session.close")
+            if scope.is_empty() { return }
+            focus_terminal(mut w)
+            queue_pane(mut w, "session.close", scope)
+        } else {
+            target.operation = "dismiss.session"
+            w.sidebar.context = move target
+        }
+        return
+    }
     target.operation = op
     w.sidebar.context = move target
 }
@@ -106,6 +141,7 @@ priv fn run_context(mut c: RexControl, mut w: Workspace, task: ContextTarget, cw
     if id.is_empty() || c.session != w.session_id || !tools_available(w) || selecting_session(w.sidebar) {
         fail pane_error("Session unavailable")
     }
+    if op.starts_with("tab.") { run_tab_action(mut c, mut w, task)?; return }
     if op == "up" || op == "down" {
         move_listed_session(mut c, id, op == "up")?
         return
@@ -133,30 +169,18 @@ priv fn run_context(mut c: RexControl, mut w: Workspace, task: ContextTarget, cw
         confirm_context(mut w, target, "close.session", task.label)
         return
     }
-    if op != "close.session" && op != "close.block" && op != "close.check" { return }
+    if op != "close.session" && op != "dismiss.session" && op != "close.block" { return }
     // attach_all alone cannot retain a closed session for Undo Close.
     let reply = rpc(mut c, "session.attach", params)?
     let layout = rex_layout(field(reply, "view"))
-    if op == "close.session" {
-        if id == c.session || task.scope.is_empty() || task.scope != layout_scope(id, layout, "") {
+    if op == "close.session" || op == "dismiss.session" {
+        if id == c.session || (op == "close.session" && (task.scope.is_empty() || task.scope != layout_scope(id, layout, ""))) {
             fail pane_error("Session changed. Close cancelled")
         }
         let _ = rpc(mut c, "session.destroy", "{\"session_id\":$sid,\"undoable_for_secs\":30}")?
     } else {
         if !layout.blocks.contains(task.block) || task.block == active_block(w) {
             fail pane_error("Terminal changed. Close cancelled")
-        }
-        if op == "close.check" {
-            // Verify the foreground process at the server. A stale title
-            // saying "bash" must never stand in for a running job.
-            let process = try { session_terminal_rpc(mut c, (id.clone(), task.block.clone()), "process", "{}")? } catch {
-                RexError { rejected: true, .. } => std.json.Value.Null,
-                _ => ?,
-            }
-            if split_terminal(layout, task.block) || !foreground_shell(process) {
-                confirm_context(mut w, task, "close.block", task.label)
-                return
-            }
         }
         let block = quoted(task.block)
         let _ = rpc(mut c, "block.close", "{\"session_id\":$sid,\"block_id\":$block,\"undoable_for_secs\":30}")?
@@ -178,4 +202,9 @@ priv fn service_context(mut c: RexControl, mut w: Workspace, cwd: str)
         _ => ?,
     }
     w.status_dirty = true
+}
+
+pub fn Client.sidebar_menu_open(c: Client, tab: bool) -> bool {
+    let menu = c.state.actions.menu
+    menu.kind == .Context && !menu.items.is_empty() && menu.items[0].id == (if tab { "tab.rename" } else { "new" })
 }

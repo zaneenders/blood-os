@@ -1,5 +1,21 @@
 namespace desktop
 
+test "unchanged radio probes back off until the user opens a panel" {
+    let w = sample()
+    let status = "enabled:enabled:full"
+    update_radio(mut w, .WifiStatus, status, true, 1)
+    update_radio(mut w, .WifiStatus, status, true, 2)
+    assert w.status.radios.wifi_due == 60_000_000_002
+    update_radio(mut w, .BlueStatus, "", false, 3)
+    assert w.status.radios.blue_due == 60_000_000_003
+    show_controls(mut w, .Wifi)
+    assert w.status.radios.wifi_due == 0
+    update_radio(mut w, .WifiStatus, status, true, 4)
+    assert w.status.radios.wifi_due == 0
+    show_controls(mut w, .Bluetooth)
+    assert w.status.radios.blue_due == 0
+}
+
 test "radio probes can read NetworkManager, BlueZ and power_supply without making changes" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SleepSys } {
         if std.sys.Env.var("BLOOD_TEST_RADIOS") != .Some("1") { return }

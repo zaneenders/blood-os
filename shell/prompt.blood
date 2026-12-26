@@ -15,11 +15,22 @@ priv layer PromptTty: std.os.TermExitBridge, std.os.TermWaitBridge needs { std.o
     }
 }
 
-priv fn read_prompt(mut sh: Shell, out: i32, label: str) -> Option<str>
-    needs { std.os.Libc, std.sys.Fs, std.os.TermExitBridge, std.os.TermWaitBridge } fails { std.os.Errno }
+priv fn control_key(env: std.sys.EnvMap, name: str, fallback: u32) -> u32 {
+    let value = env.get(name) ?? return fallback
+    if value == "off" { return 0 }
+    if value.len() == 1 && value.byte(0) >= 'a' && value.byte(0) <= 'z' { return value.byte(0).to_u32() }
+    fallback
+}
+
+priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt) -> Option<str>
+    needs { std.sys.Process, std.os.Libc, std.sys.Fs, std.os.TermExitBridge, std.os.TermWaitBridge } fails { std.os.Errno }
 {
-    let e = Editor { at: sh.history.len(), color: color_enabled(sh.env), failed: sh.status != 0 }
-    let showing = false
+    let e = Editor { at: sh.history.len(), color: color_enabled(sh.env), prompt: move prompt }
+    e.suggesting = sh.env.get("BSH_SUGGEST") != .Some("off")
+    e.search_key = control_key(sh.env, "BSH_SEARCH_KEY", 'r')
+    e.palette_key = control_key(sh.env, "BSH_PALETTE_KEY", 't')
+    for (key, _) in sh.aliases { e.aliases.push(key.clone()) }
+    let layout = Layout {}
     let stream = terminal.input_stream()
     let buf = std.bytes.Bytes.new()
     let redraw = true
@@ -27,26 +38,31 @@ priv fn read_prompt(mut sh: Shell, out: i32, label: str) -> Option<str>
         let event = terminal.decode(mut stream, buf.view_of(), std.perf.now_ns())
         match event {
             .Key { code, mods, kind, .. } => {
-                if showing && code != terminal.KEY_TAB && kind != terminal.KEY_RELEASE {
-                    std.os.write_raw_all(out, "\x1b[1B\x1b[2K\x1b[1A")?
-                    showing = false
+                // Another tab may have submitted commands while this prompt sat idle.
+                if kind == terminal.KEY_PRESS && !e.searching && e.at == sh.history.len() &&
+                    (code == terminal.KEY_UP || (mods == terminal.MOD_CTRL && code == e.search_key)) {
+                    sync_history(mut sh)
+                    e.at = sh.history.len()
                 }
                 match edit(mut e, sh.history, tui.KeyEvent { code, mods, kind }) {
                     .Submit => {
-                        let line = e.line.text()
-                        let shown = if e.color { paint(label, line, 0, line.len(), e.failed) } else { "$label$line" }
+                        std.os.write_raw_all(out, erase_rows(mut layout))?
+                        let line = e.line.text().replace("\n", " ")
+                        let shown = if e.color { paint(e.prompt, line, 0, line.len(), missing_command(e, sh.env)) } else { "${e.prompt.text}$line" }
                         std.os.write_raw_all(out, "\r\x1b[K$shown\r\n")?
-                        remember(mut sh.history, line)
+                        save_history(mut sh, line)
                         return .Some(move line)
                     },
-                    .End => { std.os.write_raw_all(out, "\r\n")?; return .None },
+                    .End => { std.os.write_raw_all(out, erase_rows(mut layout))?; std.os.write_raw_all(out, "\r\n")?; return .None },
                     .Interrupt => {
+                        std.os.write_raw_all(out, erase_rows(mut layout))?
                         std.os.write_raw_all(out, "^C\r\n")?
                         sh.status = 130
                         return .Some("")
                     },
-                    .ClearScreen => std.os.write_raw_all(out, "\x1b[2J\x1b[H")?,
+                    .ClearScreen => { layout = Layout {}; std.os.write_raw_all(out, "\x1b[2J\x1b[H")? },
                     .Complete => complete(mut e, sh.env, sh.status, mods == terminal.MOD_SHIFT),
+                    .Palette => open_palette(mut e, sh),
                     .Continue => (),
                 }
                 redraw = true
@@ -63,12 +79,8 @@ priv fn read_prompt(mut sh: Shell, out: i32, label: str) -> Option<str>
                 if redraw && std.os.term_poll(0, std.os.POLLIN, 0) <= 0 {
                     let size = std.os.term_winsize(0)?
                     let cols = if size.cols == 0 { 80u64 } else { size.cols.to_u64() }
-                    let row = menu_row(e.menu, cols, e.color)
-                    if size.rows > 1 && (showing || !row.is_empty()) {
-                        std.os.write_raw_all(out, "\r\n$row\x1b[K\x1b[1A")?
-                    }
-                    showing = size.rows > 1 && !row.is_empty()
-                    std.os.write_raw_all(out, frame(e, sh.history, label, cols))?
+                    e.invalid = missing_command(e, sh.env)
+                    std.os.write_raw_all(out, render_input(mut layout, mut e, sh.history, cols, size.rows.to_u64()))?
                     redraw = false
                 }
                 let now = std.perf.now_ns()
@@ -98,19 +110,36 @@ priv fn read_prompt(mut sh: Shell, out: i32, label: str) -> Option<str>
 priv fn rex_title(env: std.sys.EnvMap, cwd: str) -> str {
     if (env.get("REX_BLOCK") ?? "").is_empty() { return "" }
     let home = env.get("HOME") ?? ""
-    let path = if !home.is_empty() && cwd == home { "~" }
-        else if home.starts_with("/") && cwd.starts_with("$home/") { "~${cwd[home.len()..cwd.len()]}" }
-        else { cwd.clone() }
+    let path = bsh_tools.home_path(cwd, home)
     "\x1b]2;bsh ${terminal.sanitize_visible(path)}\x07"
 }
 
+priv fn git_context() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--ignore-submodules=all"]
+    cmd.timeout_ns = 100_000_000
+    let out = std.sys.Process.run_status(cmd) ?? return ""
+    if !(out.status is .Code { code: 0 }) { return "" }
+    terminal.sanitize_visible(bsh_tools.git_label(out.stdout))
+}
+
+priv fn prompt_label(sh: Shell, raw: str) -> bsh_tools.Prompt needs { std.sys.Fs, std.sys.Process } {
+    let cwd = terminal.sanitize_visible(bsh_tools.home_path(raw, sh.env.get("HOME") ?? ""))
+    let remote = sh.env.get("SSH_CONNECTION").is_some() || sh.env.get("SSH_TTY").is_some()
+    let mode = sh.env.get("BSH_HOST") ?? "auto"
+    let host = if mode == "on" || (mode == "auto" && remote) {
+        terminal.sanitize_visible((std.sys.Fs.read_text("/etc/hostname") ?? "").trim())
+    } else { "" }
+    let git = if sh.env.get("BSH_GIT") == .Some("off") { "" } else { git_context() }
+    bsh_tools.prompt(cwd, host, git, sh.seconds, sh.status, sh.env.get("BSH_ACCENT") ?? "")
+}
+
 priv fn read_line(mut sh: Shell, out: i32) -> Option<str>
-    needs { std.os.Libc, std.sys.FsSys, std.sys.Fs } fails { std.os.Errno }
+    needs { std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Fs } fails { std.os.Errno }
 {
     // Show literal escapes for terminal controls embedded in directory names.
     let raw = std.sys.cwd() ?? "?"
-    let cwd = terminal.sanitize_visible(raw)
-    let mark = if sh.status == 0 { "" } else { "[${sh.status}] " }
+    let label = prompt_label(sh, raw)
     provide { PromptTty } {
         let result = std.os.term_enter(0, out)
         if result != 0 { fail std.os.Errno { code: -result } }
@@ -121,7 +150,7 @@ priv fn read_line(mut sh: Shell, out: i32) -> Option<str>
         if enabled != 0 { fail std.os.Errno { code: enabled } }
         let title = rex_title(sh.env, raw)
         if !title.is_empty() { std.os.write_raw_all(out, title)? }
-        let line = read_prompt(mut sh, out, "$mark$cwd bsh> ")?
+        let line = read_prompt(mut sh, out, move label)?
         let restored = std.os.term_exit_finish_for(out, 1)
         if restored != 0 { fail std.os.Errno { code: restored } }
         move line

@@ -49,7 +49,7 @@ priv fn build_console(home: str)
     assert std.bytes.load_u16_le(layout.view_of(), 263 + 11 * 2) == 48
 
     copy_tree("pkg", "$home/pkg")?
-    for path in ["rex/app", "rex/tests", "linuxvt", "compositor", "graphics", "login", "shell", "wayland"] {
+    for path in ["rex/app", "rex/tests", "linuxvt", "compositor", "graphics", "login", "shell", "wayland", "tailnet", "bsh_tools"] {
         copy_tree(path, "$home/$path")?
     }
     let _ = std.sys.Fs.copy_file("workspace.blood", "$home/workspace.blood")?

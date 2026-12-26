@@ -9,7 +9,7 @@ priv enum Control { None, Wifi, Bluetooth, Battery, Tailnet }
 priv enum RadioOp {
     Idle, WifiStatus, WifiList, BlueStatus, WifiOn, WifiOff, WifiScan, Join,
     BlueOn, BlueOff, BlueScan, Pair, Connect, Disconnect,
-    TailStatus, TailStart, TailStop,
+    TailStatus, TailStart, TailStop, RemoteOn, RemoteOff,
 }
 
 @derive(Eq)
@@ -51,7 +51,7 @@ priv struct Radios {
 
 priv fn radio_control(op: RadioOp) -> Control {
     match op {
-        .TailStatus | .TailStart | .TailStop => .Tailnet,
+        .TailStatus | .TailStart | .TailStop | .RemoteOn | .RemoteOff => .Tailnet,
         .WifiStatus | .WifiList | .WifiOn | .WifiOff | .WifiScan | .Join => .Wifi,
         .Idle => .None,
         _ => .Bluetooth,

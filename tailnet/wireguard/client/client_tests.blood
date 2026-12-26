@@ -1,0 +1,17 @@
+namespace blood_wireguard
+
+test "enrollment creates an owner-only reusable identity and refuses replacement" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "blood-enroll")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/identity"
+        assert run(["init", file.clone()])? == 0
+        let first = tailnet.load_identity(file)?
+        defer first.wipe()
+        let duplicate: Option<u8> = try run(["init", file.clone()])
+        assert duplicate.is_none()
+        let second = tailnet.load_identity(file)?
+        defer second.wipe()
+        assert first.node_key() == second.node_key()
+    }
+}

@@ -12,6 +12,8 @@ priv struct Workspace {
     priv space: u64 = 1, priv next_space: u64 = 0,
     priv occupied: [bool; 9] = [false; 9],
     priv after_space: WaitingInput = WaitingInput {},
+    priv tiles: Tiles = Tiles {},
+    priv switcher: Switcher = Switcher {},
     priv launcher: Launcher = Launcher {},
     priv desktop_press: bool = false,
     priv way: WayView = WayView {},
@@ -25,7 +27,8 @@ priv struct Workspace {
     priv frame: Bounds,
     priv floating: Bounds,
     priv show_tabs: bool = true,
-    priv maximized: bool = false,
+    priv maximized: bool = false, priv minimized: bool = false,
+    priv fullscreen: bool = false, priv was_maximized: bool = false,
     priv redraw: bool = true,
     priv status: DesktopStatus = DesktopStatus {},
     priv diagnostics: Diagnostics = Diagnostics {},
@@ -61,23 +64,37 @@ priv fn layout(width: u64, height: u64, cw: u64, ch: u64, rex: bool) -> Workspac
 // Leave a small leading margin on wide displays and dock the rail flush right.
 priv fn client_bounds(w: Workspace) -> Bounds {
     let f = w.frame
+    if w.fullscreen { return f }
     let pad = if w.maximized { 0u64 } else { w.cell_width }
     let left = if w.maximized && w.cols >= 80 { 2*w.cell_width } else { pad }
     box(f.x+left, f.y+2*w.cell_height+pad, f.w-left-pad, f.h-2*w.cell_height-2*pad)
 }
 
+priv fn toggle_fullscreen(mut w: Workspace) {
+    if !w.fullscreen { w.was_maximized = w.maximized }
+    w.fullscreen = !w.fullscreen
+    size_window(mut w, w.fullscreen || w.was_maximized)
+}
+
 priv fn toggle_size(mut w: Workspace) {
+    w.fullscreen = false
+    size_window(mut w, !w.maximized)
+}
+
+priv fn size_window(mut w: Workspace, maximize: bool) {
     let cw = w.cell_width
     let ch = w.cell_height
     w.drag = .None
-    if w.maximized { w.frame = w.floating }
-    else {
-        w.floating = w.frame
+    let tiled = std.mem.replace(mut w.tiles.local, 0) != 0
+    if !maximize { w.frame = w.floating }
+    else if !w.maximized {
+        if !tiled { w.floating = w.frame }
         w.frame = Bounds { x: (w.width % cw) / 2, y: ch * 2, w: w.cols * cw, h: (w.rows - 2) * ch }
     }
-    w.maximized = !w.maximized
+    w.maximized = maximize
     let b = client_bounds(w)
     w.client.resize(b.w / cw, b.h / ch)
+    w.way.local_dirty = true
     w.redraw = true
 }
 
@@ -87,6 +104,8 @@ priv fn window_modifier(mods: u8) -> bool { mods == terminal.MOD_SUPER || mods =
 priv fn console_origin(evdev: u8) -> blood_rex.KeyOrigin { blood_rex.KeyOrigin { evdev } }
 
 priv fn owns_shortcut(w: Workspace, code: u32, mods: u8, origin: blood_rex.KeyOrigin = blood_rex.KeyOrigin {}) -> bool {
+    if tile_shortcut(w, code, mods) || close_pane_shortcut(w, code, mods) { return true }
+    if window_shortcut(w, code, mods).is_some() || (w.minimized && code == terminal.KEY_TAB && window_modifier(mods)) { return true }
     if desktop_shortcut(w, code, mods) || w.launcher.open { return true }
     if way_toggle(w, code, mods) { return true }
     if w.way.front != 0 && window_modifier(mods) && code == terminal.KEY_TAB { return true }
@@ -146,6 +165,7 @@ priv fn desktop_paste(mut w: Workspace, text: str) {
         else if !text.is_empty() { w.way.events.push(.Paste(text.clone())) }
         return
     }
+    if w.target is .Some(request) && request.mode == .Launch { return }
     if w.target is .Some(_) || (w.picker.open && w.picker.refresh_at == 0) {
         if accept_waiting(mut w.waiting, text.len()) { w.waiting.events.push(.Paste(text.clone())) }
     } else if w.picker.open { filter_sessions(mut w, text) }
@@ -177,6 +197,11 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
     if code == terminal.KEY_ESCAPE && mods == (terminal.MOD_CTRL | terminal.MOD_ALT) && kind == terminal.KEY_PRESS {
         w.done = true
         return
+    }
+    if w.switcher.until != 0 && kind == terminal.KEY_PRESS && code != terminal.KEY_TAB {
+        w.switcher = Switcher {}
+        w.redraw = true
+        if code == terminal.KEY_ESCAPE { return }
     }
     if w.next_space != 0 {
         if accept_waiting(mut w.after_space, 0) { w.after_space.events.push(.Key { code, mods, kind, shifted, origin }) }
@@ -214,14 +239,43 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
         return
     }
     if w.launcher.open { launch_key(mut w, code, mods, kind, shifted); return }
+    if tile_shortcut(w, code, mods) {
+        if kind != terminal.KEY_RELEASE { snap_window(mut w, code == terminal.KEY_RIGHT, (mods & terminal.MOD_SHIFT) != 0) }
+        return
+    }
+    if w.minimized && w.home && window_modifier(mods) && code == terminal.KEY_TAB {
+        if kind == terminal.KEY_PRESS { launch_rex(mut w) }
+        return
+    }
+    if close_pane_shortcut(w, code, mods) {
+        if kind == terminal.KEY_PRESS { w.client.title_command(.ClosePane) }
+        return
+    }
+    if window_shortcut(w, code, mods) is .Some(action) {
+        if kind == terminal.KEY_PRESS { window_action(mut w, action) }
+        return
+    }
     if route_way_key(mut w, code, mods, kind) { return }
     if w.rex && !w.home && !w.picker.open && (w.client.actions_open() || w.client.pane_modal()) {
         w.client.key(code, mods, kind, shifted, origin)
         return
     }
     let sidebar = w.rex && sidebar_shortcut(code, mods)
+    // A generic launch has no confirmed input destination yet.
+    if w.target is .Some(request) && request.mode == .Launch {
+        if kind == terminal.KEY_PRESS && (sidebar || code == terminal.KEY_ESCAPE) {
+            w.target = .None
+            w.waiting = WaitingInput {}
+            close_picker(mut w)
+        }
+        return
+    }
+    if w.picker.starting && kind == terminal.KEY_PRESS && (code == terminal.KEY_ESCAPE || sidebar) {
+        close_picker(mut w)
+        return
+    }
     if w.target is .Some(_) || (w.picker.open && w.picker.refresh_at == 0 && code != terminal.KEY_ESCAPE && !sidebar &&
-        (kind != terminal.KEY_RELEASE || w.picker.start_new)) {
+        kind != terminal.KEY_RELEASE) {
         if accept_waiting(mut w.waiting, 0) { w.waiting.events.push(.Key { code, mods, kind, shifted, origin }) }
         return
     }
@@ -232,9 +286,10 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
     if sidebar {
         if kind != terminal.KEY_PRESS { return }
         reset_pointer(mut w)
-        if w.client.session().is_empty() {
-            if w.picker.open { w.waiting = WaitingInput {}; close_picker(mut w) } else { open_picker(mut w) }
+        if !w.client.in_app() {
+            if w.picker.open { w.waiting = WaitingInput {}; close_picker(mut w) } else { launch_rex(mut w) }
         } else if w.home {
+            w.minimized = false
             w.home = false
             w.client.resume_sidebar(false)
             w.redraw = true
@@ -255,16 +310,12 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
     }
     if w.home {
         if code == terminal.KEY_ENTER && mods == 0 && kind == terminal.KEY_PRESS {
-            if w.rex { open_picker(mut w) } else { switch_view(mut w) }
+            launch_rex(mut w)
         }
         return
     }
     if code == '0' && window_modifier(mods) {
         if kind == terminal.KEY_PRESS { w.show_tabs = !w.show_tabs; w.redraw = true }
-        return
-    }
-    if code == terminal.KEY_ENTER && mods == terminal.MOD_SUPER {
-        if kind == terminal.KEY_PRESS { toggle_size(mut w) }
         return
     }
     w.client.key(code, mods, kind, shifted, origin)
@@ -279,7 +330,7 @@ priv enum PointerReport {
     Reset,
 }
 
-priv fn mouse(mut w: Workspace, button: vt.MouseButton, action: vt.MouseAction, mods: u8) {
+priv fn mouse(mut w: Workspace, button: vt.MouseButton, action: vt.MouseAction, mods: u8, scroll_pixels: u64 = 0) {
     let area = client_bounds(w)
     let x = std.num.clamp(w.px.to_u64(), area.x, area.x + area.w - 1) - area.x
     let y = std.num.clamp(w.py.to_u64(), area.y, area.y + area.h - 1) - area.y
@@ -289,10 +340,11 @@ priv fn mouse(mut w: Workspace, button: vt.MouseButton, action: vt.MouseAction, 
         else if action is .Release { terminal.MOUSE_RELEASE }
         else if action is .Press { terminal.MOUSE_PRESS }
         else if button is .None { terminal.MOUSE_MOVE } else { terminal.MOUSE_DRAG }
-    w.client.mouse(kind, b, x, y, mods)
+    w.client.mouse(kind, b, x, y, mods, scroll_pixels)
 }
 
 priv fn reset_pointer(mut w: Workspace) {
+    w.way.finger_delta = 0.0
     if w.way.shown { w.way.events.push(.Leave); w.way.held = false }
     if w.held is .Some(button) { mouse(mut w, button, .Release, 0) }
     w.held = .None
@@ -302,26 +354,16 @@ priv fn reset_pointer(mut w: Workspace) {
 
 priv fn switch_view(mut w: Workspace) {
     reset_pointer(mut w)
-    if w.rex && w.client.session().is_empty() {
-        if w.picker.open { close_picker(mut w) } else { open_picker(mut w) }
+    if w.rex && !w.client.in_app() {
+        if w.picker.open { close_picker(mut w) } else { launch_rex(mut w) }
         return
     }
     w.picker = Picker {}
+    w.minimized = false
     w.home = !w.home
     w.client.focus(!w.home)
     w.rex_failed = false
     w.redraw = true
-}
-
-priv fn rex_button(w: Workspace) -> Bounds {
-    let width = if w.way.enabled { std.num.min(20u64, (w.cols-3)/2) } else { 20u64 }
-    let total = if w.way.enabled { 2*width+1 } else { width }
-    box((w.width-total*w.cell_width)/2, w.height-3*w.cell_height, width*w.cell_width, 2*w.cell_height)
-}
-
-priv fn browser_button(w: Workspace) -> Bounds {
-    let b = rex_button(w)
-    box(b.x+b.w+w.cell_width, b.y, if w.way.enabled { b.w } else { 0u64 }, b.h)
 }
 
 priv fn inside(w: Workspace) -> bool {
@@ -345,6 +387,20 @@ priv fn wheel(mut w: Workspace, delta: f64, mods: u8) {
     }
     if (delta < 0.0) != (w.scroll < 0.0) { w.scroll = 0.0 }
     w.scroll = std.num.clamp(w.scroll + delta, -32.0, 32.0)
+    // Keep high-resolution input in pixels over the directory. Elsewhere
+    // retain whole detents, including the terminal's mouse-reporting mode.
+    if !panel && w.client.sidebar_open() && w.px.to_u64() >= rail_edge(w) {
+        let step = w.client.sidebar_scroll_step().to_f64()
+        if step > 0.0 {
+            let pixels = (std.f64.abs(w.scroll)*step).to_u64()
+            if pixels > 0 {
+                let down = w.scroll > 0.0
+                mouse(mut w, if down { .WheelDown } else { .WheelUp }, .Press, mods, pixels)
+                w.scroll += (if down { -1.0 } else { 1.0 })*pixels.to_f64()/step
+            }
+            return
+        }
+    }
     while std.f64.abs(w.scroll) >= 1.0 {
         let down = w.scroll > 0.0
         if panel { picker_scroll(mut w, down) }
@@ -361,12 +417,15 @@ priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
         .Reset => reset_pointer(mut w),
         .Wheel(value) => wheel(mut w, value / 120.0, mods),
         .Scroll { value, finger } => {
-            if w.way.shown && !w.launcher.open { way_scroll(mut w, if finger { 1 } else { 2 }, value) }
-            else { wheel(mut w, value / 12.0, mods) }
+            if !w.way.shown || w.launcher.open { wheel(mut w, value / 12.0, mods) }
+            else if finger && w.way.browser { browser_scroll(mut w, value) }
+            else { way_scroll(mut w, if finger { 1 } else { 2 }, value) }
         },
         .Motion { x, y, absolute } => {
             if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
             let on_add = w.picker.open && over_bounds(w, new_button(w))
+            let on_close = w.picker.open && over_bounds(w, hide_button(w))
+            let old_control = window_hit(w, bar_controls(w))
             let hover_capture = capture_hit(w)
             let hover_tray = tray_hit(w)
             let was_title = !w.home && inside(w) && w.py.to_u64() < f.y + bar
@@ -384,10 +443,15 @@ priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
             }
             if hover_capture != capture_hit(w) { w.redraw = true }
             if w.capture == .Toolbar { return }
-            if w.way.shown { way_mouse(mut w, 0, false); return }
+            if old_control != window_hit(w, bar_controls(w)) { w.redraw = true }
+            if w.way.shown {
+                way_mouse(mut w, 0, false)
+                return
+            }
             if w.picker.open {
                 let hover = session_hit(w)
-                if on_add != over_bounds(w, new_button(w)) || hover != w.picker.hover { w.picker.hover = hover; w.redraw = true }
+                if on_add != over_bounds(w, new_button(w)) || on_close != over_bounds(w, hide_button(w)) ||
+                    hover != w.picker.hover { w.picker.hover = hover; w.redraw = true }
                 return
             }
             if w.home { return }
@@ -399,13 +463,26 @@ priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
                 w.frame.y = std.num.clamp(w.py.to_u64(), dy + bar, w.height - f.h + dy) - dy
                 w.redraw = true
             } else if w.held is .Some(button) { mouse(mut w, button, .Move, mods) }
-            else if inside(w) && w.py.to_u64() >= f.y + bar { mouse(mut w, .None, .Move, mods) }
+            else if inside(w) && (w.fullscreen || w.py.to_u64() >= f.y + bar) { mouse(mut w, .None, .Move, mods) }
             else if w.client.sidebar_open() { w.client.mouse(terminal.MOUSE_LEAVE, 0, 0, 0, mods) }
         },
         .Button { code, down } => {
             if code == 0x110 {
                 let owned = std.mem.replace(mut w.desktop_press, false)
                 if !down && owned { return }
+            }
+            if down && code == 0x110 && w.switcher.until != 0 {
+                for i in 0..switch_count(w) {
+                    if !over_bounds(w, switch_card(w, i)) { continue }
+                    let order = w.switcher.cards[w.switcher.first+i].order
+                    w.way.focus_order = order
+                    w.switcher = Switcher {}
+                    w.redraw = true
+                    w.desktop_press = true
+                    return
+                }
+                w.switcher = Switcher {}
+                w.redraw = true
             }
             if down && code == 0x110 && tray_hit(w) != .None {
                 let kind = tray_hit(w)
@@ -422,9 +499,12 @@ priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
                 }
                 return
             }
+            if down && code == 0x110 && window_hit(w, bar_controls(w)) is .Some(action) {
+                window_click(mut w, action, mods)
+                return
+            }
             if down && code == 0x110 && !w.way.dedicated && w.capture != .Toolbar &&
-                ((w.py.to_u64() < bar && w.px.to_u64() < 14*w.cell_width) ||
-                (w.notice_until == 0 && !w.way.opening && w.capture != .Recording && over_bounds(w, launcher_button(w)))) {
+                w.py.to_u64() < bar && w.px.to_u64() < 5*w.cell_width {
                 w.desktop_press = true
                 toggle_launcher(mut w)
                 return
@@ -440,7 +520,16 @@ priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
             let strip = space_strip(w)
             if down && code == 0x110 && w.capture != .Toolbar && over_bounds(w, strip) {
                 w.desktop_press = true
-                request_space(mut w, 1+(w.px.to_u64()-strip.x)/(3*w.cell_width))
+                let slot = (w.px.to_u64()-strip.x)/(3*w.cell_width)
+                request_space(mut w, visible_spaces(w)[slot])
+                return
+            }
+            if down && code == 0x110 && tile_click(mut w) { w.desktop_press = true; return }
+            if !down && code == 0x110 && w.drag.is_some() {
+                let x = w.px.to_u64()
+                if x < w.cell_width || x+w.cell_width >= w.width { snap_window(mut w, x >= w.width/2, false) }
+                else if w.py.to_u64() <= bar { size_window(mut w, true) }
+                w.drag = .None
                 return
             }
             if w.way.shown && w.capture != .Toolbar && (!down || capture_hit(w) != .Bar) {
@@ -456,22 +545,20 @@ priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
                 if code == 0x110 { picker_click(mut w) }
                 return
             }
-            if w.home && code == 0x110 {
-                if over_bounds(w, rex_button(w)) {
-                    if w.rex { open_picker(mut w) } else { switch_view(mut w) }
-                } else if over_bounds(w, browser_button(w)) {
-                    w.desktop_press = true
-                    w.way.launch = true
-                }
+            if code == 0x110 && rex_thumbnail(w) is .Some(card) && over_bounds(w, card) {
+                w.desktop_press = true
+                launch_rex(mut w)
                 return
             }
             if !inside(w) { return }
             let x = w.px.to_u64() - f.x
             let y = w.py.to_u64() - f.y
-            if y < bar {
+            if !w.fullscreen && y < bar {
                 if code != 0x110 { return }
-                if x + bar >= f.w { toggle_size(mut w) }
-                else if !title_action(mut w) && !w.maximized { w.drag = .Some((x, y)) }
+                if window_hit(w, local_controls(w)) is .Some(action) {
+                    window_click(mut w, action, mods)
+                }
+                else if !title_action(mut w) && !w.maximized && w.tiles.local == 0 { w.drag = .Some((x, y)) }
                 return
             }
             let button: vt.MouseButton = match code {

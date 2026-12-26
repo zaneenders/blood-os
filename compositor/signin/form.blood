@@ -3,7 +3,7 @@
 namespace desktop
 
 @derive(Copy, Eq)
-priv enum Choice { None, Username, Password }
+priv enum Choice { None, Username, Password, Touch, Setup }
 
 priv struct SignIn {
     priv width: u64, priv height: u64, priv scale: u64,
@@ -13,6 +13,8 @@ priv struct SignIn {
     priv length: u64 = 0, priv dots: u64 = 0, priv touched: u64 = 0,
     priv notice: str = "", priv busy: bool = false, priv caps: bool = false,
     priv redraw: bool = true, priv moved: bool = true,
+    priv touch: bool = false, priv setup: bool = false, priv scanning: bool = false,
+    priv progress: str = "",
 }
 
 priv fn sign_in(width: u64, height: u64, local: str) -> SignIn {
@@ -25,6 +27,11 @@ priv fn box(x: u64, y: u64, w: u64, h: u64) -> Bounds { Bounds { x, y, w, h } }
 
 priv fn control(s: SignIn, item: Choice) -> Bounds {
     let m = s.scale
+    if item == .Touch || item == .Setup {
+        let x = if item == .Touch { s.width/2 - 160*m } else { s.width/2 - 12*m }
+        let width = if item == .Touch { 136*m } else { 172*m }
+        return box(x, s.height/2 + 94*m, width, 40*m)
+    }
     let y = if item == .Username { s.height / 2 - 62*m } else { s.height / 2 }
     box(s.width / 2 - 160*m, y, 320*m, 48*m)
 }
@@ -32,7 +39,8 @@ priv fn control(s: SignIn, item: Choice) -> Bounds {
 priv fn hit(s: SignIn) -> Choice {
     let x = s.x.to_u64()
     let y = s.y.to_u64()
-    for item in [Choice.Username, Choice.Password] {
+    for item in [Choice.Username, Choice.Password, Choice.Touch, Choice.Setup] {
+        if (item == .Touch || item == .Setup) && !touch_controls(s) { continue }
         let b = control(s, item)
         if x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h { return item }
     }
@@ -62,6 +70,9 @@ priv fn clear_entry(mut s: SignIn, mut field: [u8]) needs { PrivateInput } {
     s.length = 0
     s.dots = 0
     s.busy = false
+    s.setup = false
+    s.scanning = false
+    s.progress = ""
     s.notice = ""
     s.redraw = true
 }
@@ -105,9 +116,21 @@ priv fn erase_scalar(mut s: SignIn, mut field: [u8]) {
     }
 }
 
+priv fn touch_controls(s: SignIn) -> bool {
+    s.touch && s.focus == .Password && s.user == s.local && !s.setup && !s.busy
+}
+
 priv fn choose(mut s: SignIn, item: Choice, mut field: [u8]) needs { PrivateInput } {
     s.redraw = true
     s.down = .None
+    if item == .Touch || item == .Setup {
+        if !touch_controls(s) { return }
+        clear_entry(mut s, mut field)
+        s.touched = std.perf.now_ns()
+        if item == .Setup { s.setup = true }
+        else { s.busy = true; s.scanning = true; s.progress = "Rest your finger on Touch ID" }
+        return
+    }
     if item == s.focus { return }
     if item == .Username {
         // Erase the password before editing the account it belongs to.
@@ -126,9 +149,14 @@ priv fn form_key(mut s: SignIn, mut field: [u8], code: u32, mods: u8, kind: u8, 
 {
     s.pointer = false
     s.redraw = true
+    s.progress = ""
     let shift = (mods & terminal.MOD_SHIFT) != 0
     if (mods & (terminal.MOD_SUPER | terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 {
         if mods == terminal.MOD_CTRL && (code == 'u' || code == 'U') { clear_entry(mut s, mut field) }
+        if mods == terminal.MOD_CTRL && kind == terminal.KEY_PRESS {
+            if code == 't' || code == 'T' { choose(mut s, .Touch, mut field) }
+            if code == 'e' || code == 'E' { choose(mut s, .Setup, mut field) }
+        }
         return
     }
     if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS {

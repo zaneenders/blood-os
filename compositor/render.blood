@@ -5,8 +5,8 @@ priv struct Canvas {
     priv pixels: Vec<u32>,
     priv sprite: PointerSprite = PointerSprite {},
     priv under: Vec<u32> = [],
-    priv rex_space: u64 = 0,
-    priv rex_damage: Option<Bounds> = .None,
+    priv rex_space: u64 = 0, priv scene_space: u64 = 0,
+    priv content_damage: Option<Bounds> = .None,
     priv last_pointer: Option<Bounds> = .None,
 }
 
@@ -74,17 +74,29 @@ priv fn wallpaper(mut c: Canvas) {
 
 priv fn compose(mut c: Canvas, wall: Canvas, w: Workspace, incremental: bool = false) needs { Display } {
     let previous = std.mem.replace(mut c.rex_space, 0)
-    c.rex_damage = .None
+    let scene = std.mem.replace(mut c.scene_space, 0)
+    c.content_damage = .None
     let covered = if w.way.shown { 2*c.ch*c.width+w.way.pixels.len() == c.pixels.len() }
         else { w.maximized && !w.home && !w.way.dedicated }
     if !covered { c.pixels.items.copy_from_slice(0, wall.pixels.view_of(), 0, wall.pixels.len()) }
     desktop_bar(mut c, w, false)
-    if w.way.shown {
+    if w.way.shown || (tiled_rex_visible(w) && w.way.front != 0) {
         let top = 2*c.ch*c.width
         if top+w.way.pixels.len() == c.pixels.len() {
-            c.pixels.items.copy_from_slice(top, w.way.pixels.view_of(), 0, w.way.pixels.len())
+            let start = 0u64
+            let count = w.way.pixels.len()
+            if incremental && w.native_desktop && w.way.shown && !tiled_rex_visible(w) &&
+                !w.launcher.open && w.capture != .Toolbar && w.switcher.until == 0 {
+                c.scene_space = w.space
+                if scene == w.space && w.way.scene_damage is .Some((a,b)) && a <= b && b*c.width <= count {
+                    start = a*c.width
+                    count = (b-a)*c.width
+                    c.content_damage = .Some(box(0, 2*c.ch+a, c.width, b-a))
+                }
+            }
+            if count > 0 { c.pixels.items.copy_from_slice(top+start, w.way.pixels.view_of(), start, count) }
         }
-        return
+        if !tiled_rex_visible(w) { return }
     }
     if w.way.dedicated {
         let message = "Opening application"
@@ -94,28 +106,16 @@ priv fn compose(mut c: Canvas, wall: Canvas, w: Workspace, incremental: bool = f
     if w.home {
         if w.picker.open { draw_picker(mut c, w); return }
         if w.capture == .Toolbar { return }
-        let ch = c.ch
-        let cw = c.cw
-        let b = rex_button(w)
-        rounded(mut c, b, ch / 2, 0xffff8390, 0xfff35068)
-        label(mut c, b.x+(b.w-16*cw)/2, b.y+ch/2, ">_  Rex    Enter", 0xff190f20, 1)
-        if w.way.enabled {
-            let web = browser_button(w)
-            pill(mut c, web, ch/2, 0xff292039, 0xff8b7895, std.num.max(1u64, cw/8))
-            let text = if w.way.opening { "Opening Ladybird" }
-                else if w.way.front == 0 || w.way.browser { "Ladybird    ⌘B" }
-                else { "Ladybird" }
-            label(mut c, web.x+(web.w-std.text.char_count(text)*cw)/2, web.y+ch/2, text, 0xfffff6f2, 1)
-        }
+        if rex_thumbnail(w) is .Some(card) { draw_rex_thumbnail(mut c, w, card) }
         if w.rex_failed {
-            label(mut c, (c.width - 26 * cw) / 2, b.y - 2 * ch, "Rex unavailable. Try again", 0xffffa4a8, 1)
+            label(mut c, (c.width - 26 * c.cw) / 2, (c.height-c.ch)/2, "Rex unavailable. Try again", 0xffffa4a8, 1)
         }
         return
     }
     let f = w.frame
     let ch = c.ch
     let cw = c.cw
-    if !w.maximized {
+    if !w.maximized && w.tiles.local == 0 {
         let radius = ch * 2
         for y in std.num.max(f.y, radius)..(f.y + f.h + 2 * radius) {
             let py = y - radius
@@ -147,13 +147,14 @@ priv fn compose(mut c: Canvas, wall: Canvas, w: Workspace, incremental: bool = f
     } else if w.maximized { rect(mut c, 0, f.y, c.width, c.height-f.y, 0xff14101f) }
     else { rect(mut c, f.x, f.y, f.w, f.h, 0xff14101f) }
     rect(mut c, f.x, f.y, f.w, 1, 0xff302a3d)
-    if w.client.codex_active() {
-        blood_rex.draw_codex_mark(mut c.pixels.view_of_mut(), c.width, f.x+2*cw, f.y+ch, 2*cw, 0xffddd5ef)
-    } else { label(mut c, f.x + cw, f.y + ch / 2, ">_", 0xffa69cb8, 1) }
-    draw_window_title(mut c, w)
-    let right = f.x + f.w - ch - cw / 2
-    rect(mut c, right, f.y + ch - cw / 2, cw, cw, 0xffd6d6e1)
-    rect(mut c, right + 1, f.y + ch - cw / 2 + 2, cw - 2, cw - 3, 0xff14101f)
+    if !w.fullscreen {
+        let icon = f.x + (if w.maximized { 2u64 } else { 9u64 })*cw
+        if w.client.codex_active() {
+            blood_rex.draw_codex_mark(mut c.pixels.view_of_mut(), c.width, icon, f.y+ch, 2*cw, 0xffddd5ef)
+        } else { label(mut c, icon-cw, f.y + ch / 2, ">_", 0xffa69cb8, 1) }
+        draw_window_title(mut c, w)
+        draw_window_controls(mut c, w, local_controls(w), false)
+    }
     if local {
         let first = 0u64
         let end = height
@@ -165,7 +166,7 @@ priv fn compose(mut c: Canvas, wall: Canvas, w: Workspace, incremental: bool = f
             if previous == w.space && w.way.local_damage is .Some((a,b)) && a <= b && b <= height {
                 first = a
                 end = b
-                c.rex_damage = .Some(box(content.x, content.y+a, width, b-a))
+                c.content_damage = .Some(box(content.x, content.y+a, width, b-a))
             }
         }
         for row in first..end {

@@ -43,6 +43,7 @@ priv fn preview_login(file: str, account: str, scale: u64) -> u8
         return 2
     }
     let s = sign_in(1280 * scale, 800 * scale, account)
+    s.touch = std.sys.Fs.exists("/usr/lib/security/pam_fprintd.so") ?? false
     let .Some(font) = open_font(true) else { fail std.sys.io(.Invalid, "login/assets/Figtree.ttf") }
     defer linuxvt.Typeface.close(move font)
     let wall = screen(s)
@@ -65,7 +66,7 @@ priv fn on_tty1() -> bool needs { AccountSys, std.os.Libc } {
 }
 
 priv fn graphical_login() -> bool
-    needs { Display, ConsoleSys, Login, Pam, TerminalMode, linuxvt.Fonts, PrivateInput, LibInput, SignInInput,
+    needs { std.sys.Process, Display, ConsoleSys, Login, Pam, TerminalMode, linuxvt.Fonts, PrivateInput, LibInput, SignInInput,
         WallClock, std.os.Libc, std.mem.Arena, std.Unsafe, AccountSys, std.sys.ProcSys, std.sys.Fs }
 {
     if AccountSys.option(4, 0, 0, 0, 0) != 0 { // PR_SET_DUMPABLE
@@ -76,7 +77,9 @@ priv fn graphical_login() -> bool
     if !valid_account(local.trim()) { console_log(c"Blood Login: invalid local account configuration"); return false }
     let t = Transaction {}
     defer end_transaction(mut t)
-    let .Some(user) = show_login(local.trim(), mut t) else { return false }
+    let policy = std.sys.Fs.read_text("/etc/pam.d/blood-touch-id") ?? ""
+    let touch = policy.starts_with("#%PAM-1.0\n# Managed by blood-login --graphical --touch-id\n")
+    let .Some(user) = show_login(local.trim(), mut t, touch) else { return false }
     let finished = start_session(mut t, user)
     if !finished { console_log(c"Blood Login: session startup or user program failed") }
     finished || t.session_started
@@ -93,7 +96,7 @@ priv fn fallback() -> u8 needs { std.sys.ProcSys, std.sys.Stdio } {
 
 @export("desktop_greeter_main")
 pub fn greeter_main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, WallClock,
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, WallClock,
         linuxvt.Native, Login, Pam, TerminalMode, PrivateInput, LibInput, SignInInput,
         std.os.Libc, std.mem.Arena, AccountSys, std.sys.ProcSys } {
         provide { linuxvt.Driver } {

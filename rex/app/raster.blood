@@ -13,6 +13,7 @@ priv struct Canvas {
     priv origin_x: u64 = 0, priv origin_y: u64 = 0,
     priv pixels: Vec<u32> = Vec.new<u32>(),
     priv letters: Vec<Letter> = [],
+    priv menu_font: Map<u32, Letter> = Map.new<u32, Letter>(),
     priv png: Vec<u8> = Vec.new<u8>(),
     priv png_gen: u64 = 0,
     priv owner: u64 = 0,

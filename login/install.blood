@@ -8,6 +8,29 @@ priv const ACCOUNT: str = "/etc/blood-login/account"
 priv const PRIVATE: str = "/usr/local/lib/blood-login"
 priv const GREETER: str = "/usr/local/lib/blood-login/greeter"
 priv const LAUNCHER: str = "/usr/local/lib/blood-login/session"
+priv const TOUCH: str = "/etc/pam.d/blood-touch-id"
+
+/// Separate, explicitly enabled authentication method. Account restrictions
+/// and session setup still come from the administrator's login service.
+priv fn touch_policy() -> str {
+    """
+#%PAM-1.0
+# Managed by blood-login --graphical --touch-id
+auth requisite pam_shells.so
+auth requisite pam_nologin.so
+auth requisite pam_faillock.so preauth
+auth [success=ok default=die] pam_fprintd.so max-tries=1 timeout=10
+auth required pam_env.so
+account include login
+session include login
+"""
+}
+
+priv fn disable_touch() -> u8 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    protect(TOUCH, touch_policy())?
+    if std.sys.Fs.exists(TOUCH)? { admin(["/usr/bin/rm", "--", TOUCH])? }
+    0
+}
 
 priv fn unit() -> str {
     let text = "# Managed by blood-login. Preserve the vendor VT and PAM setup.\n[Service]\nExecStart=\n"
@@ -24,7 +47,9 @@ priv fn matches_file(path: str, content: str) -> bool
 priv fn status() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let recovery = std.sys.Fs.exists(RECOVERY)?
     if std.sys.Fs.exists(GRAPHICAL)? {
-        let config = matches_file(GRAPHICAL, graphical_unit())?
+        let config = managed_graphical(std.sys.Fs.read_text(GRAPHICAL)?)
+        let touch = matches_file(TOUCH, touch_policy())?
+        std.sys.Stdio.eprintln("Touch ID policy installed: $touch")
         let ready = std.sys.Fs.exists(LAUNCHER)? && std.sys.Fs.exists(GREETER)? &&
             std.sys.Fs.exists("$PRIVATE/Figtree.ttf")? && std.sys.Fs.exists(ACCOUNT)?
         std.sys.Stdio.eprintln("Graphical tty1 configured: $config\nGreeter files present: $ready\nTTY2 recovery enabled: $recovery")
@@ -72,14 +97,28 @@ priv fn enable_recovery() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } f
 }
 
 /// Inherit the vendor controlling tty, VT reset and hangup behavior.
+/// Skip getty's idle wait for unrelated boot jobs before drawing the form.
 priv fn graphical_unit() -> str {
     """
 # Managed by blood-login --graphical
 [Service]
+Type=simple
 RestartSec=1
 ExecStart=
 ExecStart=/usr/local/lib/blood-login/greeter --tty1
 """
+}
+
+priv fn managed_graphical(content: str) -> bool {
+    let current = graphical_unit()
+    // Earlier installations inherited Type=idle from getty@.service.
+    content == current || content == current.replace("Type=simple\n", "")
+}
+
+priv fn protect_graphical() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(GRAPHICAL)? && !managed_graphical(std.sys.Fs.read_text(GRAPHICAL)?) {
+        fail std.sys.io(.Invalid, "Existing file differs, leaving it untouched: $GRAPHICAL")
+    }
 }
 
 priv fn account_config(user: str) -> str fails { std.Malformed } {
@@ -93,11 +132,18 @@ priv fn account_config(user: str) -> str fails { std.Malformed } {
     "$user\n"
 }
 
-priv fn graphical() -> u8
+priv fn graphical(touch: bool = false) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed }
 {
-    protect(GRAPHICAL, graphical_unit())?
+    protect_graphical()?
+    if touch {
+        protect(TOUCH, touch_policy())?
+        for path in ["/usr/lib/security/pam_fprintd.so", "/usr/lib/security/pam_faillock.so",
+            "/usr/bin/fprintd-list", "/usr/bin/fprintd-enroll", "/usr/bin/stdbuf"] {
+            if !std.sys.Fs.exists(path)? { fail std.sys.io(.NotFound, path) }
+        }
+    }
     let config = account_config(std.sys.Env.var("USER") ?? "")?
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.starts_with("/") { return 2 }
@@ -125,6 +171,10 @@ priv fn graphical() -> u8
     admin(["/usr/bin/install", "-D", "-m", "0755", launcher, LAUNCHER])?
     admin(["/usr/bin/install", "-D", "-m", "0644", "-t", PRIVATE, "login/assets/Figtree.ttf", "login/assets/OFL.txt"])?
     admin(["/usr/bin/install", "-D", "-m", "0755", "bin/blood-greeter", GREETER])?
+    if touch {
+        std.sys.write_text("$base/blood-touch-id", touch_policy())?
+        admin(["/usr/bin/install", "-D", "-m", "0644", "$base/blood-touch-id", TOUCH])?
+    }
     // Activation is last. No getty stop or VT switch during setup.
     admin(["/usr/bin/install", "-D", "-m", "0644", "$base/80-blood-graphical.conf", GRAPHICAL])?
     admin(["/usr/bin/systemctl", "daemon-reload"])?
@@ -136,7 +186,7 @@ priv fn text_login() -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed }
 {
-    protect(GRAPHICAL, graphical_unit())?
+    protect_graphical()?
     if std.sys.Fs.exists(GRAPHICAL)? {
         admin(["/usr/bin/rm", "--", GRAPHICAL])?
         admin(["/usr/bin/systemctl", "daemon-reload"])?

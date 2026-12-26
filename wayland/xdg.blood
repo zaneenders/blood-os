@@ -21,8 +21,13 @@ priv fn unmap_toplevel(mut c: Peer, i: u64) {
     c.surfaces[i].max_w = 0
     c.surfaces[i].max_h = 0
     c.surfaces[i].activated = true
+    c.surfaces[i].tile = 0
     c.surfaces[i].maximized = true
     c.surfaces[i].fullscreen = false
+    c.surfaces[i].minimized = false
+    c.surfaces[i].frame_modes.clear()
+    c.surfaces[i].pending_frame = false
+    c.surfaces[i].decorated = false
     c.surfaces[i].x = 0
     c.surfaces[i].y = 0
     let sid = c.surfaces[i].id
@@ -35,22 +40,31 @@ priv fn configure(mut c: Peer, i: u64) fails { Invalid } {
     let popup = s.kind == .Popup
     if s.kind == .Top {
         if !s.configured {
-            if s.version >= 5 { event(mut c.io, s.role, 3, [8, 2, 3]) }
+            if s.version >= 5 { event(mut c.io, s.role, 3, [12, 2, 3, 4]) }
             if s.version >= 4 { event(mut c.io, s.role, 2, [c.width, c.height]) }
         }
         let states = Vec.new<u32>()
         if s.fullscreen { states.push(2) } else if s.maximized { states.push(1) }
+        if s.tile != 0 && s.version >= 2 && !s.fullscreen {
+            states.push(if s.tile < 0 { 5 } else { 6 })
+            states.push(7)
+            states.push(8)
+        }
         if s.activated { states.push(4) } else if s.version >= 6 { states.push(9) }
         if s.version >= 7 && (s.fullscreen || s.maximized) {
             // The work area constrains all four edges of a filled window.
             for edge in 10..14u32 { states.push(edge) }
         }
         let b = std.bytes.Bytes.new()
-        if s.fullscreen || s.maximized { put_words(mut b, [c.width, c.height]) }
+        if s.tile != 0 && !s.fullscreen {
+            put_words(mut b, [if s.tile < 0 { s.split } else { c.width-s.split }, c.height])
+        }
+        else if s.fullscreen || s.maximized { put_words(mut b, [c.width, c.height]) }
         else { put_words(mut b, [0, 0]) }
         b.push_u32_le(states.len().to_u32()*4)
         put_words(mut b, states.view_of())
         packet(mut c.io, s.role, 0, b)
+        if s.decoration != 0 { event(mut c.io, s.decoration, 0, [if s.server_frame { 2 } else { 1 }]) }
     } else if popup {
         let r = s.desired
         event(mut c.io, s.role, 0, [bits(r.x), bits(r.y), bits(r.w), bits(r.h)])
@@ -61,6 +75,10 @@ priv fn configure(mut c: Peer, i: u64) fails { Invalid } {
     if popup { c.surfaces[i].popup_serial = token }
     c.surfaces[i].configured = true
     c.surfaces[i].configures.push(token)
+    if !popup {
+        let frame = c.surfaces[i].decoration != 0 && c.surfaces[i].server_frame
+        c.surfaces[i].frame_modes.push(frame)
+    }
 }
 
 priv fn shell_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
@@ -130,6 +148,11 @@ priv fn xdg_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { 
             if !tokens.contains(token) { fail protocol_error(req.id, 4, "unknown configure serial") }
             for j in 0..tokens.len() {
                 if tokens[j] == token {
+                    if c.surfaces[i].kind == .Top {
+                        let modes = c.surfaces[i].frame_modes
+                        c.surfaces[i].pending_frame = modes[j] && c.surfaces[i].decoration != 0
+                        c.surfaces[i].frame_modes = modes.slice(j+1, modes.len())
+                    }
                     c.surfaces[i].configures = tokens.slice(j+1, tokens.len())
                     break
                 }
@@ -192,11 +215,16 @@ priv fn top_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { 
         9 | 10 | 11 | 12 => {
             exact(data, if req.op == 11 { 1 } else { 0 })?
             if req.op == 11 && word(data, 0)? != 0 { let _ = object(c, word(data, 0)?, .Output)? }
-            if req.op <= 10 { c.surfaces[i].maximized = req.op == 9 }
+            if req.op <= 10 { c.surfaces[i].tile = 0; c.surfaces[i].maximized = req.op == 9 }
             else { c.surfaces[i].fullscreen = req.op == 11 }
+            c.dirty = true
             if c.surfaces[i].configured { configure(mut c, i)? }
         },
-        13 => exact(data, 0)?,
+        13 => {
+            exact(data, 0)?
+            c.surfaces[i].minimized = true
+            c.dirty = true
+        },
         _ => fail bad("invalid toplevel request"),
     }
 }

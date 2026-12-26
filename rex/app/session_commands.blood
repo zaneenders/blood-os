@@ -8,9 +8,33 @@ priv fn close_session_command(w: Workspace) -> RexCommand {
 
 priv fn group_command(group: str) -> RexCommand {
     if group.is_empty() {
-        return RexCommand { title: "New Session Group", id: "group.new", prompt: "Group name (creates a Main session)" }
+        return RexCommand { title: "New Session Group", id: "group.new" }
     }
     RexCommand { title: "New session in $group", id: "group.add", prompt: "Session name", detail: group.clone() }
+}
+
+priv fn new_session_group(mut w: Workspace) -> bool {
+    if w.sidebar.target is .Some(_) || !search_directory(mut w, false) { return false }
+    new_sidebar_session(mut w, true, true)
+    true
+}
+
+// Rex picks a unique session label, but an existing group may already use
+// that label as a prefix.
+priv fn group_main_label(base: str, sessions: std.json.Value) -> str {
+    let used = Set.new<str>()
+    for session in local_sessions(sessions) {
+        if (try session.label.find(" / ")) is .Ok(at) {
+            let _ = used.insert(session.label[0..at].clone())
+        }
+    }
+    let name = base.clone()
+    let n = 2u64
+    while used.contains(name) {
+        name = "$base-$n"
+        n += 1
+    }
+    "$name / Main"
 }
 
 priv fn session_tools(mut items: Vec<RexCommand>, w: Workspace) {

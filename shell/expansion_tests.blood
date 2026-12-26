@@ -1,0 +1,80 @@
+namespace blood_shell
+
+test "command separators respect quoted text, escapes, redirects, comments and nested substitutions" {
+    let list = command_list(r#"one 'a; b' && two "\$0 |" || three\&four; echo "$(echo "$(echo ';')")" 2>&1 & last # && ignore"#)?
+    assert list.len() == 5
+    assert list[0].text.trim() == "one 'a; b'"
+    assert list[1].when == "&&" && list[2].when == "||"
+    assert list[2].text.trim() == "three\\&four"
+    assert list[3].when.is_empty() && list[3].background
+    assert list[3].substitutions == [r#"echo "$(echo ';')""#]
+    assert !list[4].background && list[4].text.trim() == "last"
+    let multiline = command_list("one &&\n # comment\ntwo # tail\necho 'three\nfour'")?
+    assert multiline.len() == 3 && multiline[1].when == "&&"
+    assert parse(multiline[2].text, std.sys.EnvMap.empty(), 0)?[0].args == ["echo", "three\nfour"]
+    for source in ["one &&", "one || # ignored", "; one", "one && ; two", "echo $$(x", "one; bad |"] {
+        assert (try command_list(source)).is_err()
+    }
+}
+
+test "temporary environment and stderr redirects are scoped to each pipeline stage" {
+    let env = std.sys.EnvMap.from([("X", "outer")])?
+    let stages = parse("X='inner value' Y=ok env 2>>errors | cat 2>&1 >out", env, 0)?
+    assert stages.len() == 2
+    assert stages[0].args == ["env"] && stages[0].stderr == .Some("errors") && stages[0].append_stderr
+    let local = stages[0].env ?? std.sys.EnvMap.empty()
+    assert local.get("X") == .Some("inner value") && local.get("Y") == .Some("ok")
+    assert stages[1].env.is_none() && stages[1].merge_stderr && stages[1].merge_before_output
+    assert env.get("X") == .Some("outer") && env.get("Y").is_none()
+    assert !parse("echo 2 >out 2>&1", env, 0)?[0].merge_before_output
+    assert parse("echo 2>out", env, 0)?[0].args == ["echo"]
+    assert parse("echo abc2>out", env, 0)?[0].args == ["echo", "abc2"]
+    for bad in ["echo 2>", "echo 2>&12", "echo 2>&1 2>err", "echo 2>&1 2>&1", "X=y"] {
+        assert (try parse(bad, env, 0)).is_err()
+    }
+}
+
+test "wildcards respect quoted literals, Unicode, path boundaries and hidden names" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-glob")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/sub")?
+        for name in ["a", "b", "ø", ".hidden", "long"] { std.sys.write_text("$dir/sub/$name.txt", "")? }
+        let env = std.sys.EnvMap.from([("DIR", dir.clone()), ("PAT", "*")])?
+        let stages = expand_pipeline(r#"echo "$DIR"/s*/?.txt "$DIR"/sub/[a-b].txt 'x*' \* $PAT"#, env, 0)?
+        assert stages[0].args == ["echo", "$dir/sub/a.txt", "$dir/sub/b.txt", "$dir/sub/ø.txt",
+            "$dir/sub/a.txt", "$dir/sub/b.txt", "x*", "*", "*"]
+        assert expand_pipeline("echo $dir/sub/.*", env, 0)?[0].args == ["echo", "$dir/sub/.hidden.txt"]
+        assert expand_pipeline("echo $dir/*.none", env, 0)?[0].args == ["echo", "$dir/*.none"]
+        assert (try expand_pipeline("cat < $dir/sub/*", env, 0)).is_err()
+    }
+}
+
+test "command lists short circuit and command output cannot inject operators" {
+    provide { std.sys.SystemProcess } {
+        let out = batch(r#"false && echo skip || echo $?; true || echo skip && echo yes
+export X='a | b; echo unsafe'
+printf '<%s>\n' $(echo "$X") "$(echo "$(echo nested)")"
+X=local printenv X; printenv X
+"#)?
+        assert out.status is .Code { code: 0 }
+        assert out.stdout == "1\nyes\n<a | b; echo unsafe>\n<nested>\nlocal\na | b; echo unsafe\n"
+        assert out.stderr.is_empty()
+    }
+}
+
+test "descriptor redirects preserve ordering and append stderr" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-redirect")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let out = batch("cd '$dir'\n/bsh-missing-a 2>err\n/bsh-missing-b 2>>err\n/bsh-missing-c >merged 2>&1\n/bsh-missing-d 2>&1 >empty\n")?
+        assert out.status is .Code { code: 127 } && out.stderr.is_empty()
+        assert out.stdout.contains("/bsh-missing-d")
+        let log = std.sys.Fs.read_text("$dir/err")?
+        assert log.contains("/bsh-missing-a") && log.contains("/bsh-missing-b")
+        assert std.sys.Fs.read_text("$dir/merged")?.contains("/bsh-missing-c")
+        assert std.sys.Fs.read_text("$dir/empty")?.is_empty()
+    }
+}

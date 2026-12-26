@@ -3,6 +3,12 @@
 set -eu
 state="$HOME/.local/state/blood-os/tailnet"
 run="$XDG_RUNTIME_DIR/blood-rex"
+if [[ -e /run/blood-rex-host-$UID || -e /etc/blood-rex-host-$UID ]]; then
+    if [[ -e /etc/blood-rex-https-only-$UID || -e $HOME/.local/state/blood-os/rex-https/https-only ]]; then
+        exec bash ./host-rex.sh
+    fi
+    exec bash ./host-rex.sh --bootstrap-http
+fi
 if [[ ${1:-} != inside ]]; then
     [[ $(stat -c '%u:%a:%s' "$state/identity") == "$UID:600:96" ]] || exit 2
     exec 9<"$state/identity"
@@ -41,6 +47,6 @@ for ((i=0; i<900; i++)); do
     sleep .1
 done
 [[ -s $run/owners ]]
-setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all node ./rex.cjs "$run" "$state" &
+setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all bash ./serve-rex.sh --bootstrap-http &
 wait -n
 exit 1

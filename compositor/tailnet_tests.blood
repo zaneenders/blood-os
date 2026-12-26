@@ -37,3 +37,25 @@ test "tailnet status fails closed on absent or malformed output and stock route 
     control_select(mut w)
     assert w.status.radios.pending is .Some(req) && req.op == .TailStart
 }
+
+test "tailnet remote access verifies the local name and requires explicit consent" {
+    let w = sample()
+    show_controls(mut w, .Tailnet, true)
+    let raw = "local\t100.64.0.1\there.zone.ts.net\nonline\t100.64.0.2\tpeer.zone.ts.net\n"
+    update_radio(mut w, .TailStatus, "${raw}remote\toff\t8443\t-\n", true, 0)
+    w.launcher.selected = 2
+    control_select(mut w)
+    assert w.launcher.confirm == .RemoteOn && w.launcher.subject == "here.zone.ts.net"
+    assert w.launcher.items[0].action == .Cancel
+    assert w.launcher.items[3].name.contains("publicly")
+    w.launcher.selected = 4
+    control_select(mut w)
+    assert w.status.radios.pending is .Some(req) && req.op == .RemoteOn && req.id == "here.zone.ts.net"
+    assert radio_args(.RemoteOff, "", false) == ["blood-tailnet","remote","disable"]
+    let live = tail_items(tail_status("${raw}remote\tready\t443\t2030-05-01\n"))
+    assert live[2].name == "https://here.zone.ts.net" && live[3].detail == "2030-05-01"
+    assert live[4].action == .Radio(.RemoteOff)
+    let fallback = tail_items(tail_status("${raw}remote\twarning\t8443\t2030-05-01\n"))
+    assert fallback[2].name == "https://here.zone.ts.net:8443"
+    assert tail_status("${raw}remote\tready\t80\t-\n").op == .Idle
+}

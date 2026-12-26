@@ -1,0 +1,120 @@
+namespace blood_shell
+
+test "Tab accepts visible ghost text while Right only moves the caret" {
+    let history: Vec<str> = ["git status", "git switch main"]
+    let e = Editor { color: true, at: history.len(), prompt: bsh_tools.prompt("~", "", "", 0, 0) }
+    paste(mut e, history, "git s")
+    assert frame(mut e, history, 60).contains("\x1b[90mwitch main")
+    assert e.line.text() == "git s"
+    let right = tui.KeyEvent { code: terminal.KEY_RIGHT }
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let _ = edit(mut e, history, right)
+    assert e.line.text() == "git s"
+    let _ = edit(mut e, history, tui.KeyEvent { code: terminal.KEY_LEFT })
+    let _ = frame(mut e, history, 60)
+    assert edit(mut e, history, tab) is .Complete
+    let _ = edit(mut e, history, right)
+    assert e.line.text() == "git s"
+    let _ = frame(mut e, history, 60)
+    assert edit(mut e, history, tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }) is .Complete
+    let _ = frame(mut e, history, 60)
+    assert edit(mut e, history, tab) is .Continue
+    assert e.line.text() == "git switch main"
+    e.line.set_text("git s")
+    let _ = frame(mut e, history, 4)
+    assert edit(mut e, history, tab) is .Complete
+    e.color = false
+    let _ = frame(mut e, history, 60)
+    assert edit(mut e, history, tab) is .Complete
+    assert e.line.text() == "git s"
+}
+
+test "fuzzy search moves in both directions and palette inserts without executing" {
+    let history: Vec<str> = ["git status", "ls", "git stash"]
+    let e = Editor { at: history.len() }
+    let _ = edit(mut e, history, tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+    paste(mut e, history, "gsta")
+    assert e.found == .Some(2u64)
+    let _ = edit(mut e, history, tui.KeyEvent { code: terminal.KEY_UP })
+    assert e.found == .Some(0u64)
+    let _ = edit(mut e, history, tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert e.found == .Some(2u64)
+    assert edit(mut e, history, tui.KeyEvent { code: terminal.KEY_TAB }) is .Continue
+    assert !e.searching && e.line.text() == "git stash"
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let sh = Shell { env: std.sys.EnvMap.from([("PATH", "/no-such-path")])?, visits: ["/tmp/a b"] }
+        open_palette(mut e, sh)
+        paste(mut e, history, "tmp")
+        assert edit(mut e, history, tui.KeyEvent { code: terminal.KEY_ENTER }) is .Continue
+        assert e.line.text() == "cd /tmp/a\\ b"
+        assert !e.searching
+        e.line.set_text("not-real")
+        assert !missing_command(e, sh.env)
+        e.color = true
+        assert missing_command(e, sh.env)
+        e.aliases = ["not-real"]
+        assert !missing_command(e, sh.env)
+    }
+}
+
+test "multiline rows follow the caret and clear before returning to a single line" {
+    let e = Editor { at: 0 }
+    e.prompt = bsh_tools.prompt("~", "", "", 0, 0)
+    let layout = Layout {}
+    paste(mut e, [], "echo")
+    let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT })
+    assert e.line.line_count() == 2
+    let first = render_input(mut layout, mut e, [], 30, 3)
+    assert first.starts_with("\r~ 🩸 echo") && first.contains("› ")
+    paste(mut e, [], "hello")
+    let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_UP })
+    assert render_input(mut layout, mut e, [], 30, 3).contains("› hello")
+    assert layout.below == 1 && layout.above == 0
+    e.line.clear()
+    assert render_input(mut layout, mut e, [], 30, 3).contains("\x1b[2K")
+    assert layout.below == 0
+}
+
+test "aliases expand at command boundaries and unalias takes effect immediately" {
+    provide { std.sys.SystemProcess } {
+        let out = batch("alias greet='echo hello'; greet world | cat\nunalias greet\nalias\n")?
+        assert out.stdout == "hello world\n" && out.stderr.is_empty()
+    }
+}
+
+test "leading assignments preserve alias position only before the command" {
+    provide { std.sys.SystemProcess } {
+        let out = batch("alias show='printenv SAMPLE'\nA=1 SAMPLE='two words' show | cat\necho show\necho hi | SAMPLE=second show\n")?
+        assert out.stdout == "two words\nshow\nsecond\n" && out.stderr.is_empty()
+    }
+}
+
+test "Blood state saves values without repeating initializers, and retains functions" {
+    provide { std.sys.SystemProcess } {
+        let out = batch(": let x = 7i64; say(x)\n: fn inc(n: i64) -> i64 { n+1 }\n: x = inc(x)\n= x\n:reset\n: let x = 9i64\n= x\n")?
+        assert out.stdout == "7\n8\n9\n" && out.stderr.is_empty()
+    }
+}
+
+test "interactive Blood config enables aliases and prompt preferences" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-config")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/bsh")?
+        std.sys.write_text("$dir/bsh/config.blood", r#"namespace config
+pub fn main() {
+    provide { std.sys.Host } {
+        let _ = try std.sys.Stdio.write_out("export BSH_ACCENT=cyan\nalias greet='echo configured'\n")
+    }
+}"#)?
+        let path = std.sys.Fs.resolve("./bin/bsh")?
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp",
+            env: .Overlay([("XDG_CONFIG_HOME", dir.clone()), ("BSH_CONFIG", "on"), ("BSH_HISTORY", "off"),
+                ("BSH_HOST", "off"), ("TERM", "xterm-256color"), ("NO_COLOR", "")]) })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[1;38;2;137;229;255m/tmp\x1b[0m 🩸 ")?
+        child.write_all("greet\r")?
+        observe(mut child, "configured\r\n\x1b[?2004h")?
+    }
+}

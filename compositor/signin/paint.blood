@@ -46,15 +46,30 @@ priv fn paint(mut frame: Canvas, wall: Canvas, mut f: linuxvt.Typeface, s: SignI
     let content = box(b.x + 18*m, b.y, b.w - 36*m, b.h)
     let count = std.num.min(25u64, s.dots)
     if count == 0 {
-        type_line(mut frame, mut f, content, "Password", 16*m, 450, QUIET, false)
+        let prompt = if s.setup { "Password to set up Touch ID" } else { "Password" }
+        type_line(mut frame, mut f, content, prompt, 16*m, 450, QUIET, false)
     }
     for i in 0..count {
         rounded(mut frame, box(content.x + i*11*m, b.y + 20*m, 8*m, 8*m), 4*m, INK, INK)
     }
     if !editing && !s.busy { rect(mut frame, content.x + count*11*m - m, b.y + 15*m, m, 18*m, ACCENT) }
-    if !s.notice.is_empty() || s.caps {
+    if !s.progress.is_empty() {
+        type_line(mut frame, mut f, box(b.x, b.y + 59*m, b.w, 26*m), s.progress, 15*m, 550, ACCENT, true)
+    } else if !s.notice.is_empty() || s.caps {
         let msg = if !s.notice.is_empty() { s.notice.clone() } else { "Caps Lock is on" }
         type_line(mut frame, mut f, box(b.x, b.y + 59*m, b.w, 26*m), msg, 14*m, 550,
             if s.notice.is_empty() { INK } else { 0xffffb7c6 }, true)
+    }
+    if touch_controls(s) {
+        for item in [Choice.Touch, Choice.Setup] {
+            let button = control(s, item)
+            let hover = s.pointer && hit(s) == item
+            pill(mut frame, button, 12*m, if hover { 0xff41335b } else { 0xff241c35 }, if hover { ACCENT } else { 0xff675682 }, m)
+            let title = if item == .Touch { "Touch ID   Ctrl+T" } else { "Set up Touch ID   Ctrl+E" }
+            type_line(mut frame, mut f, button, title, 13*m, 570, if hover { INK } else { ACCENT }, true)
+        }
+    } else if s.setup {
+        let hint = if s.busy { "Lift and touch again   ·   Esc to cancel" } else { "Enter to add a fingerprint   ·   Esc to cancel" }
+        type_line(mut frame, mut f, box(b.x, b.y + 94*m, b.w, 40*m), hint, 14*m, 500, QUIET, true)
     }
 }

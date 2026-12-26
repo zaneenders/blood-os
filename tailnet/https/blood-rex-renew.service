@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew the approved Blood Rex TLS certificate
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=15min
+ExecStart=%h/.local/lib/blood-rex/https/renew.sh

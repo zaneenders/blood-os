@@ -1,0 +1,78 @@
+namespace wayland
+
+@derive(Copy, Eq)
+pub enum WindowAction { Minimize, ToggleSize, Fullscreen, Close, Quit }
+
+priv fn decoration_request(mut c: Peer, req: Request, obj: Object, data: [u8]) fails { Invalid } {
+    if obj.kind == .DecorationManager {
+        if req.op != 1 { fail bad("invalid decoration manager request") }
+        exact(data, 2)?
+        let id = word(data, 0)?
+        let top = object(c, word(data, 1)?, .Top)?
+        let i = index_of(c, top.surface)?
+        let s = c.surfaces[i]
+        if s.decoration != 0 { fail protocol_error(s.decoration, 1, "duplicate decoration") }
+        if s.front.w != 0 || (s.pending ?? 0) != 0 { fail protocol_error(req.id, 0, "decoration after buffer") }
+        create(mut c, id, Object { kind: .Decoration, surface: top.surface })?
+        c.surfaces[i].decoration = id
+        c.surfaces[i].server_frame = true
+        if c.surfaces[i].configured { configure(mut c, i)? }
+        return
+    }
+    let i = index_of(c, obj.surface)?
+    let mode = 2u32
+    if req.op == 1 {
+        exact(data, 1)?
+        mode = word(data, 0)?
+        if mode != 1 && mode != 2 { fail protocol_error(req.id, 3, "invalid decoration mode") }
+    } else if req.op == 2 { exact(data, 0)? }
+    else { fail bad("invalid decoration request") }
+    c.surfaces[i].server_frame = mode == 2
+    if c.surfaces[i].configured { configure(mut c, i)? }
+}
+
+pub fn Server.window_frame(s: Server) -> (bool, bool) {
+    if s.active != 0 {
+        for c in s.peers {
+            for win in c.surfaces {
+                if win.order == s.active { return (win.decorated, win.fullscreen) }
+            }
+        }
+    }
+    (false, false)
+}
+
+// Scope quit to the focused connection. Clients can prompt or veto.
+priv fn request_quit(mut c: Peer) {
+    for j in 0..c.surfaces.len() {
+        let role = c.surfaces[j].role
+        if c.surfaces[j].kind == .Top && role != 0 && c.surfaces[j].order != 0 { event(mut c.io, role, 1, []) }
+    }
+}
+
+// A queued click belongs to the window the user saw, even if a new client
+// maps a window before the next input batch is dispatched.
+pub fn Server.window_action(mut s: Server, target: u64, action: WindowAction) {
+    if target == 0 || target != s.active || s.local_active() { return }
+    if action == .Close { s.request_close(); return }
+    for c in mut s.peers {
+        for i in 0..c.surfaces.len() {
+            if c.surfaces[i].order != target { continue }
+            if action == .Quit { request_quit(mut c); return }
+            if action == .Minimize { c.surfaces[i].minimized = true; break }
+            let win = c.surfaces[i]
+            if action == .ToggleSize && !win.fullscreen && !win.maximized &&
+                ((win.max_w > 0 && win.max_w < c.width.to_i64()) ||
+                 (win.max_h > 0 && win.max_h < c.height.to_i64())) { return }
+            if action == .Fullscreen { c.surfaces[i].fullscreen = !win.fullscreen }
+            else {
+                c.surfaces[i].maximized = !(win.maximized || win.fullscreen)
+                c.surfaces[i].tile = 0
+                c.surfaces[i].fullscreen = false
+            }
+            try { configure(mut c, i)? } catch { Invalid { .. } => c.io.overflow = true, }
+            break
+        }
+    }
+    select_front(mut s)
+}

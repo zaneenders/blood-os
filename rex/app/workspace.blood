@@ -10,6 +10,8 @@ priv struct View {
     priv follow_size: bool = false,
     priv block_label: str = "",
     priv program: str = "",
+    priv chip_program: str = "",
+    priv chip_due: u64 = 0,
     priv exit_code: Option<i64> = .None,
     priv activity: Activity = .None,
     priv caption: Caption = Caption {},
@@ -35,6 +37,7 @@ priv struct Workspace {
     priv browser: Vec<str> = [],
     priv views: Vec<View> = Vec.new<View>(),
     priv rex: bool = false,
+    priv welcome: bool = false,
     priv layout: RexLayout = RexLayout {},
     priv panes: PaneState = PaneState {},
     priv actions: RexActions = RexActions {},
@@ -42,6 +45,7 @@ priv struct Workspace {
     priv remote: RemoteState = RemoteState {},
     priv session_label: str = "",
     priv session_id: str = "",
+    priv previous_terminal: ContextTarget = ContextTarget {},
     priv sidebar: Sidebar = Sidebar {},
     priv active: u64 = 0,
     priv last_slot: u64 = 1,
@@ -124,7 +128,10 @@ priv fn window_label(w: Workspace, slot: u64) -> str {
     if slot == 0 || slot > w.layout.windows.len() { return "" }
     // Rex generates this placeholder even when no client has named the
     // window. In that case use the focused pane's title.
-    let window = w.layout.windows[slot - 1]
+    explicit_window_label(w.layout.windows[slot-1])
+}
+
+priv fn explicit_window_label(window: RexWindow) -> str {
     if window.id.starts_with("window:") {
         let suffix = session_suffix(window.id)
         if window.label == "Window $suffix" { return "" }
@@ -248,6 +255,7 @@ priv fn focus_view(mut w: Workspace, index: u64) {
     if slot > 0 && slot <= w.layout.windows.len() {
         w.layout.windows[slot - 1].focused = w.views[index].block_id.clone()
         w.layout.active = w.layout.windows[slot - 1].id.clone()
+        let _ = w.sidebar.marked.remove(w.layout.active)
         w.layout.focused = w.views[index].block_id.clone()
     }
     w.status_dirty = true

@@ -1,0 +1,176 @@
+namespace blood_rex
+
+test "session disclosure keeps the header fixed and clicks follow the sliding rows" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "b"
+    c.state.views[0].block_id = "second"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.active_block = "second"
+    c.state.sidebar.programs.insert("a", [
+        ProgramRow { block: "first", caption: Caption { title: "bash ~" }, activity: .Idle }])
+    c.state.sidebar.programs.insert("b", [
+        ProgramRow { block: "second", caption: Caption { title: "Neovim", neovim: true }, activity: .Idle }])
+    let sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"A"},{"session_id":"b","label":"B"}]"#)?
+    refresh_sessions(mut c.state.sidebar, "b", .Some(sessions), 1)
+    provide { TestGlyphs } {
+        c.mouse(terminal.MOUSE_MOVE, 0, 1040, 45, 0)
+        assert c.render(1)
+        let ink = c.frame_pixels()[103*1200+988]
+        assert ink != RAIL_BG
+        for fold in [true, false] {
+            let now = if fold { 1_000_000_000u64 } else { 2_000_000_000u64 }
+            c.mouse(terminal.MOUSE_PRESS, 0, 1040, 45, 0)
+            c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 45, 0)
+            assert c.render(now)
+            assert c.state.sidebar.entries[1].folded == fold
+            let start = if fold { 96u64 } else { 57u64 }
+            assert c.state.sidebar.motion.position == start
+            assert c.frame_pixels()[(start+7)*1200+988] == ink
+            if fold { assert sidebar_hit(c.state, 117, 3, false, 15).is_none() }
+            assert c.render(now+64_000_000)
+            let y = c.state.sidebar.motion.position
+            assert y > 57 && y < 96
+            assert c.frame_pixels()[(y+7)*1200+988] == ink
+            assert sidebar_hit(c.state, 104, y/20, false, y%20) == .Some(2)
+            assert program_part(c.state, .Some(2), 104, y/20, y%20) == .Header
+            assert c.render(now+SIDEBAR_TICKS*16_000_000)
+            assert c.state.sidebar.motion.pixels.is_empty()
+            assert c.frame_pixels()[(if fold { 64u64 } else { 103u64 })*1200+988] == ink
+            assert c.session() == "b" && !selecting_session(c.state.sidebar)
+        }
+        c.mouse(terminal.MOUSE_PRESS, 0, 1040, 45, 0)
+        assert c.render(3_000_000_000)
+        c.resize(100, 28)
+        assert c.render(3_016_000_000) && c.state.sidebar.motion.pixels.is_empty()
+    }
+}
+
+test "folding a scrolled session brings Local back without snapping the header or its click target" {
+    let c = Client.new(120, 18, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "a"
+    c.state.sidebar = local_sidebar(true)
+    let tabs = Vec.new<ProgramRow>()
+    for i in 0..12u64 {
+        tabs.push(ProgramRow { window: "w$i", block: "b$i", caption: Caption { title: "bash ~" }, activity: .Idle })
+    }
+    c.state.sidebar.programs.insert("a", move tabs)
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Build"}]"#)?
+    build_directory(mut c.state.sidebar, "a")
+    c.state.sidebar.first = 1
+    c.state.sidebar.scrolled = true
+    provide { TestGlyphs } {
+        c.mouse(terminal.MOUSE_MOVE, 0, 1040, 17, 0)
+        assert c.render(1)
+        let ink = c.frame_pixels()[7*1200+988]
+        assert ink != RAIL_BG && sidebar_first(c.state) == 1
+        c.mouse(terminal.MOUSE_PRESS, 0, 1040, 17, 0)
+        c.mouse(terminal.MOUSE_RELEASE, 0, 1040, 17, 0)
+        let now = 1_000_000_000u64
+        assert c.render(now)
+        assert sidebar_first(c.state) == 0 && c.state.sidebar.motion.scroll == 28
+        for delay in [0u64, 64_000_000, SIDEBAR_TICKS*16_000_000] {
+            if delay != 0 { assert c.render(now+delay) }
+            let top = 28-c.state.sidebar.motion.scroll
+            if delay == 64_000_000 { assert top > 0 && top < 28 }
+            let y = top+7
+            assert c.frame_pixels()[y*1200+988] == ink
+            assert sidebar_hit(c.state, 104, y/20, true, y%20) == .Some(1)
+        }
+        assert c.state.sidebar.entries[1].folded && c.state.sidebar.motion.pixels.is_empty()
+        assert sidebar_hit(c.state, 104, 0, true, 7) == .Some(0)
+    }
+}
+
+test "continuous scrolling clips through a session and keeps the footer and visible targets aligned" {
+    let c = Client.new(120, 18, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "a"
+    c.state.sidebar = local_sidebar(true)
+    let tabs = Vec.new<ProgramRow>()
+    for i in 0..12u64 {
+        tabs.push(ProgramRow { window: "w$i", block: "b$i", caption: Caption { title: "bash ~" }, activity: .Idle })
+    }
+    c.state.sidebar.programs.insert("a", move tabs)
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Build"}]"#)?
+    build_directory(mut c.state.sidebar, "a")
+    provide { TestGlyphs } {
+        assert c.render(1) && c.sidebar_scroll_step() == 34
+        let original = c.state.graphics.canvas.pixels.clone()
+        let now = 1_000_000_000u64
+        let offset = 0u64
+        // Scroll through Local, the heading, the first tab, and the end.
+        for pixels in [1u64, 26, 1, 6, 27, 1, 15, 19, 34, 600] {
+            c.mouse(terminal.MOUSE_SCROLL_DOWN, 0, 1040, 240, 0, pixels)
+            now += 20_000_000
+            assert c.render(now)
+            offset = std.num.min(150u64, offset+pixels)
+            let (top, height) = rail_extent(c.state.sidebar, rail_layout(c.state), sidebar_first(c.state))
+            assert top == offset && height == 470
+            for y in 0..320u64 {
+                let pos = top+y
+                let want = if pos < 28 { 0u64 } else if pos < 62 { 1u64 } else { 1+(pos-62)/34 }
+                let hit = sidebar_hit(c.state, 104, y/20, true, y%20)
+                assert hit == .Some(want)
+                let part = program_part(c.state, hit, 104, y/20, y%20)
+                assert part == (if pos < 62 { ProgramPart.Header } else { ProgramPart.Program })
+                if pos < 320 {
+                    for x in [988u64, 1000, 1030] {
+                        assert c.frame_pixels()[y*1200+x] == original[pos*1200+x]
+                    }
+                }
+            }
+            assert sidebar_hit(c.state, 104, 16, true, 0).is_none()
+            assert rail_action(c.state, 100, 16) == .Search
+        }
+        c.mouse(terminal.MOUSE_SCROLL_UP, 0, 1040, 240, 0, 600)
+        assert c.render(now+20_000_000)
+        assert c.state.sidebar.inset == 0 && sidebar_first(c.state) == 0
+        assert c.take_input().is_empty()
+    }
+}
+
+test "only a real tab insertion or removal animates, and the hit target follows it" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "a"
+    c.state.sidebar = local_sidebar(true)
+    let one = ProgramRow { window: "w1", block: "first", caption: Caption { title: "One" }, activity: .Idle }
+    let two = ProgramRow { window: "w2", block: "second", caption: Caption { title: "Two" }, activity: .Idle }
+    let three = ProgramRow { window: "w3", block: "third", caption: Caption { title: "Three" }, activity: .Idle }
+    c.state.sidebar.programs.insert("a", [one.clone(), three.clone()])
+    c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"Build"}]"#)?
+    build_directory(mut c.state.sidebar, "a")
+    provide { TestGlyphs } {
+        assert c.render(1)
+        tab_change(mut c.state, "a", [three.clone(), one.clone()])
+        tab_change(mut c.state, "a", [one.clone(), one.clone(), three.clone()])
+        assert c.state.sidebar.motion.pixels.is_empty()
+        for adding in [true, false] {
+            let tabs: Vec<ProgramRow> = if adding { [one.clone(), two.clone(), three.clone()] } else { [one.clone(), three.clone()] }
+            tab_change(mut c.state, "a", tabs)
+            c.state.sidebar.programs.insert("a", move tabs)
+            build_directory(mut c.state.sidebar, "a")
+            c.state.status_dirty = true
+            let now = if adding { 1_000_000_000u64 } else { 2_000_000_000u64 }
+            assert c.render(now) && c.state.sidebar.motion.tab
+            assert c.render(now+64_000_000)
+            let y = c.state.sidebar.motion.position
+            assert y > 96 && y < 130
+            let hit = sidebar_hit(c.state, 104, y/20, false, y%20) ?? 0
+            assert c.state.sidebar.entries[hit].block == "third"
+            assert c.render(now+SIDEBAR_TICKS*16_000_000) && c.state.sidebar.motion.pixels.is_empty()
+        }
+    }
+}
+
+test "Neovim captions use the process identity and keep user titles" {
+    let info = std.json.Value.parse(r#"{"foreground":{"name":"nvim","cwd":"/home/dev/src"},"home":"/home/dev"}"#)?
+    let title = std.json.Value.parse(r#"{"owner":{"name":"nvim"},"title":"main.blood"}"#)?
+    let other = std.json.Value.parse(r#"{"owner":{"name":"bash"},"title":"Neovim"}"#)?
+    assert process_caption(info) == Caption { title: "Neovim ~/src", neovim: true }
+    assert terminal_caption(title, false) == Caption { title: "main.blood", neovim: true }
+    assert !terminal_caption(other, false).neovim
+    assert program_path("Neovim ~/src") && program_path("bsh /tmp") && !program_path("bash helper")
+}

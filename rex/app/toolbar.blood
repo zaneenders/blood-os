@@ -3,6 +3,10 @@ namespace blood_rex
 @derive(Copy, Eq)
 pub enum RailTool { Add, Commands, Activity, Search, Sidebar }
 
+pub fn Client.has_unread_tabs(c: Client) -> bool {
+    !c.state.sidebar.marked.is_empty()
+}
+
 pub fn draw_rail_tool(mut pixels: [u32], stride: u64, cx: u64, cy: u64, size: u64, tool: RailTool, ink: u32) {
     if size < 4 || cx < size/2 || cy < size/2 { return }
     let x = cx-size/2
@@ -27,6 +31,9 @@ pub fn draw_rail_tool(mut pixels: [u32], stride: u64, cx: u64, cy: u64, size: u6
         .Sidebar => {
             icon_stroke(mut pixels, stride, x, y, size, [4,4, 20,4, 22,6, 22,18, 20,20, 4,20, 2,18, 2,6, 4,4], ink)
             icon_stroke(mut pixels, stride, x, y, size, [15,4, 15,20], ink)
+            for top in [8u8, 12u8, 16u8] {
+                icon_stroke(mut pixels, stride, x, y, size, [18,top, 19,top], ink)
+            }
         },
     }
 }

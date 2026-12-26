@@ -1,5 +1,30 @@
 namespace wayland
 
+test "fractional scale tracks the surface lifetime and announces native pixels" {
+    provide { Linux, std.os.Libc } {
+        let c = peer(-1, 2560, 1542, 1)
+        defer close_peer(move c)
+        let seq = 0u64
+        create(mut c, 2, Object { kind: .ScaleManager })?
+        test_surface(mut c, 3)?
+        test_request(mut c, 2, 1, [4, 3], mut seq)?
+        let b = c.io.tx.view_of()
+        let .Some(at) = event_at(b, 4, 0)? else { fail bad("missing preferred scale") }
+        assert std.bytes.load_u32_le(b, at) == 120
+        assert (try test_request(mut c, 2, 1, [5, 3], mut seq)) is .Err(Invalid { id: 2, code: 0, .. })
+        test_request(mut c, 4, 0, [], mut seq)?
+        test_request(mut c, 2, 1, [5, 3], mut seq)?
+        test_request(mut c, 3, 0, [], mut seq)?
+        test_surface(mut c, 3)?
+        test_request(mut c, 2, 1, [6, 3], mut seq)?
+        test_request(mut c, 2, 0, [], mut seq)?
+        test_request(mut c, 5, 0, [], mut seq)?
+        assert c.surfaces[0].fractional_scale == 6
+        test_request(mut c, 6, 0, [], mut seq)?
+        assert c.surfaces[0].fractional_scale == 0
+    }
+}
+
 test "viewport crop and destination affect presentation and pointer input at the same commit" {
     provide { Linux, std.os.Libc } {
         let c = peer(-1, 6, 2, 1)

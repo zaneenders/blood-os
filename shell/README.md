@@ -27,14 +27,17 @@ The [desktop report](../examples/desktop.blood) demonstrates a real shell task i
 
 - **Commands** use the [Blood parser](parse.blood) and [Linux process code](process.blood). They pass an argument vector directly to the executable. There is no implicit Bash evaluation. Pipes stream concurrently. The last stage supplies the status. Use `echo $?` to see it.
 - **Shell state** lives in the parent process. Use `cd`, `cd -`, `export NAME=value`, `unset NAME` and `exit [status]` on their own. Children inherit the directory and environment. Changes from children cannot update the parent.
-- **Blood code** starts with `=` for an expression or `:` for statements. The [driver](main.blood) wraps the line in a standalone program with `std.sys.Host` and a `say` helper, uses a private temporary directory, and calls `blood run`. Each line compiles independently. Use type suffixes such as `i64` when Blood has no context for an integer literal. Store reusable functions, multi-line code and state in a file. Use `run FILE.blood [args...]` for files, including in pipelines. Code runs with your user privileges.
-- **Interactive editing** uses Blood's `terminal` decoder, `tui.TextInputState` and `ui.tokens` cell widths. The [prompt](prompt.blood) hands the terminal back to foreground programs, including any input queued after Enter. The [editor](editor.blood) keeps the last 500 commands in memory. A leading space skips history. It does not read GNU Readline's `.inputrc`.
+- **Blood code** starts with `=` for an expression or `:` for statements. The [driver](main.blood) wraps the line in a standalone program with `std.sys.Host` and a `say` helper, uses a private temporary directory, and calls `blood run`. Each line compiles independently. Start a statement with `: let n = 7i64` or `: fn inc(n: i64) -> i64 { n + 1 }` to keep a binding or function in this shell. Try `: n = inc(n)` and `= n`. Use `:reset` to forget both. Bindings must support JSON round trips. Give collections and nondefault numeric types an explicit type. Declare one binding per line. Use `run FILE.blood [args...]` for files, including in pipelines. Code runs with your user privileges.
+- **Interactive editing** uses Blood's `terminal` decoder, `tui.TextInputState` and `ui.tokens` cell widths. The [prompt](prompt.blood) hands the terminal back to foreground programs, including any input queued after Enter. The [editor](editor.blood) shares the last 500 distinct commands across interactive shells on this host. A leading space skips history and directory tracking for that command. It does not read GNU Readline's `.inputrc`.
 
 | Keys | Action |
 | --- | --- |
-| Up, Down or Ctrl+P, Ctrl+N | Browse history and return to the original draft |
-| Ctrl+R | Search backward. Repeat to find an older match. Enter runs it and Esc or Ctrl+G cancels |
-| Tab | [Complete](completion.blood) a command, subcommand, path or variable name. Repeat to show matches and cycle forward |
+| Up, Down | Search older and newer commands starting with the text before the cursor. An empty prefix matches everything. Down past the newest match restores the draft and cursor. |
+| Ctrl+R | Fuzzy history search. Repeat or press Up to go older, Down to go newer, Tab to edit, Enter to run, Esc to cancel |
+| Ctrl+T | Search commands, aliases and recent directories. Enter inserts the selection for editing |
+| Alt+Enter or Shift+Enter | Add an editable continuation row when the terminal sends the modifier. Up and Down move between rows. Enter joins rows with spaces and submits |
+| Ctrl+Z in a foreground program | Suspend the foreground job |
+| Tab | Accept a gray history suggestion for editing. Otherwise [complete](completion.blood) a command, subcommand, path or variable name. Repeat to show matches and cycle forward |
 | Shift+Tab | Preview the previous match, starting from the last one |
 | Esc or Ctrl+G | Dismiss the menu and discard the preview |
 | Left, Right, Home, End | Move by grapheme or jump to either end of the line |
@@ -46,13 +49,50 @@ Bracketed paste inserts text as one edit. Line breaks become spaces, so a pasted
 
 ### Colors and completion
 
-The prompt turns red after a failed command and shows its exit status. As you type, the shell highlights commands, options, quoted words, variables, pipes, redirects and comments. Colors indicate syntax only. Run `export NO_COLOR=1` to turn them off or `unset NO_COLOR` to restore them. A terminal with `TERM=dumb` also gets plain text.
+Tab accepts the full history suggestion, even when only part of it fits on screen. Enter alone runs only what you typed. Shift+Tab skips the suggestion and goes straight to completion.
 
-Try typing `git stat` and pressing Tab to get `git status`. At the start of a command or after a pipe, Tab searches built-ins and executables on your current `PATH`. The first argument of `git`, `blood` and `rex` offers common subcommands from a built-in list. For paths, try `cd ~/De` or `cat shell/e`. Directories get a trailing slash, `cd` suggests only directories, and hidden names require a leading dot. Type `echo $HO` and press Tab to complete a variable name without revealing its value in the menu.
+Completion ignores ASCII letter case and inserts the spelling of the match. For example, `cd ~/dev` followed by Tab completes to `cd ~/Developer/` when that directory is the only match. If several names match, use Tab or Shift+Tab to cycle through them and Esc to cancel.
+
+The [bsh_tools package](../bsh_tools) formats the prompt, suggests history entries and matches fuzzy queries. The prompt abbreviates home to `~` and keeps the 🩸 marker. In a Git checkout, `· main +3` means three changed entries on branch main. Git status has a 100 ms timeout. Commands lasting at least two seconds show their duration. Text colors distinguish the host, path, Git branch, duration and exit status. The entire prompt uses the terminal background. As you type, the shell highlights commands, options, quoted words, variables, pipes, redirects and comments. An unresolved literal command at the start of the line appears in red. Run `export NO_COLOR=1` to turn them off or `unset NO_COLOR` to restore them. A terminal with `TERM=dumb` also gets plain text.
+
+Try typing `git stat` and pressing Tab to get `git status`. At the start of a command or after a pipe, Tab searches built-ins and executables on your current `PATH`. The first argument of `git`, `blood` and `rex` offers common subcommands. Try `git switch` for local branches, `git status --` for flags, `rex -S` for hosts, and `rex run -s` for local sessions. At the workspace root, `blood build` suggests literal entry declarations and `blood test` suggests workspace members. For paths, try `cd ~/De` or `cat shell/e`. Directories get a trailing slash, `cd` suggests only directories, and hidden names require a leading dot. Type `echo $HO` and press Tab to complete a variable name without revealing its value in the menu.
 
 Tab inserts the shared prefix first. When the menu appears, Tab and Shift+Tab preview choices on the command line. Keep typing to accept the preview, or press Enter to run the displayed line. Esc cancels the preview and keeps the shared prefix.
 
-Quote arguments containing spaces. Single quotes suppress expansion. Double quotes allow `$NAME` and `$?`. Expanded values stay one word and cannot introduce new pipes or redirects. Use `<`, `>` and `>>` for standard input and output. Bash features such as globs, command substitution, descriptor redirects, aliases, command lists, background jobs and startup files are outside this grammar. Use `bash` for a subshell or `bash -c '...'` for an existing Bash command.
+Quote arguments containing spaces. Single quotes suppress expansion. Double quotes allow `$NAME` and `$?`. Expanded values stay one word and cannot introduce new pipes or redirects. Use `<`, `>` and `>>` for standard input and output. Use `bash -c '...'` for Bash-specific scripts.
+
+### Commands and jobs
+
+- Use `blood check shell && blood test shell` to run the second command after success, `false || echo failed` to recover, and `pwd; ls` to run both.
+- Try `ls shell/*.blood`. Unquoted `*`, `?` and bracket ranges expand by path component. Unmatched patterns stay literal. Quote wildcard characters to preserve them.
+- `echo "$(pwd)"` captures stdout from a separate bsh process and strips trailing newlines. Expansion produces a single argument, even without quotes.
+- `DEBUG=1 printenv DEBUG` sets a variable for one stage. Use `2>errors`, `2>>errors` and `2>&1` for stderr. The order of stdout and stderr redirects matters.
+- Use `sleep 30 &`, `jobs`, `fg %1`, Ctrl+Z and `bg %1` to manage a pipeline. A bare `fg` picks the latest job and `bg` picks the latest stopped job. Notifications appear on return to the prompt or when listing jobs. Exiting an interactive shell sends SIGHUP and SIGCONT to its remaining job groups.
+- `alias gs='git status'` expands a literal command name once. List aliases with `alias` and remove one with `unalias gs`. Parent built-ins run alone in the foreground without redirects.
+- `history` lists recent commands. `z blood` jumps to a previously visited directory by matching the path and weighting frequent, recent visits.
+
+### History and startup
+
+Interactive shells save commands and the most recent 256 directory visits as plain text under `$XDG_STATE_HOME/bsh` or `~/.local/state/bsh`. The directory is private (0700) and files are 0600. If secure storage is unavailable, bsh uses memory. Prefix sensitive commands with a space, or set `BSH_HISTORY=off` before startup for memory-only history. Up and Ctrl+R refresh the history at the start of a search.
+
+The optional `$XDG_CONFIG_HOME/bsh/config.blood` (default `~/.config/bsh/config.blood`) runs with your privileges at interactive startup. Use a trusted Blood program that prints one `alias` or `export` directive per line. Set `BSH_CONFIG=off` before launch to bypass it.
+
+```blood
+namespace config
+pub fn main() {
+    provide { std.sys.Host } {
+        let _ = try std.sys.Stdio.write_out("export BSH_ACCENT=rose\nalias gs='git status'\n")
+    }
+}
+```
+
+| Setting | Behavior |
+|---|---|
+| `BSH_ACCENT` | rose (default), cyan, blue, green or violet |
+| `BSH_HOST` | auto (SSH), on or off |
+| `BSH_GIT=off` | Skip Git status |
+| `BSH_SUGGEST=off` | Hide inline suggestions. Plain terminals also omit them |
+| `BSH_SEARCH_KEY`, `BSH_PALETTE_KEY` | Lowercase Ctrl key letters (defaults r and t), or off |
 
 ### How fast is a prompt calculation?
 
@@ -93,7 +133,7 @@ Omit the variable to restore automatic selection. Nested mode requires a Kitty g
 
 The [graphical account check](../compositor/signin/session.blood) allows only `/bin/bash` and `/usr/bin/bash`. The [session launcher](../login/main.blood) also uses Bash for console recovery. Changing the account to bsh would prevent graphical sign-in. Adding a line to [`/etc/shells`](https://man7.org/linux/man-pages/man5/shells.5.html) alone would leave the greeter restriction in place.
 
-Keep the system interpreter and login configuration intact. A future login version needs a trusted installation path, a reviewed greeter allowlist, startup and noninteractive command compatibility, and an independently tested recovery VT. Foreground pipelines currently share the shell's process group. Full job control needs separate process groups and [terminal foreground handoff](https://man7.org/linux/man-pages/man3/tcsetpgrp.3.html), stopped-job tracking, terminal-mode restoration and resume tests. Ctrl+C works for foreground commands. Ctrl+Z, `fg` and `bg` are unsupported.
+Keep the system interpreter and login configuration intact. A future login version needs a trusted installation path, a reviewed greeter allowlist, startup and noninteractive command compatibility, and an independently tested recovery VT. Interactive Linux job control requires a controlling terminal.
 
 ## Ladybird
 
@@ -113,7 +153,7 @@ Use the repository bootstrap in the [desktop guide](../GUIDE.md#build-and-verify
 blood build --release blood_shell.main -o bin/bsh
 blood build --release blood_rex.main -o bin/blood-rex
 blood build --release desktop.main -o bin/blood-os
-blood test --release pkg/pty pkg/ui/terminal pkg/kitty shell rex/app --timeout 180
+blood test --release pkg/pty pkg/ui/terminal pkg/kitty bsh_tools shell rex/app --timeout 180
 blood check shell rex/app compositor
 blood lint shell rex/app
 ```

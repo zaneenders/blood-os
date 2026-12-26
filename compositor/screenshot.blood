@@ -89,8 +89,13 @@ priv fn update_frame(mut w: Workspace, mut frame: Canvas, wall: Canvas, mut movi
         w.notice_until = 0
         w.redraw = true
     }
-    frame.rex_damage = .None
+    if w.switcher.until != 0 && (now >= w.switcher.until || w.launcher.open) {
+        w.switcher = Switcher {}
+        w.redraw = true
+    }
+    frame.content_damage = .None
     if w.redraw { compose(mut frame, wall, w, true) }
+    if w.redraw && w.switcher.until != 0 { draw_switcher(mut frame, w); frame.rex_space = 0; frame.content_damage = .None }
     if w.redraw && w.launcher.open { draw_launcher(mut frame, w) }
     if w.capture == .Recording {
         record_frame(mut w, mut frame, mut movie, now)

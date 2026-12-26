@@ -103,6 +103,25 @@ test "private Rex host edits keep config, refuse stale confirmation and refresh 
         assert rows.items.len() == 1 && rows.items[0].title == "Lab"
         let id = rows.items[0].id.clone()
         assert id.starts_with("host:")
+        for name in ["Lab edited", "Lab"] {
+            let index = for i in 0..client.state.sidebar.entries.len() {
+                if client.state.sidebar.entries[i].id == id { break i }
+            } else { client.state.sidebar.entries.len() }
+            assert index < client.state.sidebar.entries.len()
+            session_menu(mut client.state, index, 80, 8, false)
+            assert client.state.actions.menu.items.len() == 4
+            assert client.state.actions.menu.items[1].disabled
+            client.state.actions.menu.selected = 2
+            submit_context(mut client.state)
+            remote_step(mut t, mut client)?
+            assert client.state.actions.menu.host.id == id
+            host_enter(mut client.state, name)
+            assert client.state.actions.menu.query == endpoint
+            client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            remote_step(mut t, mut client)?
+            let edited = removable_hosts(rpc(mut peer, "hosts.list", "{}")?)
+            assert edited.items[0].id == id && edited.items[0].title == name
+        }
         for turn in 0..3 {
             assert open_palette(mut client.state)
             host_enter(mut client.state, "Remove Saved Host")

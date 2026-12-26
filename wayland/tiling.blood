@@ -1,0 +1,85 @@
+namespace wayland
+
+pub fn Server.tile_side(s: Server) -> i32 {
+    if s.active == 0 { return 0 }
+    for c in s.peers {
+        for win in c.surfaces {
+            if win.order == s.active && !win.fullscreen { return win.tile }
+        }
+    }
+    0
+}
+
+pub fn Server.tile_order(s: Server, side: i32) -> u64 {
+    let order = 0u64
+    for c in s.peers {
+        if c.local_window { continue }
+        for win in c.surfaces {
+            if win.tile == side && !win.fullscreen && !win.minimized && win.order > order &&
+                win.kind == .Top && win.role != 0 && !win.pixels.is_empty() { order = win.order }
+        }
+    }
+    order
+}
+
+// The desktop draws its local terminal over any external window on that
+// side. Only the exposed window across the divider shares the output.
+priv fn other_tile(s: Server) -> u64 {
+    if s.active == 0 || !s.visible { return 0 }
+    if s.local_active() {
+        return if s.local_tile == 0 { 0 } else { s.tile_order(-s.local_tile) }
+    }
+    let side = s.tile_side()
+    if side == 0 { return 0 }
+    if s.local_tile != -side { return s.tile_order(-side) }
+    for c in s.peers {
+        if c.local_window && !c.surfaces.is_empty() { return c.surfaces[0].order }
+    }
+    0
+}
+
+// Validate both sides before moving the shared divider.
+pub fn Server.tile(mut s: Server, target: u64, side: i32, split: u32) -> bool {
+    if split == 0 || split >= s.width || (side != -1 && side != 1) { return false }
+    if target != 0 && (s.active != target || s.local_active()) { return false }
+    for c in s.peers {
+        for win in c.surfaces {
+            if win.order == 0 || (win.order != target && win.tile == 0) { continue }
+            let edge = if win.order == target { side } else { win.tile }
+            let width = (if edge < 0 { split } else { s.width-split }).to_i64()
+            if win.min_w > width || (win.max_w > 0 && win.max_w < width) ||
+                (win.max_h > 0 && win.max_h < s.height.to_i64()) { return false }
+        }
+    }
+    for c in mut s.peers {
+        for i in 0..c.surfaces.len() {
+            if c.surfaces[i].order == 0 { continue }
+            if c.surfaces[i].order == target {
+                c.surfaces[i].tile = side
+                c.surfaces[i].maximized = false
+                c.surfaces[i].fullscreen = false
+            } else if c.surfaces[i].tile == 0 || c.surfaces[i].split == split { continue }
+            c.surfaces[i].split = split
+            try { configure(mut c, i)? } catch { Invalid { .. } => c.io.overflow = true, }
+        }
+    }
+    select_front(mut s)
+    true
+}
+
+pub fn Server.paint_tiles(s: Server, mut pixels: Vec<u32>, left: u64, right: u64, split: u64) {
+    let width = s.width.to_u64()
+    let height = s.height.to_u64()
+    if pixels.len() != width*height { pixels = Vec.filled<u32>(width*height, 0xff171924) }
+    else { for p in mut pixels { p = 0xff171924 } }
+    for order in [left, right] {
+        if order == 0 { continue }
+        for c in s.peers {
+            for layer in layers(c, order) {
+                blit(mut pixels, width, height, c.surfaces[layer.index], layer,
+                    if order == left { 0 } else { split.to_i64() },
+                    if order == left { split.to_i64() } else { width.to_i64() })
+            }
+        }
+    }
+}

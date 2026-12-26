@@ -1,6 +1,6 @@
 # blood-rex
 
-This guide covers the full-screen [Rex](https://www.superlogical.com/rex/docs) client for Linux virtual consoles and terminal emulators. The [Blood OS desktop](../GUIDE.md#run) embeds this same client and provides its own session picker.
+This guide covers the full-screen [Rex](https://www.superlogical.com/rex/docs) client for Linux virtual consoles and terminal emulators. The [Blood OS desktop](../GUIDE.md#run) embeds this same client and opens directly with the session sidebar.
 
 ## Run
 
@@ -21,7 +21,7 @@ New local terminals prefer [Blood Shell](../shell/README.md) when `~/.local/bin/
 
 ## Windows and panes
 
-One numbered tab is one Rex window. A window can contain nested splits and floating layers. Click a terminal to focus it or drag a divider to resize the split. In Blood OS, the pane controls split right, split down and toggle zoom. The fourth button closes the pane when the full sidebar toolbar is visible. In the compact layout it opens the palette. A new split or floating terminal starts in the current program’s directory when Rex reports a usable directory on that same host.
+One numbered tab is one Rex window. A window can contain nested splits and floating layers. Click a terminal to focus it or drag a divider to resize the split. With the Blood OS sidebar open, the five pane controls split right, split down, float the focused split, toggle zoom and close the pane. The overlapping windows button becomes available when a tiled pane has a sibling. The compact layout has two split buttons, zoom and the command palette. A new split or floating terminal starts in the current program’s directory when Rex reports a usable directory on that same host.
 
 | Default shortcut | Action |
 | --- | --- |
@@ -47,7 +47,7 @@ Command is Super on Apple keyboards. A terminal emulator may reserve some shortc
 
 The Blood OS desktop also accepts **Command+K** to search sessions, **Command+Option+F** to edit the current filter and **Command+.** to toggle activity. **Command+D** and **Command+Shift+D** split right and down. **Command+Shift+Enter** zooms or restores. Switch tabs with **Ctrl+Tab** and **Ctrl+Shift+Tab** or **Command+Shift+]** and **Command+Shift+[**. **Command+Option+W** asks to close the tab.
 
-In Blood OS, click a program in the [desktop sidebar](../GUIDE.md#run) to focus its terminal. The eye button groups terminals by activity. Hover over a session name and click **+** to add a tab or the chevron to collapse its terminals. Pause over a clipped title to read it. The **×** on an unfocused, unsplit shell tab closes it in one click when Rex verifies the original shell is in the foreground with no reported program status. Other closes ask for confirmation. Right-click a session and choose **Close Session** to close all its tabs. The **+** menu at the top adds a block. The **+** beside **Filter** starts a session.
+In Blood OS, click a program in the [desktop sidebar](../GUIDE.md#run) to focus its terminal. The eye button groups terminals by activity. Click a session name to fold or unfold its tabs. Hover over it and click the circled **+** to add a tab to that session. Hover over **Local** and click the stacked windows to start a local session even when a saved host is active. Pause over a clipped title to read it. The **×** on an unfocused, unsplit shell tab closes it in one click when Rex verifies the original shell is in the foreground with no reported program status. Other closes ask for confirmation. Right-click a session and choose **Close Session** to close all its tabs. The **+** menu at the top adds a block. The filter icon at the bottom left opens search. The stacked windows with a **+** at the bottom right start a session.
 
 In a text terminal, the active program’s state appears beside the session name. Each tab has one status character. `~` means working, `.` means idle, `+` means done, `?` means waiting and `!` means error. The sidebar distinguishes approval, questions and sign-in. A leading `*` still means unread output.
 
@@ -57,7 +57,7 @@ Open the palette with **Super+P**. Search by command name or ID. Use the arrow k
 
 - **Go to Window** and **Go to Pane** filter by name or ID. **Go Back to Last Pane** returns to a previous focus in the same session. The short IDs distinguish duplicate names.
 - **Rename Window** and **Rename Pane** change labels independently of the session name and program title. Move a window left or right to reorder the tabs. **Move Session Up** and **Move Session Down** change the shared session order. The [desktop guide](../GUIDE.md#run) covers hover controls, search and renaming background sessions.
-- **Move Pane Beside Another**, **Swap Panes** and **Transfer Window to Session** open a destination picker. A transfer stays on the same Rex server.
+- **Move Pane to the Right of Another Pane** places the current pane beside a terminal you choose in this session. **Swap Panes** exchanges their positions. **Move Entire Tab to Another Session** takes all panes with it and follows the active terminal on the same Rex server. In Blood OS, right-click the active terminal in the sidebar for both move commands.
 - **New Floating Terminal** opens a layer. **Float Current Pane** moves a running pane into one. Drag the title bar or the lower-right corner to move or resize it. Use the palette to raise, lower, minimize or restore a layer.
 - **Open Server File** and **Open Server Directory** open a viewer or browser alongside the shell when the server provides the plugin. Supply an absolute path on that host. From a terminal pane you can press **Tab** to browse server paths.
 
@@ -67,7 +67,9 @@ Open the palette with **Super+P**. Search by command name or ID. Use the arrow k
 
 If Rex keeps a finished command open, its pane still shows the output. Scroll and copy as usual. The tab shows completion or an error. Typing or pasting into it reports the exit status. Press **Super+W** to close it.
 
-When a confirmation card appears, click the close action or press **Enter**. Click **Cancel** or press **Esc** to back out. **Close This Session** closes all its tabs and disconnects everyone in that session. Stay connected and press **Super+Shift+T** within 30 seconds to undo. When the last pane closes, use **Undo close** on the card or **Esc** to leave. **Close Floating Layer** requires typing `close` and ends all of its panes immediately. Rex cannot undo a layer close.
+When a confirmation card appears, click the close action or press **Enter**. Click **Cancel** or press **Esc** to back out. **Close This Session** closes all its tabs and disconnects everyone in that session. Stay connected and press **Super+Shift+T** within 30 seconds to undo.
+
+On the desktop, closing the active session or its last tab returns you to your previous terminal on this host, or another available session. The window stays open with **New Session** available if none remain. The automatic switch preserves Undo Close. In the full-screen client, choose **Undo close** on the card or **Esc** to leave. If the card shows **Return to**, press **Enter** to go back to the previous session’s terminal. Manually switching sessions ends the undo opportunity. **Close Floating Layer** requires typing `close` and ends all of its panes immediately. Rex cannot undo a layer close.
 
 ### Shared sizes and shortcuts
 
@@ -88,7 +90,7 @@ On the Blood OS desktop, click a saved host to expand or collapse its sessions i
 Use **Remove Saved Host** from a local session, select the host and type its label exactly. Blood checks the saved list again before removing that ID. Configuration entries declared in `init.lua` stay in the list. Use the Rex configuration or CLI for those entries and for hosts with multiple addresses.
 
 1. Click a session to keep browsing, or use ↑/↓ and Enter. In the session list, N starts a new session. In the desktop search field use Super+N.
-2. Choose a saved host and then a session for a **read-only preview**. The numbered tabs here select individual captured terminals. Scrolling back pauses updates. Scroll down or press R to go live again. Esc returns to the list.
+2. On the desktop, click a session name to show or hide its tabs. Click a tab to control it in the main terminal. Local and saved hosts stay in the sidebar. The connected host updates live. Other hosts show their last known tabs. Collapse and reopen a saved host to refresh it. The separate host browser offers a **read-only preview**. The numbered tabs select individual captured terminals. Scrolling back pauses updates. Scroll down or press R to go live again. Esc returns to the list.
 3. From the live preview, press **I** or click **Connect** on the graphical sidebar to enable input. The title identifies the live host. Session creation, switching, renaming and file actions now apply to that host. **Super+Shift+L** returns to the original local session.
 
 A failed switch retains the old attachment. If a return to the local session fails, the remote stays paused. Retry **Super+Shift+L** or check the named host and press **Enter** to resume there. A dropped connection retries with backoff against the original endpoint, using exact session and block IDs. Blood Rex discards input whose delivery is uncertain. If input pauses, check the visible terminal before pressing Enter. After six unsuccessful retries, use R to retry or Esc to detach.
@@ -105,7 +107,7 @@ The [isolated Rex integration test](tests/loopback.md#rex-over-a-blood-tailnet) 
 
 ## Copy, paste and files
 
-Drag to select and copy visible text. Hold Shift while dragging when the application tracks mouse events. **Super+C** copies the selection again. **Ctrl+click** copies an OSC 8 hyperlink target. **Super+V** or **Paste Copied Text** pastes into the focused terminal. Blood OS shares the [desktop clipboard](../GUIDE.md#clipboard-and-neovim) across attachments and spaces. The separate `blood-rex` client keeps an attachment-local clipboard. Selections containing hidden text are refused. Both incoming text and the Rex clipboard require bracketed paste mode for multiline input. Control sequences are refused. The limit is 4 MiB including paste delimiters.
+Drag to select visible text and release to copy it. In programs that track the mouse, a click reaches the program on release. Hold **Shift** to send a drag to the program. Scrolling works the same during and after selection. **Super+C** copies the selection again. **Ctrl+click** copies an OSC 8 hyperlink target. **Super+V** or **Paste Copied Text** pastes into the focused terminal. Blood OS shares the [desktop clipboard](../GUIDE.md#clipboard-and-neovim) across attachments and spaces. The separate `blood-rex` client keeps an attachment-local clipboard. Selections containing hidden text are refused. Both incoming text and the Rex clipboard require bracketed paste mode for multiline input. Control sequences are refused. The limit is 4 MiB including paste delimiters.
 
 Use **Copy Program Clipboard** to read a program's reported clipboard or **Copy Terminal Scrollback** to fetch text, including large results.
 

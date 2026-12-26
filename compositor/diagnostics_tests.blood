@@ -9,8 +9,9 @@ test "desktop diagnostics are bounded and slow frames exclude idle time" {
     assert !diagnostic_slot(mut d, 21)
     assert diagnostic_slot(mut d, 10_000_000_000)
     assert slow_frame(mut d, 0, 1, 2, 3, 49_999_999).is_none()
-    let first = slow_frame(mut d, 0, 1_000_000, 43_000_000, 48_000_000, 50_000_000)
-    assert first is .Some(.Slow { total: 50, spaces: 1, rex: 42, wayland_ms: 5, display: 2, skipped: 0 })
+    let first = slow_frame(mut d, 0, 1_000_000, 43_000_000, 48_000_000, 50_000_000,
+        FrameServices { catalog: 2_000_000, other: 1_000_000 })
+    assert first is .Some(.Slow { total: 50, spaces: 1, rex: 42, wayland_ms: 2, catalog: 2, services: 1, display: 2, skipped: 0 })
     assert slow_frame(mut d, 0, 1, 2, 3, 70_000_000).is_none()
     let next = slow_frame(mut d, 31_000_000_000, 31_000_000_000, 31_000_000_000, 31_000_000_000, 31_080_000_000)
     assert next is .Some(.Slow { total: 80, display: 80, skipped: 1, .. })
@@ -54,12 +55,14 @@ test "sustained desktop work below the slow frame threshold is visible without i
     for i in 0..1201u64 {
         let start = i*100_000_000
         let ms = 1_000_000u64
-        let result = account_frame(mut busy, start, start+ms, start+7*ms, start+20*ms, start+25*ms, true)
+        let result = account_frame(mut busy, start, start+ms, start+7*ms, start+20*ms, start+25*ms, true,
+            FrameServices { catalog: 2*ms, other: 3*ms })
         if result is .Some(period) {
             assert i == 600 || i == 1200
             assert period.updates == period.over16 && period.over16 >= 600 && period.slow == 0
             assert period.peak == 25*ms && work_ns(period) == period.updates*25*ms
-            assert period.rex == period.updates*6*ms && period.wayland_ns == period.updates*13*ms
+            assert period.rex == period.updates*6*ms && period.wayland_ns == period.updates*8*ms
+            assert period.catalog == period.updates*2*ms && period.other == period.updates*3*ms
             assert period.spaces == period.updates*ms && period.display == period.updates*5*ms
             assert work_summary(period).contains("peak_ms=25")
             reports += 1

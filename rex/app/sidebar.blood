@@ -3,15 +3,22 @@
 namespace blood_rex
 
 @derive(Copy)
-priv enum EntryKind { Heading, Note, Session, Host, Remote, NewRemote, Tab, Launcher, AddHost }
+priv enum EntryKind { Heading, Note, Session, Host, Remote, NewRemote, NewLocal, Tab, Launcher, AddHost }
 
 @derive(Copy, Eq)
 priv enum RailAction { None, Back, New, Refresh, Search, Clear, AddHost }
 
 @derive(Copy, Eq)
-priv enum ProgramPart { None, Header, AddTab, Toggle, Program, Close }
+priv enum ProgramPart { None, Header, AddGroup, AddTab, Toggle, Program, Close }
+
+@derive(Copy, Eq)
+priv enum CaptionNeed { None, Title, Process }
 
 priv struct DirectoryEntry {
+    priv caption_need: CaptionNeed = .None,
+    priv window: str = "",
+    priv total: u64 = 0,
+    priv home: bool = false,
     priv parent_host: str = "",
     priv remote_session: str = "",
     priv block: str = "",
@@ -19,6 +26,7 @@ priv struct DirectoryEntry {
     priv updated: i64 = 0,
     priv continued: bool = false,
     priv folded: bool = false,
+    priv empty: bool = false,
     priv group: str = "",
     priv kind: EntryKind,
     priv label: str,
@@ -32,13 +40,21 @@ priv struct DirectoryEntry {
 }
 
 priv struct Sidebar {
+    priv muted: Set<str> = Set.new<str>(),
+    priv marked: Set<str> = Set.new<str>(),
     priv open: bool = false,
     priv expanded: Vec<HostSection> = [],
+    priv pending_host: str = "",
     priv new_after_list: bool = false,
     priv directory_event: Option<ConnectionEvent> = .None,
+    priv direct_session: str = "",
     priv connect: bool = false,
     priv create_remote: bool = false,
+    priv create_local: bool = false,
     priv host_picker: bool = false,
+    priv home: HostSection = HostSection { id: "", label: "Local", endpoints: [] },
+    priv live_id: str = "",
+    priv new_tab_on_attach: bool = false,
     priv live_host: str = "",
     priv embedded: bool = false,
     priv typing: bool = false,
@@ -63,6 +79,10 @@ priv struct Sidebar {
     priv action: RailAction = .None,
     priv first: u64 = 0,
     priv scrolled: bool = false,
+    priv motion: RailMotion = RailMotion {},
+    priv scrollbar_until: u64 = 0,
+    priv inset: u64 = 0,
+    priv saved_inset: u64 = 0,
     priv collapsed: Set<str> = Set.new<str>(),
     priv programs: Map<str, Vec<ProgramRow>> = Map.new<str, Vec<ProgramRow>>(),
     priv active_block: str = "",
@@ -76,6 +96,7 @@ priv struct Sidebar {
     priv target_block: str = "",
     // No request, an existing session ID, or an empty label for a fresh shell.
     priv target: Option<str> = .None,
+    priv create_group: bool = false,
     priv keep_open: bool = false,
     priv deferred: Vec<u32> = [],
     priv after_selection: DeferredInput = DeferredInput {},
@@ -147,26 +168,12 @@ priv fn desktop_list(panel: Sidebar, rows: u64) -> bool {
 priv fn list_top(panel: Sidebar, rows: u64, step: u64) -> u64 {
     if rows < 2 || desktop_list(panel, rows) { 0 } else { step + search_rows(panel, rows) }
 }
-priv fn entry_height(panel: Sidebar, index: u64, rows: u64, step: u64) -> u64 {
-    if desktop_list(panel, rows) && step == 2 && index < panel.entries.len() && panel.entries[index].kind is .Session {
-        if panel.activity_view || panel.entries[index].continued || panel.entries[index].folded { return 2 }
-        return 3
-    }
-    step
-}
-
-priv fn list_space(w: Workspace) -> u64 {
-    let height = content_rows(w)
-    if height >= 6 { height - list_top(w.sidebar, height, sidebar_step(w)) - 2 }
-    else if height >= 2 { height - 1 } else { 1 }
-}
-
 priv fn page_ending_at(w: Workspace, end: u64) -> u64 {
     let first = end
-    let space = list_space(w)
-    let step = sidebar_step(w)
+    let layout = rail_layout(w)
+    let space = layout.bottom-layout.top
     while first > 0 {
-        let h = entry_height(w.sidebar, first-1, content_rows(w), step)
+        let h = rail_row(w.sidebar, layout, first-1).height
         if h > space { break }
         first -= 1
         space -= h
@@ -182,14 +189,20 @@ priv fn sidebar_first(w: Workspace) -> u64 {
     std.num.max(first, page_ending_at(w, w.sidebar.selected + 1))
 }
 
-priv fn sidebar_rows(w: Workspace) -> u64 {
+priv fn sidebar_rows(w: Workspace, partial: bool = false) -> u64 {
     let first = sidebar_first(w)
-    let space = list_space(w)
-    let step = sidebar_step(w)
+    let layout = rail_layout(w)
+    let space = layout.bottom-layout.top+layout.inset
     let count = 0u64
-    while space >= step {
-        let h = entry_height(w.sidebar, first+count, content_rows(w), step)
-        if h > space { break }
+    while space > 0 {
+        let cell = rail_row(w.sidebar, layout, first+count)
+        let h = cell.height
+        if h > space {
+            // Paint a partially visible last row. Page and wheel movement
+            // still use the fully visible count so it can scroll into view.
+            if partial && layout.tree && space > cell.gap { count += 1 }
+            break
+        }
         space -= h
         count += 1
     }
@@ -198,7 +211,7 @@ priv fn sidebar_rows(w: Workspace) -> u64 {
 
 priv fn selectable(item: DirectoryEntry) -> bool {
     item.kind is .Session || item.kind is .Host || item.kind is .Remote || item.kind is .NewRemote ||
-        item.kind is .Tab || item.kind is .Launcher || item.kind is .AddHost
+        item.kind is .Tab || item.kind is .Launcher || item.kind is .AddHost || item.kind is .NewLocal
 }
 
 priv fn directory_focus(mut panel: Sidebar, id: str) {
@@ -219,6 +232,7 @@ priv fn clear_directory(mut panel: Sidebar) {
     panel.selected = 0
     panel.first = 0
     panel.scrolled = false
+    panel.inset = 0
     panel.hover = .None
     panel.action = .None
 }
@@ -227,6 +241,7 @@ priv fn move_sidebar(mut panel: Sidebar, down: bool, count: u64) {
     panel.hover = .None
     panel.action = .None
     panel.scrolled = false
+    panel.inset = 0
     if panel.host.is_empty() { panel.host_id = "" }
     if panel.selected >= panel.entries.len() { directory_focus(mut panel, "") }
     let left = count
@@ -243,13 +258,25 @@ priv fn move_sidebar(mut panel: Sidebar, down: bool, count: u64) {
     }
 }
 
+// Keep navigation state across hide, undo and automatic session changes.
+priv fn reset_sidebar(mut w: Workspace, open: bool) {
+    let next = if open { local_sidebar(w.embedded) } else { Sidebar {} }
+    next.live_host = w.remote.host.clone()
+    next.live_id = std.mem.take(mut w.sidebar.live_id)
+    next.expanded = std.mem.take(mut w.sidebar.expanded)
+    std.mem.swap(mut next.home, mut w.sidebar.home)
+    std.mem.swap(mut next.hosts, mut w.sidebar.hosts)
+    std.mem.swap(mut next.collapsed, mut w.sidebar.collapsed)
+    next.first = w.sidebar.first
+    next.inset = w.sidebar.inset
+    next.scrolled = w.sidebar.scrolled
+    w.sidebar = move next
+}
+
 priv fn toggle_sidebar(mut w: Workspace) {
     let open = !w.sidebar.open
     let focused = sidebar_focused(w)
-    let expanded = std.mem.take(mut w.sidebar.expanded)
-    w.sidebar = if open { local_sidebar(w.embedded) } else { Sidebar {} }
-    w.sidebar.expanded = move expanded
-    w.sidebar.live_host = w.remote.host.clone()
+    reset_sidebar(mut w, open)
     if focused != sidebar_focused(w) { focus_event(mut w.views[w.active], focused) }
     if docked(w) { w.resize = true }
     w.redraw = true
@@ -259,6 +286,11 @@ priv fn toggle_sidebar(mut w: Workspace) {
 priv fn sidebar_back(mut w: Workspace) {
     if w.sidebar.host.is_empty() { toggle_sidebar(mut w); return }
     let prior = w.sidebar.host_id.clone()
+    if preview_hosts(w.sidebar) {
+        for row in w.sidebar.entries {
+            if row.kind is .Remote && row.current { prior = row.id.clone(); break }
+        }
+    }
     let expanded = std.mem.take(mut w.sidebar.expanded)
     w.sidebar = local_sidebar(w.embedded)
     w.sidebar.expanded = move expanded
@@ -272,12 +304,20 @@ priv fn activate_sidebar(mut w: Workspace, click: bool) {
     let i = w.sidebar.selected
     if i >= w.sidebar.entries.len() { return }
     let e = w.sidebar.entries[i]
+    if e.kind is .NewLocal { create_on_local(mut w); return }
+    if e.home {
+        if remote_blocked(w) || w.remote.host.is_empty() { return }
+        w.sidebar.direct_session = e.remote_session.clone()
+        w.sidebar.target_block = e.block.clone()
+        w.remote.returning = true
+        return
+    }
     if !e.parent_host.is_empty() { open_host_child(mut w, i); return }
     if e.kind is .NewRemote {
         new_remote_session(mut w)
     } else if e.kind is .AddHost {
         if local_hosts(w) && action_available(w) && !w.actions.waiting {
-            let _ = command_prompt(mut w, add_host_command(), "")
+            let _ = command_prompt(mut w, if w.embedded { remote_host_command() } else { add_host_command() }, "")
         } else { w.sidebar.message = "Choose a local terminal" }
     } else if e.kind is .Launcher {
         w.sidebar.launch = e.id.clone()
@@ -287,6 +327,7 @@ priv fn activate_sidebar(mut w: Workspace, click: bool) {
         browse_slot(mut w, slot)
         if click { focus_terminal(mut w) }
     } else if e.kind is .Session {
+        let _ = w.sidebar.marked.remove(e.window)
         if e.folded {
             let id = e.id.clone()
             toggle_programs(mut w, id)
@@ -313,7 +354,8 @@ priv fn activate_sidebar(mut w: Workspace, click: bool) {
         w.sidebar.target_block = e.block.clone()
         w.sidebar.target = .Some(e.id.clone())
     } else if e.kind is .Host {
-        browse_host(mut w, i, false)
+        if preview_hosts(w.sidebar) { toggle_host_section(mut w, i) }
+        else { browse_host(mut w, i, false) }
     } else if e.kind is .Remote {
         if e.id == w.sidebar.preview.session && w.sidebar.preview.loaded { return }
         w.sidebar.preview = Preview { session: e.id.clone(), label: e.label.clone() }
@@ -323,7 +365,17 @@ priv fn activate_sidebar(mut w: Workspace, click: bool) {
     w.status_dirty = true
 }
 
-priv fn new_sidebar_session(mut w: Workspace, keep_open: bool) {
+// The plus on Local always targets this machine, even with a remote tab
+// active. Stage the local connection before releasing the remote shell.
+priv fn create_on_local(mut w: Workspace) {
+    if remote_blocked(w) || selecting_session(w.sidebar) { return }
+    w.sidebar.home.hidden = false
+    if w.remote.host.is_empty() { new_sidebar_session(mut w, true); return }
+    w.sidebar.create_local = true
+    w.remote.returning = true
+}
+
+priv fn new_sidebar_session(mut w: Workspace, keep_open: bool, group: bool = false) {
     if w.sidebar.target is .Some(_) || w.sidebar.host_picker || !w.sidebar.host.is_empty() { return }
     if !sidebar_focused(w) { focus_event(mut w.views[w.active], false) }
     // A filter left on screen after a click is not a name for a new shell.
@@ -332,6 +384,9 @@ priv fn new_sidebar_session(mut w: Workspace, keep_open: bool) {
     w.sidebar.deferred.clear()
     w.sidebar.keep_open = keep_open
     w.sidebar.target_block = ""
+    if w.sidebar.live_host.is_empty() { w.sidebar.home.hidden = false }
+    else if section_index(w.sidebar, w.sidebar.live_id) is .Some(i) { w.sidebar.expanded[i].hidden = false }
+    w.sidebar.create_group = group
     w.sidebar.target = .Some("")
 }
 
@@ -394,16 +449,19 @@ priv fn sidebar_key(mut w: Workspace, code: u32, mods: u8, kind: u8) {
     w.status_dirty = true
 }
 
-priv fn sidebar_hit(w: Workspace, col: u64, row: u64, headings: bool = false) -> Option<u64> {
+priv fn sidebar_hit(w: Workspace, col: u64, row: u64, headings: bool = false, dy: u64 = std.u64.MAX) -> Option<u64> {
     if col < w.cols - sidebar_cols(w) || col >= w.cols { return .None }
-    let step = sidebar_step(w)
-    let heading = list_top(w.sidebar, content_rows(w), step)
-    if row < heading { return .None }
+    let layout = rail_layout(w)
+    let py = rail_y(w, row, dy)
+    if py < layout.top || py >= layout.bottom { return .None }
     let first = sidebar_first(w)
-    let y = heading
-    for index in first..std.num.min(first + sidebar_rows(w), w.sidebar.entries.len()) {
-        y += entry_height(w.sidebar, index, content_rows(w), step)
-        if row < y {
+    let y = layout.top
+    for index in first..std.num.min(first + sidebar_rows(w, true), w.sidebar.entries.len()) {
+        let cell = visible_rail_row(w.sidebar, layout, index, y)
+        if index == first && layout.inset > 0 { cell = trim_rail_row(cell, layout.inset) }
+        if py < y+cell.gap { return .None }
+        y += cell.height
+        if py < y {
             if headings || selectable(w.sidebar.entries[index]) { return .Some(index) }
             break
         }
@@ -441,29 +499,46 @@ priv fn rail_action(w: Workspace, col: u64, row: u64) -> RailAction {
     .None
 }
 
-priv fn program_part(w: Workspace, hit: Option<u64>, col: u64, row: u64) -> ProgramPart {
+priv fn program_part(w: Workspace, hit: Option<u64>, col: u64, row: u64, dy: u64 = std.u64.MAX) -> ProgramPart {
     let .Some(index) = hit else { return .None }
     let rows = content_rows(w)
-    if !desktop_list(w.sidebar, rows) { return .None }
+    if !desktop_list(w.sidebar, rows) && !preview_hosts(w.sidebar) { return .None }
+    let item = w.sidebar.entries[index]
+    if machine_heading(item) {
+        if col+13 >= w.cols && col+8 < w.cols && w.sidebar.live_host.is_empty() &&
+            w.sidebar.query.is_empty() && !w.sidebar.activity_view && action_available(w) { return .AddGroup }
+        if col+4 >= w.cols { return .Toggle }
+        return if col+8 >= w.cols { .AddTab } else { .Header }
+    }
+    if item.kind is .Remote {
+        if !item.block.is_empty() || item.remote_session.is_empty() { return .Program }
+        if item.empty { return if col+4 >= w.cols { .AddTab } else { .Header } }
+        if col+4 >= w.cols { return .Toggle }
+        return if col+8 >= w.cols { .AddTab } else { .Header }
+    }
     if w.sidebar.entries[index].kind is .Host && !w.sidebar.host_picker {
         if col+4 >= w.cols { return .Toggle }
         return if col+8 >= w.cols { .AddTab } else { .Header }
     }
     if !(w.sidebar.entries[index].kind is .Session) { return .None }
-    if w.sidebar.entries[index].folded || (entry_height(w.sidebar, index, rows, sidebar_step(w)) == 3 &&
-        (row == 0 || sidebar_hit(w, col, row-1) != hit)) {
+    let layout = rail_layout(w)
+    let header = rail_row(w.sidebar, layout, index).header
+    if layout.inset > 0 && index == sidebar_first(w) { header = std.num.max(header, layout.inset)-layout.inset }
+    if header > 0 && rail_y(w, row, dy) < rail_start(w, layout, index)+header {
+        if item.empty { return if col+4 >= w.cols { .AddTab } else { .Header } }
         if col+4 >= w.cols && w.sidebar.query.trim().is_empty() { return .Toggle }
-        return if col+8 >= w.cols { .AddTab } else { .Header }
+        if col+8 >= w.cols { return .AddTab }
+        return .Header
     }
     if col+4 >= w.cols && !w.sidebar.entries[index].block.is_empty() { .Close } else { .Program }
 }
 
 priv fn hover_id(entry: DirectoryEntry) -> str {
-    if entry.kind is .Host { entry.id.clone() } else { entry.block.clone() }
+    if entry.kind is .Host || entry.kind is .Remote { entry.id.clone() } else { entry.block.clone() }
 }
 
-priv fn hover_program(mut w: Workspace, hit: Option<u64>, col: u64, row: u64) -> bool {
-    let part = program_part(w, hit, col, row)
+priv fn hover_program(mut w: Workspace, hit: Option<u64>, col: u64, row: u64, dy: u64 = std.u64.MAX) -> bool {
+    let part = program_part(w, hit, col, row, dy)
     if hit == w.sidebar.hover && part == w.sidebar.part {
         if hit is .None { return false }
         if hit is .Some(i) && w.sidebar.hover_block == hover_id(w.sidebar.entries[i]) { return false }
@@ -480,7 +555,7 @@ priv fn hover_program(mut w: Workspace, hit: Option<u64>, col: u64, row: u64) ->
 priv fn update_program_hint(mut w: Workspace, now: u64) {
     if w.sidebar.part == .None && !w.sidebar.hint_visible { return }
     let valid = false
-    if w.sidebar.open && desktop_list(w.sidebar, content_rows(w)) &&
+    if w.sidebar.open && (desktop_list(w.sidebar, content_rows(w)) || preview_hosts(w.sidebar)) &&
         !actions_open(w) && !pane_dialog(w) && !selecting_session(w.sidebar) &&
         w.sidebar.hover is .Some(i) && i < w.sidebar.entries.len() {
         valid = w.sidebar.part != .None && w.sidebar.hover_block == hover_id(w.sidebar.entries[i])
@@ -497,30 +572,45 @@ priv fn update_program_hint(mut w: Workspace, now: u64) {
     }
 }
 
-priv fn sidebar_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64) {
+priv fn sidebar_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, dy: u64 = std.u64.MAX,
+    scroll_pixels: u64 = 0) {
     if !w.sidebar.context.operation.is_empty() { return }
     let inside = col >= w.cols - sidebar_cols(w)
     if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE {
-        let hit = if kind == terminal.MOUSE_LEAVE { Option<u64>.None } else { sidebar_hit(w, col, row) }
+        let hit = if kind == terminal.MOUSE_LEAVE { Option<u64>.None } else { sidebar_hit(w, col, row, true, dy) }
         let action = if kind == terminal.MOUSE_LEAVE { RailAction.None } else { rail_action(w, col, row) }
-        if !hover_program(mut w, hit, col, row) && action == w.sidebar.action { return }
+        if !hover_program(mut w, hit, col, row, dy) && action == w.sidebar.action { return }
         w.sidebar.action = action
     } else if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         let down = kind == terminal.MOUSE_SCROLL_DOWN
         if inside {
             let first = sidebar_first(w)
-            if down && first + sidebar_rows(w) < w.sidebar.entries.len() { w.sidebar.first = first + 1 }
-            else if !down && first > 0 { w.sidebar.first = first - 1 }
-            else { return }
+            if scroll_pixels != 0 {
+                if !pan_rail(mut w, first, down, scroll_pixels) { return }
+            } else {
+                if down && first + sidebar_rows(w) < w.sidebar.entries.len() { w.sidebar.first = first + 1 }
+                else if !down && first > 0 { w.sidebar.first = first - 1 }
+                else { return }
+                w.sidebar.inset = 0
+            }
+            w.sidebar.motion = RailMotion {}
             w.sidebar.scrolled = true
-            let hit = sidebar_hit(w, col, row)
-            let _ = hover_program(mut w, hit, col, row)
+            w.sidebar.scrollbar_until = std.u64.MAX
+            let hit = sidebar_hit(w, col, row, scroll_pixels != 0, dy)
+            let _ = hover_program(mut w, hit, col, row, dy)
         } else if previewing(w) {
             preview_scroll(mut w.sidebar, !down, 3)
         } else { scroll_active(mut w, .Delta(if down { -3 } else { 3 })) }
     } else if kind == terminal.MOUSE_PRESS && inside && button == 2 && w.embedded {
-        if sidebar_hit(w, col, row) is .Some(index) {
-            if desktop_list(w.sidebar, content_rows(w)) { session_menu(mut w, index, col, row, false) }
+        if !w.remote.host.is_empty() && desktop_list(w.sidebar, content_rows(w)) &&
+            sidebar_hit(w, col, row, true, dy) is .Some(i) && tools_available(w) &&
+            ((w.sidebar.entries[i].kind is .Heading && w.sidebar.entries[i].label == "SESSIONS") ||
+             (w.sidebar.entries[i].kind is .Host && w.sidebar.entries[i].id == w.sidebar.live_id)) {
+            connected_host_menu(mut w, col, row)
+            return
+        }
+        if sidebar_hit(w, col, row, false, dy) is .Some(index) {
+            if desktop_list(w.sidebar, content_rows(w)) { session_menu(mut w, index, col, row, false, dy) }
             else { rename_row(mut w, index) }
         }
         return
@@ -552,40 +642,81 @@ priv fn sidebar_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64
             },
             .AddHost => {
                 if local_hosts(w) && action_available(w) && !w.actions.waiting {
-                    let _ = command_prompt(mut w, add_host_command(), "")
+                    let _ = command_prompt(mut w, if w.embedded { remote_host_command() } else { add_host_command() }, "")
                 }
                 return
             },
             .New => { new_sidebar_session(mut w, true); return },
             .None => (),
         }
-        let .Some(index) = sidebar_hit(w, col, row, true) else { return }
+        let .Some(index) = sidebar_hit(w, col, row, true, dy) else { return }
         let entry = w.sidebar.entries[index]
-        if desktop_list(w.sidebar, content_rows(w)) && entry.kind is .Host && !w.sidebar.host_picker {
-            let part = program_part(w, .Some(index), col, row)
+        if (desktop_list(w.sidebar, content_rows(w)) || preview_hosts(w.sidebar)) && entry.kind is .Host && !w.sidebar.host_picker {
+            let part = program_part(w, .Some(index), col, row, dy)
             if part == .AddTab && w.sidebar.hover == .Some(index) && w.sidebar.part == .AddTab &&
                 w.sidebar.hover_block == entry.id {
-                browse_host(mut w, index, true)
+                create_in_section(mut w, index)
             } else { toggle_host_section(mut w, index) }
             return
         }
+        if entry.kind is .Remote && !entry.remote_session.is_empty() && entry.block.is_empty() {
+            let part = program_part(w, .Some(index), col, row, dy)
+            if part == .AddTab {
+                if w.sidebar.hover == .Some(index) && w.sidebar.part == .AddTab && w.sidebar.hover_block == entry.id {
+                    w.sidebar.selected = index
+                    activate_sidebar(mut w, true)
+                    w.sidebar.new_tab_on_attach = w.sidebar.connect || w.remote.returning
+                }
+                return
+            }
+            if entry.empty { return }
+            let sid = entry.remote_session.clone()
+            start_disclosure(mut w, index)
+            if entry.home { fold_child(mut w.sidebar.home, sid) }
+            else {
+                let i = section_index(w.sidebar, entry.parent_host) ?? { return }
+                fold_child(mut w.sidebar.expanded[i], sid)
+            }
+            build_directory(mut w.sidebar, w.session_id)
+            w.status_dirty = true
+            return
+        }
         if !selectable(entry) {
+            if desktop_list(w.sidebar, content_rows(w)) && entry.kind is .Heading && entry.group.is_empty() &&
+                (entry.label == "Local" || (entry.label == "SESSIONS" && w.sidebar.live_host.is_empty())) &&
+                w.sidebar.query.is_empty() && !w.sidebar.activity_view {
+                if w.sidebar.part == .AddGroup && w.sidebar.hover == .Some(index) && !w.actions.waiting &&
+                    program_part(w, .Some(index), col, row, dy) == .AddGroup {
+                    w.sidebar.home.hidden = false
+                    let _ = new_session_group(mut w)
+                    return
+                }
+                if col+8 >= w.cols && col+4 < w.cols {
+                    create_on_local(mut w)
+                    return
+                }
+                start_disclosure(mut w, index)
+                w.sidebar.home.hidden = !w.sidebar.home.hidden
+                build_directory(mut w.sidebar, w.session_id)
+                w.status_dirty = true
+                return
+            }
             if w.embedded && entry.kind is .Heading && col+11 >= w.cols && w.sidebar.host.is_empty() &&
-                (entry.label == "SESSIONS" || !entry.group.is_empty()) && action_available(w) && !w.actions.waiting {
-                let item = group_command(entry.group)
-                let _ = command_prompt(mut w, item, "")
+                !entry.group.is_empty() && !entry.home && entry.parent_host.is_empty() && action_available(w) && !w.actions.waiting {
+                let _ = command_prompt(mut w, group_command(entry.group), "")
             }
             return
         }
         if desktop_list(w.sidebar, content_rows(w)) && entry.kind is .Session {
-            let part = program_part(w, .Some(index), col, row)
-            if part == .Toggle || part == .AddTab {
+            let part = program_part(w, .Some(index), col, row, dy)
+            if entry.empty && part == .Header { return }
+            if part == .Toggle || part == .AddTab || (part == .Header && w.sidebar.query.trim().is_empty()) {
                 let id = entry.id.clone()
-                if part == .Toggle { toggle_programs(mut w, id) } else { session_new_tab(mut w, id) }
+                if part != .AddTab { toggle_programs(mut w, id) } else { session_new_tab(mut w, id) }
                 return
             }
             if part == .Close && w.sidebar.hover == .Some(index) && w.sidebar.hover_block == entry.block {
-                session_menu(mut w, index, col, row, true)
+                session_menu(mut w, index, col, row, true, dy)
                 return
             }
         } else if w.embedded && entry.kind is .Session && entry.current && entry.id == w.session_id &&

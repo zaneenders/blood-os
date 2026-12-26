@@ -2,6 +2,19 @@
 /// applying the buffer transform and scale. Zero dimensions mean unset.
 namespace wayland
 
+priv fn fractional_scale_request(mut c: Peer, req: Request, data: [u8]) fails { Invalid } {
+    if req.op != 1 { fail bad("invalid fractional scale request") }
+    exact(data, 2)?
+    let id = word(data, 0)?
+    let surface = word(data, 1)?
+    let i = index_of(c, surface)?
+    if c.surfaces[i].fractional_scale != 0 { fail protocol_error(req.id, 0, "duplicate fractional scale") }
+    create(mut c, id, Object { kind: .FractionalScale, surface })?
+    c.surfaces[i].fractional_scale = id
+    // Surface coordinates are physical pixels. UI scaling is client-side.
+    event(mut c.io, id, 0, [120])
+}
+
 @derive(Copy)
 priv struct Viewport {
     priv x: u64 = 0, priv y: u64 = 0, priv w: u64 = 0, priv h: u64 = 0,

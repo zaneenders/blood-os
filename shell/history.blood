@@ -1,0 +1,166 @@
+namespace blood_shell
+
+priv const HISTORY_LIMIT: u64 = 500
+priv const VISIT_LIMIT: u64 = 256
+priv const RECORD_LIMIT: u64 = 8192
+
+// Neither a stale file nor a directory name may inject terminal controls
+// into the editor. One UTF-8 record per line, oldest first.
+priv fn recordable(line: str) -> bool {
+    if line.len() > RECORD_LIMIT || line.starts_with(" ") || line.trim().is_empty() { return false }
+    for c in line.chars() { if terminal.is_term_hazard(c) { return false } }
+    true
+}
+
+priv fn remember(mut history: Vec<str>, line: str) {
+    if !recordable(line) { return }
+    for i in 0..history.len() {
+        if history[i] == line { let _ = history.try_remove(i); break }
+    }
+    if history.len() == HISTORY_LIMIT { let _ = history.try_remove(0) }
+    history.push(line.clone())
+}
+
+priv fn remember_visit(mut visits: Vec<str>, cwd: str) {
+    if visits.len() == VISIT_LIMIT { let _ = visits.try_remove(0) }
+    visits.push(cwd.clone())
+}
+
+priv fn state_path(env: std.sys.EnvMap) -> Option<str> {
+    if env.get("BSH_HISTORY") == .Some("off") { return .None }
+    let base = env.get("XDG_STATE_HOME") ?? ""
+    if base.starts_with("/") { return .Some("$base/bsh") }
+    let home = env.get("HOME") ?? ""
+    if !home.starts_with("/") { return .None }
+    .Some("$home/.local/state/bsh")
+}
+
+priv fn state_dir(env: std.sys.EnvMap) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let invalid = std.os.Errno { code: std.os.EINVAL }
+    let path = state_path(env) ?? fail invalid
+    let uid = std.os.current_euid() ?? fail invalid
+    std.os.mkdir_all(std.path.parent(path) ?? fail invalid)?
+    try { std.os.mkdir(path, 0o700)? } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } },
+    }
+    let dir = std.os.DirFd.open_dir_nofollow(path)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let st = dir.borrow().fstat()?
+    if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o077) != 0 { fail invalid }
+    move dir
+}
+
+priv fn load_records(dir: std.os.DirFd, name: str) -> Vec<str>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let file = try { dir.open_at_bytes(name, flags, 0)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return [] }
+            fail std.os.Errno { code }
+        },
+    }
+    defer std.os.close_quiet(move file)
+    let st = file.fstat()?
+    let invalid = std.os.Errno { code: std.os.EINVAL }
+    if (std.sys.stat_mode(st) & 0o170077) != 0o100000 || std.sys.stat_nlink(st) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st)) { fail invalid }
+    let limit = if name == "history" { HISTORY_LIMIT } else { VISIT_LIMIT }
+    let raw = std.bytes.Bytes.new()
+    let block = [0u8; 8192]
+    loop {
+        let n = file.read(mut block)?
+        if n == 0 { break }
+        if raw.len() + n > limit * (RECORD_LIMIT + 1) { fail invalid }
+        raw.push_bytes(block[0..n])
+    }
+    let result = Vec.new<str>()
+    let seen = Set.new<str>()
+    let text = raw.to_str() ?? fail invalid
+    for line in text.lines() {
+        if !recordable(line) { continue }
+        if name == "history" {
+            if !seen.insert(line.clone()) { continue }
+        } else if !line.starts_with("/") { continue }
+        if result.len() == limit { fail invalid }
+        result.push(line.clone())
+    }
+    move result
+}
+
+// Lock the directory, not the data inode replaced by rename. Reload while
+// holding the lock so two prompts submitting from old snapshots merge.
+priv fn persist(env: std.sys.EnvMap, name: str, record: str) -> Vec<str>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dir = state_dir(env)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let deadline = std.perf.now_ns() + 100_000_000
+    loop {
+        let result = std.os.Libc.flock(dir.raw_fd(), std.os.LOCK_EX | std.os.LOCK_NB) ?? -1i32
+        if result == 0 { break }
+        if std.perf.now_ns() >= deadline { fail std.os.Errno { code: std.os.EAGAIN } }
+        let _ = std.os.term_poll(-1, 0, 1)
+    }
+    let rows = load_records(dir, name)?
+    if name == "history" { remember(mut rows, record) }
+    else { remember_visit(mut rows, record) }
+    let tmp = ".$name.tmp"
+    let _ = try dir.unlink_at(tmp, 0)
+    let file = dir.open_at_bytes(tmp, std.os.O_CREAT | std.os.O_WRONLY | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+    errdefer { let _ = try dir.unlink_at(tmp, 0) }
+    let data = std.text.join(rows, "\n")
+    data.push("\n")
+    let wrote = try std.os.write_all(file, data)
+    std.os.close(move file)?
+    let _ = wrote?
+    dir.rename_at_bytes(tmp, dir, name)?
+    move rows
+}
+
+priv fn sync_history(mut sh: Shell) needs { std.os.Libc } {
+    let dir = state_dir(sh.env) ?? return
+    defer std.os.DirFd.close_quiet(move dir)
+    if (try load_records(dir, "history")) is .Ok(lines) { sh.history = move lines }
+    if (try load_records(dir, "directories")) is .Ok(paths) { sh.visits = move paths }
+}
+
+priv fn save_history(mut sh: Shell, line: str) needs { std.os.Libc } {
+    if !recordable(line) { return }
+    let rows = persist(sh.env, "history", line) ?? { remember(mut sh.history, line); return }
+    sh.history = move rows
+}
+
+priv fn visit(mut sh: Shell, cwd: str) needs { std.os.Libc } {
+    if !cwd.starts_with("/") || !recordable(cwd) { return }
+    let rows = persist(sh.env, "directories", cwd) ?? { remember_visit(mut sh.visits, cwd); return }
+    sh.visits = move rows
+}
+
+// Every visit contributes a weight that halves every 32 directory changes.
+// Resolve ties in favor of the most recent match and ignore deleted paths.
+priv fn jump(sh: Shell, query: str) -> Option<str> needs { std.os.Libc } {
+    let needle = std.text.ascii_lower_str(query)
+    let current = sh.env.get("PWD") ?? ""
+    let scores = Map.new<str, u64>()
+    for i in 0..sh.visits.len() {
+        let path = sh.visits[i]
+        if path == current || !std.text.ascii_lower_str(path).contains(needle) { continue }
+        let weight = 256u64 >> ((sh.visits.len() - 1 - i) / 32)
+        let score = (scores.get(path) ?? 0u64) + weight
+        scores.insert(path.clone(), score)
+    }
+    let best = 0u64
+    let result: Option<str> = .None
+    for path in sh.visits {
+        let score = scores.get(path) ?? continue
+        if score < best { continue }
+        let st = std.os.stat_bytes(path) ?? continue
+        if (std.sys.stat_mode(st) & 0o170000) != 0o040000 { continue }
+        best = score
+        result = .Some(path.clone())
+    }
+    move result
+}

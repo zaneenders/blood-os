@@ -1,16 +1,18 @@
 namespace desktop
 
 priv const HELP: str = """
-blood-os                          Start a new Rex session with the sidebar open
+blood-os                          Open the desktop
 blood-os -s LABEL                 Attach to a Rex session
 blood-os --standalone             Use Blood Rex's local shells
 blood-os --nested [--standalone]  Run inside a Kitty graphics terminal (F12 exits)
 blood-os --preview FILE.png       Render a private, live Rex session offscreen
 blood-os --preview-panes FILE.png Render two Rex windows with a nested split
 blood-os --preview-activity FILE.png Show working and completed terminals
-blood-os --preview-session-menu FILE.png Show the sidebar context menu
+blood-os --preview-session-menu FILE.png Show the session header menu
+blood-os --preview-tab-menu FILE.png Show the sidebar tab menu
 blood-os --preview-palette FILE.png  Show the Rex command palette over a split
 blood-os --preview-launcher FILE.png Show the desktop launcher over Rex
+blood-os --desktop-preview FILE.png Render the configured desktop background
 blood-os --gpu-preview FILE.png   Render the desktop on the GPU without a VT
 blood-os --wayland-info           Query the current display from a new local shell
 blood-os --logs                   Show recent desktop events and crash times
@@ -25,7 +27,8 @@ blood-os [--nested] --wayland [--standalone]     Require the Wayland server
 
 Wayland starts by default. Run ladybird URL in a new local shell.
 New local terminals prefer ~/.local/bin/bsh. BLOOD_REX_SHELL overrides the path.
-Super+B opens Ladybird or toggles apps and Rex.
+Super+B opens your preferred browser or toggles apps and Rex.
+Ctrl+Super+Left/Right tiles a window. Add Shift to resize the split.
 Super+Tab cycles windows. Super+1–9 switches spaces. Alt+1–9 selects Rex tabs.
 
 Super+/ toggles the full Rex sidebar and keeps typing in the shell.
@@ -62,8 +65,10 @@ priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, o
     diagnose(mut w, .Started { width, height })
     flush_diagnostics(mut w.diagnostics)
     defer { diagnose(mut w, .Stopped); flush_workspace(mut w) }
+    w.status.prefs = read_preferences(desktop_config_directory())
     let wall = canvas(w)
-    if gpu_wallpaper(mut wall, false) { console_log(c"Blood OS: GPU wallpaper ready") }
+    if photo_wallpaper(mut wall) { console_log(c"Blood OS: photo wallpaper ready") }
+    else if gpu_wallpaper(mut wall, false) { console_log(c"Blood OS: GPU wallpaper ready") }
     else {
         console_log(c"Blood OS: using CPU wallpaper")
         wallpaper(mut wall)
@@ -81,6 +86,8 @@ priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, o
     let input: [u8; 8192] = [0u8; 8192]
     let clips = start_clipboard(mut w, mut transport)
     defer close_clipboard(move clips)
+    let indexes = Vec.new_linear<IndexJob>()
+    defer close_indexes(move indexes)
     let radios = Vec.new_linear<RadioJob>()
     defer close_radios(move radios)
     let movie: Option<Movie> = .None
@@ -91,6 +98,7 @@ priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, o
         if change > 0 {
             resume_keyboard(mut keys, mut w)
             frame.rex_space = 0
+            frame.scene_space = 0
             frame.last_pointer = .None
             w.redraw = true
         }
@@ -100,21 +108,28 @@ priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, o
         desktop_turn(mut w, mut transport, active)
         let rendered = host.now()
         way_turn(mut wl, mut w, rendered)
+        let painted = host.now()
+        refresh_catalog(mut w, mut transport, wl, spaces, mut indexes, painted)
+        let indexed = host.now()
+        preference_turn(mut w, mut wall)
+        update_occupancy(mut w, w.space, transport.active() || w.way.front != 0)
         clipboard_turn(mut clips, mut w, mut wl, rendered)
         radio_turn(mut radios, mut w, rendered)
         let composed = host.now()
         let presented = present_frame(mut w, mut frame, wall, mut movie)
         if w.diagnostics.enabled {
             let end = host.now()
-            if slow_frame(mut w.diagnostics, start, active, rendered, composed, end) is .Some(event) {
+            let extra = FrameServices { catalog: indexed-painted, other: composed-indexed }
+            if slow_frame(mut w.diagnostics, start, active, rendered, composed, end, extra) is .Some(event) {
                 diagnose(mut w, event)
             }
-            if account_frame(mut w.diagnostics.frames, start, active, rendered, composed, end, presented) is .Some(period) {
+            if account_frame(mut w.diagnostics.frames, start, active, rendered, composed, end, presented, extra) is .Some(period) {
                 diagnose(mut w, .Busy(period))
             }
         }
         flush_desktop(mut w, mut spaces)
-        wait_way(wl, transport, w, PointerSys.fd(keys.seat), 0, clips)
+        let index_due = if indexes.is_empty() { 0u64 } else { host.now()+10_000_000 }
+        wait_way(wl, transport, w, PointerSys.fd(keys.seat), index_due, clips)
         if !read_desktop(mut w, mut keys, mut host, mut input) { break }
     }
     0
@@ -156,13 +171,18 @@ priv fn present_frame(mut w: Workspace, mut frame: Canvas, wall: Canvas, mut mov
 // External clients can supply arbitrary cursor offsets and use full frames.
 priv fn changed_regions(mut frame: Canvas, w: Workspace) -> Vec<Bounds> {
     let last = std.mem.replace(mut frame.last_pointer, .None)
-    if !w.native_desktop || w.way.shown { return [] }
+    if !w.native_desktop { return [] }
     let size = frame.ch*3/2
     let here = box(w.px.to_u64(), w.py.to_u64(), size, size)
+    if w.way.shown && !w.launcher.open && w.capture != .Toolbar && w.way.cursor is .Some(sprite) {
+        let (x,y,width,height) = sprite.bounds(frame.width, frame.height, here.x, here.y)
+        here = box(x,y,width,height)
+    }
     frame.last_pointer = .Some(here)
     let .Some(old) = last else { return [] }
     if !w.redraw { return [old, here] }
-    let .Some(area) = frame.rex_damage else { return [] }
+    let .Some(area) = frame.content_damage else { return [] }
+    if w.way.shown { return [box(0,0,frame.width,2*frame.ch), area, old, here] }
     [box(0, 0, frame.width, client_bounds(w).y), area, old, here]
 }
 
@@ -181,7 +201,22 @@ priv fn paint_pointer(mut frame: Canvas, w: Workspace) {
     for j in y..bottom {
         for i in x..right { frame.under.push(frame.pixels[j * frame.width + i]) }
     }
-    arrow(mut frame, x, y)
+    let area = client_bounds(w)
+    if w.rex && !w.home && !w.launcher.open && !w.picker.open && !w.way.shown &&
+        x >= area.x && y >= area.y && x < area.x+area.w && y < area.y+area.h &&
+        w.client.resize_axis(x-area.x, y-area.y) is .Some(vertical) && size >= 12 {
+        // Stay inside the pointer backing store so restoring it leaves no trails.
+        let mid = size/2
+        for pad in [1u64, 0u64] {
+            let ink = if pad == 1 { 0xff10131au32 } else { 0xfff9fcffu32 }
+            for i in 1..size-1 {
+                let edge = std.num.min(i-1, size-2-i)
+                let radius = if edge <= size/4 { edge+pad } else { 1+pad }
+                if vertical { rect(mut frame, x+mid-radius, y+i, 2*radius+1, 1, ink) }
+                else { rect(mut frame, x+i, y+mid-radius, 1, 2*radius+1, ink) }
+            }
+        }
+    } else { arrow(mut frame, x, y) }
 }
 
 priv fn restore_pointer(mut frame: Canvas, w: Workspace) {
@@ -205,6 +240,7 @@ priv fn native(rex: bool, selection: str, opts: WayOptions) -> u8
         graphics.Gpu, std.mem.Arena, std.sys.Stdio, std.sys.Env, std.sys.Fs, WallClock,
         linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
 {
+    linuxvt.Console.desktop_scale(read_preferences(desktop_config_directory()).scale.to_u32())
     let keys = ConsoleKeys { caps_as_ctrl: true }
     let flags = ConsoleSys.prepare(mut keys.layout)
     if flags < 0 {
@@ -250,6 +286,7 @@ priv fn run() -> u8
     fails { std.sys.IoError, image.Error }
 {
     let args = std.os.args()
+    if args.len() == 2 && args[0] == "--launcher-index" { return write_index(args[1])? }
     if args.len() == 1 && (args[0] == "--copy" || args[0] == "--paste") { return clipboard_cli(args[0] == "--copy")? }
     if args.len() == 1 && args[0] == "--logs" { return show_logs()? }
     if args.len() == 1 && args[0] == "--mark" {
@@ -267,8 +304,9 @@ priv fn run() -> u8
     if args.len() == 1 && args[0] == "--wayland-info" { return display_info()? }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.eprintln(HELP); return 0 }
     if args.len() == 2 && (args[0] == "--preview" || args[0] == "--preview-panes" ||
-        args[0] == "--preview-activity" || args[0] == "--preview-session-menu" ||
-        args[0] == "--preview-palette" || args[0] == "--preview-launcher" || args[0] == "--gpu-preview" || args[0] == "--wayland-preview") {
+        args[0] == "--preview-activity" || args[0] == "--preview-session-menu" || args[0] == "--preview-tab-menu" ||
+        args[0] == "--preview-palette" || args[0] == "--preview-launcher" || args[0] == "--desktop-preview" ||
+        args[0] == "--gpu-preview" || args[0] == "--wayland-preview") {
         if std.sys.Fs.exists(args[1])? { std.sys.Stdio.eprintln("Choose a new preview filename."); return 2 }
         let grid: [u32; 4] = [0u32; 4]
         if Display.open(mut grid, 1) != 1 { fail std.sys.io(.Invalid, "monospace font") }
@@ -276,6 +314,7 @@ priv fn run() -> u8
         let w = layout(grid[0].to_u64(), grid[1].to_u64(), grid[2].to_u64(), grid[3].to_u64(), true)
         load_interface_font(mut w.client)
         w.native_desktop = true
+        w.status.prefs = read_preferences(desktop_config_directory())
         update_zone(mut w)
         refresh_status(mut w, std.perf.now_ns())
         if args[0] == "--wayland-preview" {
@@ -284,12 +323,13 @@ priv fn run() -> u8
             defer flush_diagnostics(mut w.diagnostics)
             return way_preview(mut w, args[1])?
         }
-        if args[0] == "--gpu-preview" {
+        if args[0] == "--gpu-preview" || args[0] == "--desktop-preview" {
             w.home = true
             w.way.enabled = true
             let wall = canvas(w)
             let frame = canvas(w)
-            if !gpu_wallpaper(mut wall, true) { return 1 }
+            if args[0] == "--desktop-preview" { software_wallpaper(mut wall); preference_turn(mut w, mut wall) }
+            else if !gpu_wallpaper(mut wall, true) { return 1 }
             compose(mut frame, wall, w)
             save(frame, args[1])?
             return 0
@@ -297,6 +337,7 @@ priv fn run() -> u8
         let scene = if args[0] == "--preview-panes" { RexScene.Panes }
             else if args[0] == "--preview-activity" { RexScene.Activity }
             else if args[0] == "--preview-session-menu" { RexScene.SessionMenu }
+            else if args[0] == "--preview-tab-menu" { RexScene.TabMenu }
             else if args[0] == "--preview-palette" { RexScene.Palette }
             else if args[0] == "--preview-launcher" { RexScene.Launcher } else { RexScene.Terminal }
         preview(mut w, args[1], scene)?

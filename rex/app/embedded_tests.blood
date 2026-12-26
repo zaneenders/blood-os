@@ -11,6 +11,19 @@ pub fn Client.take_input(mut c: Client) -> std.bytes.Bytes {
 
 pub fn Client.search_query(c: Client) -> str { c.state.sidebar.query.clone() }
 
+pub fn Client.floating_pane_active(c: Client) -> bool {
+    let slot = selected_slot(c.state)
+    if slot == 0 || slot > c.state.layout.windows.len() { return false }
+    (try float_id(c.state.layout.windows[slot-1], active_block(c.state), false)) is .Ok(_)
+}
+
+pub fn Client.saved_tab_at(c: Client, x: u64, y: u64) -> str {
+    let w = c.state
+    let hit = sidebar_hit(w, x/w.cell_width, y/w.cell_height, false, y%w.cell_height) ?? return ""
+    let item = w.sidebar.entries[hit]
+    if item.kind is .Remote && !item.block.is_empty() { item.remote_session.clone() } else { "" }
+}
+
 pub fn Client.session_caption(c: Client, id: str) -> str {
     for item in c.state.sidebar.entries {
         if item.kind is .Session && item.id == id { return item.caption.title.clone() }
@@ -49,8 +62,11 @@ test "embedded sidebar lists local sessions in server order above hosts and rese
     assert w.sidebar.entries[0].label == "SESSIONS"
     assert w.sidebar.entries[2].id == "b" && w.sidebar.entries[2].current
     assert w.sidebar.entries[1].id == "a" && w.sidebar.entries[1].detail == "a"
-    assert w.sidebar.entries[3].label == "HOSTS"
-    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 77, 3, 0, 0, 0)
+    assert w.sidebar.entries.len() == 3
+    w.sidebar.hosts = std.json.Value.parse(r#"[{"id":"h","label":"tower","endpoints":["unix:///tmp/example.sock"]}]"#)?
+    build_directory(mut w.sidebar, "b")
+    assert w.sidebar.entries.len() == 4 && w.sidebar.entries[3].kind is .Host && w.sidebar.entries[3].label == "tower"
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 77, 3, 0, 0, 9)
     assert w.sidebar.target == .Some("a") && w.sidebar.keep_open
     w.sidebar.target = .None
     w.sidebar.host = "home"
@@ -71,9 +87,9 @@ test "the embedded sidebar keeps the first terminal cell clickable and never for
     add_view(mut w, 1)
     assert w.views[0].term.cols() == 120 && w.views[0].term.rows() == 51
     receive_bytes(mut w.views[0], b"\x1b[?1000h\x1b[?1006h", 1)
-    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 0, 0, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 0, 0, terminal.MOD_SHIFT, 0, 0)
     mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 120, 1, 0, 0, 0)
-    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<0;1;1M\x1b[<0;120;2m"
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<4;1;1M\x1b[<0;120;2m"
     w.views[0].tx.clear()
     mouse_at(mut w, terminal.MOUSE_PRESS, 0, 140, 0, 0, 0, 0)
     assert w.sidebar.open && w.views[0].tx.is_empty()
@@ -125,7 +141,12 @@ test "inline search restores hosts on clear and leaves escape and clicks out of 
     c.paste("abcdef")
     assert c.state.sidebar.entries.len() == 2 && c.state.sidebar.entries[1].label == "café"
     c.mouse(terminal.MOUSE_PRESS, 0, 1180, 735, 0)
-    assert c.search_query().is_empty() && c.state.sidebar.entries[4].label == "studio"
+    assert c.search_query().is_empty() && c.state.sidebar.entries[3].label == "studio"
+    c.mouse(terminal.MOUSE_PRESS, 0, 1070, 14, 0)
+    assert c.state.sidebar.home.hidden && c.state.sidebar.entries.len() == 2
+    assert c.state.sidebar.entries[1].label == "studio"
+    c.mouse(terminal.MOUSE_PRESS, 0, 1070, 14, 0)
+    assert !c.state.sidebar.home.hidden && c.state.sidebar.entries[2].id == "two"
     c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
     assert c.sidebar_open() && !c.search_focused() && c.take_input().is_empty()
 }
@@ -183,21 +204,28 @@ test "grouped sessions and hosts share hit targets with scrolling and keyboard s
     }
     w.sidebar.entries.push(DirectoryEntry { kind: .Heading, label: "Hosts" })
     for i in 4..12u64 {
-        w.sidebar.entries.push(DirectoryEntry { kind: .Host, label: "host", id: "host:$i" })
+        w.sidebar.entries.push(DirectoryEntry { kind: .Host, label: "host", id: "host:$i", folded: true })
     }
-    assert sidebar_first(w) == 0 && sidebar_rows(w) == 10
-    for row in 2..5u64 { assert sidebar_hit(w, 120, row) == .Some(1) }
-    for row in 5..8u64 { assert sidebar_hit(w, 120, row) == .Some(2) }
-    assert sidebar_hit(w, 120, 8) is .None && sidebar_hit(w, 120, 10) == .Some(4)
-    assert sidebar_hit(w, 120, 21) == .Some(9) && sidebar_hit(w, 120, 22) is .None
+    // At 230 pixels wide each tab and session header has a 34px pitch.
+    // Consecutive hosts get an extra 16px of space above their controls.
+    assert sidebar_first(w) == 0 && sidebar_rows(w) == 8
+    assert sidebar_hit(w, 120, 1, false, 13) is .None
+    assert sidebar_hit(w, 120, 1, false, 14) == .Some(1)
+    assert sidebar_hit(w, 120, 5, false, 1) == .Some(1)
+    assert sidebar_hit(w, 120, 5, false, 2) == .Some(2)
+    assert sidebar_hit(w, 120, 9) is .None && sidebar_hit(w, 120, 10) is .None
+    assert sidebar_hit(w, 120, 11) == .Some(4) && sidebar_hit(w, 120, 19) == .Some(7)
+    assert sidebar_hit(w, 120, 22) is .None
     w.sidebar.selected = 11
-    assert sidebar_first(w) == 2 && sidebar_rows(w) == 10
+    assert sidebar_first(w) == 3 && sidebar_rows(w) == 9
     assert sidebar_hit(w, 120, 20) == .Some(11)
+    sidebar_mouse(mut w, terminal.MOUSE_SCROLL_UP, 0, 120, 7)
+    assert sidebar_first(w) == 2 && w.sidebar.hover == .Some(4)
     sidebar_mouse(mut w, terminal.MOUSE_SCROLL_UP, 0, 120, 7)
     assert sidebar_first(w) == 1 && w.sidebar.hover is .None
     sidebar_mouse(mut w, terminal.MOUSE_SCROLL_UP, 0, 120, 7)
     assert sidebar_first(w) == 0 && w.sidebar.hover == .Some(2)
-    assert sidebar_hit(w, 120, 21) == .Some(9)
+    assert sidebar_hit(w, 120, 19) == .Some(7)
 }
 
 test "sidebar controls and rows do not overlap at compact and normal sizes" {
@@ -210,10 +238,14 @@ test "sidebar controls and rows do not overlap at compact and normal sizes" {
             }
             let left = content_cols(w)
             let step = sidebar_step(w)
-            let first = list_top(w.sidebar, rows, step)
-            let pitch = if rows >= 18 { 3u64 } else { step }
-            let end = first + pitch * sidebar_rows(w)
-            assert first < end && end <= rows - 2
+            let first = list_top(w.sidebar, rows, step)*19
+            let pitch = if rows >= 18 { 68u64 } else { step*19 }
+            let full = first + pitch * sidebar_rows(w)
+            let bottom = (rows-2)*19
+            assert first < full && full <= bottom
+            // A final heading or tab is visible when at least half of it
+            // fits above the footer. The footer never selects a row.
+            let end = if rows >= 18 { std.num.min(bottom, (bottom+17)/34*34) } else { full }
             if rows >= 18 {
                 assert rail_action(w, cols-1, 0) == .None
                 assert rail_action(w, left+3, rows-1) == .Search
@@ -224,14 +256,99 @@ test "sidebar controls and rows do not overlap at compact and normal sizes" {
                 assert rail_action(w, left+3, rows-1) == .New
                 assert rail_action(w, cols-2, rows-1) == .Refresh
             }
-            for row in 0..rows {
-                assert sidebar_hit(w, left-1, row) is .None
-                if row >= step && row < first { assert rail_action(w, left+3, row) == .Search }
-                if row >= first && row < end {
-                    assert sidebar_hit(w, left+3, row) == .Some((row-first)/pitch)
+            for y in 0..(rows*19) {
+                let row = y/19
+                assert sidebar_hit(w, left-1, row, false, y%19) is .None
+                if y >= step*19 && y < first { assert rail_action(w, left+3, row) == .Search }
+                if y >= first && y < end {
+                    assert sidebar_hit(w, left+3, row, false, y%19) == .Some((y-first)/pitch)
                     assert rail_action(w, left+3, row) == .None
-                } else { assert sidebar_hit(w, left+3, row) is .None }
+                } else { assert sidebar_hit(w, left+3, row, false, y%19) is .None }
             }
         }
+    }
+}
+
+test "desktop launch stays empty, creates only on click, resumes idle shells and closes from the title command" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, pty.PtySys, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "rex-launch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let socket = "$home/rex.sock"
+        let server = test_server(home, socket)?
+        defer stop_test_server(move server)
+        let t = Transport.new(socket, home)
+        defer Transport.close(move t)
+        let client = Client.new(120, 36, 8, 16)
+        t.attach(mut client, "", .Launch)?
+        remote_step(mut t, mut client)?
+        assert client.in_app() && client.sidebar_open() && client.session().is_empty()
+        client.paste("never send")
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        assert t.sessions()?.is_empty() && !input_pending(client.state.views[0])
+        client.mouse(terminal.MOUSE_PRESS, 0, 48*8, 18*16, 0)
+        assert client.state.sidebar.target is .Some(_)
+        remote_step(mut t, mut client)?
+        assert !client.state.welcome && !client.session().is_empty()
+        wait_remote(mut t, mut client, "REX_READY>")?
+        let session = client.session()
+        let block = active_block(client.state)
+        assert !session.is_empty() && !block.is_empty()
+        t.detach()
+        t.attach(mut client, "", .Launch)?
+        assert client.session() == session
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert client.session() == session && active_block(client.state) == block && t.sessions()?.len() == 1
+        // The entire name folds the session, even toward the trailing end.
+        // Closing the session is an explicit menu or title command.
+        let x = client.cols()-10
+        let y = client.sidebar_pitch()*13/16+client.sidebar_pitch()/2
+        for folded in [true, false] {
+            client.mouse(terminal.MOUSE_MOVE, 0, x*8, y, 0)
+            assert client.state.sidebar.part == .Header
+            client.mouse(terminal.MOUSE_PRESS, 0, x*8, y, 0)
+            client.mouse(terminal.MOUSE_RELEASE, 0, x*8, y, 0)
+            assert client.state.sidebar.collapsed.contains(session) == folded && !client.pane_modal()
+        }
+        client.title_command(.CloseSession)
+        assert client.state.panes.confirm == "session.close"
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        remote_step(mut t, mut client)?
+        assert client.state.panes.empty && !client.pane_modal() && client.sidebar_open() && !client.done()
+        client.key('t', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        wait_remote(mut t, mut client, "REX_READY>")?
+        assert client.session() == session && active_block(client.state) == block
+        // A group close returns directly to the previous terminal without
+        // losing the server-side undo history or forwarding queued input.
+        assert new_session_group(mut client.state)
+        remote_step(mut t, mut client)?
+        let group = client.session()
+        assert group != session && client.label().ends_with(" / Main")
+        client.title_command(.CloseSession)
+        client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        client.paste("never forward")
+        remote_step(mut t, mut client)?
+        assert !client.done() && !client.pane_modal() && !client.actions_open()
+        assert client.session() == session && active_block(client.state) == block
+        assert !input_pending(client.state.views[client.state.active])
+        client.key('t', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        remote_step(mut t, mut client)?
+        assert client.session() == group && !client.done() && !client.pane_modal()
+        // The same fallback applies when another client removes a session.
+        client.state.previous_terminal = ContextTarget {}
+        let peer = connect_control(socket)?
+        defer close_control(move peer)
+        let _ = rpc(mut peer, "session.attach", "{\"session_id\":${quoted(group)}}")?
+        let _ = rpc(mut peer, "session.attach", "{\"session_id\":${quoted(session)}}")?
+        let _ = rpc(mut peer, "session.destroy", "{\"session_id\":${quoted(group)}}")?
+        remote_step(mut t, mut client)?
+        assert client.session() == session && !client.done() && !client.pane_modal()
+        let _ = rpc(mut peer, "session.destroy", "{\"session_id\":${quoted(session)}}")?
+        remote_step(mut t, mut client)?
+        assert client.state.panes.empty && !client.done() && !client.pane_modal()
+        assert client.sidebar_open() && t.sessions()?.is_empty()
     }
 }

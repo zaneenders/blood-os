@@ -20,7 +20,7 @@ test "launcher opens graphical Ladybird beside a live Rex xdg window and cycles 
             defer blood_rex.Transport.close(move t)
             let h = open_way(w)?
             defer close_way(move h)
-            assert h.profile == "blood-os-1" || std.sys.Env.var("BLOOD_LADYBIRD_TEMPORARY") == .Some("1")
+            assert h.profile == LADYBIRD_PROFILE || std.sys.Env.var("BLOOD_LADYBIRD_TEMPORARY") == .Some("1")
             h.profile = ""
             prepare_way(mut h, mut w, mut t, WayOptions {})?
             t.attach(mut w.client, "launcher", .Create)?
@@ -80,10 +80,9 @@ test "launcher opens graphical Ladybird beside a live Rex xdg window and cycles 
             // must be independent of the terminal left on the first one.
             handle_key(mut w, '2', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
             spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
-            let web = browser_button(w)
-            assert h.profile == "blood-os-2" || std.sys.Env.var("BLOOD_LADYBIRD_TEMPORARY") == .Some("1")
-            h.profile = ""
-            click_at(mut w, web.x+web.w/2, web.y+web.h/2)
+            assert h.profile.is_empty()
+            toggle_launcher(mut w)
+            launch_selected(mut w)
             let deadline = std.perf.now_ns()+15_000_000_000
             while !w.way.shown {
                 way_turn(mut h, mut w, std.perf.now_ns())
@@ -97,17 +96,92 @@ test "launcher opens graphical Ladybird beside a live Rex xdg window and cycles 
             spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
             way_turn(mut h, mut w, std.perf.now_ns())
             assert w.space == 1 && w.occupied[1] && !w.way.shown && w.client.session() == id
-            handle_key(mut w, '2', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            w.way.launch = true
             spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
             way_turn(mut h, mut w, std.perf.now_ns())
-            assert w.way.shown && w.way.front == window && h.clients.len() == 1
-            handle_key(mut w, 'q', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            assert w.space == 2 && w.way.shown && w.way.front == window && h.clients.len() == 1
+            handle_key(mut w, 'm', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert !w.way.shown && w.way.front == window && h.clients.len() == 1
+            handle_key(mut w, terminal.KEY_TAB, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert w.way.shown && w.way.generation != window && h.clients.len() == 1
+            handle_key(mut w, 'q', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
             while w.way.shown {
                 way_turn(mut h, mut w, std.perf.now_ns())
                 assert std.perf.now_ns() < deadline
                 let _ = std.sys.SleepSys.usleep(10000)
             }
             assert w.home && !w.picker.open && !t.active()
+        }
+    }
+}
+
+test "Chromium maps and refocuses on the launcher display" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, wayland.Linux,
+        std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, std.mem.Arena,
+        linuxvt.Native, pty.PtySys } {
+        if std.sys.Env.var("BLOOD_TEST_CHROMIUM") != .Some("1") { return }
+        let dir = std.test.TempDir.new_in("/tmp", "chromium-launch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let w = sample()
+        w.home = true
+        w.way.enabled = true
+        let h = open_way(w)?
+        h.chromium_dir = dir.path().clone()
+        defer close_way(move h)
+        toggle_launcher(mut w)
+        desktop_paste(mut w, "chromium")
+        launch_selected(mut w)
+        let until = std.perf.now_ns()+15_000_000_000
+        while !w.way.shown {
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert !h.chromium.is_empty() && std.perf.now_ns() < until
+            let _ = std.sys.SleepSys.usleep(10000)
+        }
+        let window = h.servers[0].external_window("chromium")
+        assert window != 0 && !w.way.pixels.is_empty()
+        show_way(mut w, false)
+        w.way.launch_chromium = true
+        way_turn(mut h, mut w, std.perf.now_ns())
+        assert w.way.shown && w.way.front == window && h.chromium.len() == 1
+        snap_window(mut w, true, false)
+        way_turn(mut h, mut w, std.perf.now_ns())
+        assert w.tiles.external == 1 && w.tiles.right == window
+        handle_key(mut w, terminal.KEY_TAB, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        way_turn(mut h, mut w, std.perf.now_ns())
+        assert w.switcher.cards.len() >= 1 && w.switcher.cards[0].preview.len() == 192*120
+        assert w.switcher.cards[0].active
+        // Add a local terminal to the empty half, then change focus by click.
+        w.switcher = Switcher {}
+        w.home = false
+        show_way(mut w, false)
+        snap_window(mut w, false, false)
+        way_turn(mut h, mut w, std.perf.now_ns())
+        assert w.tiles.local == -1 && w.tiles.right != 0
+        let data = Vec.filled<u32>(w.client.cols()*w.cell_width*w.client.rows()*w.cell_height, 0xff211733)
+        assert h.servers[0].present_local("Rex", "org.blood.Rex", (w.client.cols()*w.cell_width).to_u32(),
+            (w.client.rows()*w.cell_height).to_u32(), data.view_of())
+        way_turn(mut h, mut w, std.perf.now_ns())
+        click_at(mut w, 960, 400)
+        way_turn(mut h, mut w, std.perf.now_ns())
+        assert w.way.shown && tiled_rex_visible(w) && w.tiles.external == 1
+        handle_key(mut w, terminal.KEY_TAB, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        way_turn(mut h, mut w, std.perf.now_ns())
+        assert !w.way.shown && w.switcher.cards.len() == 2
+        provide { linuxvt.Driver } {
+            let spaces = Vec.new_linear<Space>()
+            defer close_spaces(move spaces)
+            let t = blood_rex.Transport.new("", "")
+            defer blood_rex.Transport.close(move t)
+            request_space(mut w, 9)
+            spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+            assert w.space == 9 && h.chromium_dir == dir.path()
+            w.way.launch_chromium = true
+            spaces_turn(mut spaces, mut w, mut t, mut h, .Required, std.perf.now_ns())
+            way_turn(mut h, mut w, std.perf.now_ns())
+            assert w.space == 1 && w.way.shown && h.chromium.len() == 1
+            assert spaces[0].host.chromium.is_empty() && !spaces[0].desktop.way.launch_chromium
         }
     }
 }
@@ -157,15 +231,24 @@ test "an empty space launches Ladybird without opening Rex even on a small displ
     for cols in [40u64, 43u64, 128u64] {
         let w = layout(cols*10, 285, 10, 19, true)
         w.home = true
-        assert browser_button(w).w == 0
         w.way.enabled = true
-        let web = browser_button(w)
-        let rex = rex_button(w)
-        assert rex.x+rex.w < web.x && web.x+web.w <= w.width && web.w >= 16*w.cell_width
-        click_at(mut w, web.x+web.w/2, web.y+web.h/2)
+        click_at(mut w, w.width/2, w.height-2*w.cell_height)
+        assert w.home && !w.way.launch && !w.picker.open
+        toggle_launcher(mut w)
+        launch_selected(mut w)
         assert w.home && w.way.launch && !w.picker.open && w.target is .None
         assert !w.desktop_press && w.client.take_input().is_empty()
     }
+}
+
+test "Command Space finds Chromium by name and launches it independently of Ladybird" {
+    let w = sample()
+    w.way.enabled = true
+    handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    desktop_paste(mut w, "Chrom")
+    assert w.launcher.items.len() == 1 && w.launcher.items[0].action == .Chromium
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.launcher.open && w.way.launch_chromium && !w.way.launch
 }
 
 test "launcher takes focus from a running terminal and gives it back once" {
@@ -182,13 +265,25 @@ test "launcher takes focus from a running terminal and gives it back once" {
 
 test "desktop bar targets agree with the displayed spaces and launcher" {
     let w = sample()
-    let b = launcher_button(w)
-    click_at(mut w, b.x+5, b.y+4)
+    click_at(mut w, 5, 4)
     assert w.launcher.open
     click_at(mut w, 1, 1)
     assert !w.launcher.open
+    assert space_strip(w).w == 3*w.cell_width
+    w.space = 2
+    update_occupancy(mut w, 3, true)
+    update_occupancy(mut w, 9, true)
     let strip = space_strip(w)
-    click_at(mut w, strip.x+strip.w-1, 5)
+    assert strip.w == 9*w.cell_width && visible_spaces(w)[0] == 2
+    click_at(mut w, strip.x+1, 5)
+    assert w.next_space == 0
+    click_at(mut w, strip.x+3*w.cell_width+1, 5)
+    assert w.next_space == 3
+    w.space = w.next_space
+    w.next_space = 0
+    let remaining = space_strip(w)
+    assert remaining.w == 6*w.cell_width && visible_spaces(w)[0] == 3
+    click_at(mut w, remaining.x+remaining.w-1, 5)
     assert w.next_space == 9
 }
 
@@ -207,6 +302,8 @@ test "spaces preserve separate Rex desktops and service the background display" 
             defer close_way(move h)
             prepare_way(mut h, mut w, mut t, WayOptions {})?
             let path = h.path.clone()
+            let profile = h.profile.clone()
+            let chromium_dir = h.chromium_dir.clone()
             w.capture = .Recording
             w.diagnostics.enabled = true
             let _ = account_frame(mut w.diagnostics.frames, 1, 2, 3, 4, 5, true)
@@ -223,6 +320,7 @@ test "spaces preserve separate Rex desktops and service the background display" 
             assert w.launcher.query == "space one"
             set_clipboard(mut w.status.clip, "new text", 0)
             assert h.path == "$path-2" && w.way.enabled && !t.active()
+            assert h.profile == profile && h.chromium_dir == chromium_dir
             assert !w.client.line(0).contains("space one")
             w.client.feed(b"space two")
             for n in [3u64, 1, 2, 3, 2, 1] {

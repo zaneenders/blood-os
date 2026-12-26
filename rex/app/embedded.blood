@@ -3,9 +3,9 @@
 namespace blood_rex
 
 @derive(Copy, Eq)
-pub enum SessionMode { Resolve, Open, Pick, Create, Start }
+pub enum SessionMode { Launch, Resolve, Open, Pick, Create, Start }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Session {
     pub id: str,
     pub label: str,
@@ -44,8 +44,9 @@ pub fn Transport.new(socket: str, cwd: str) -> Transport needs { std.sys.Env, st
 }
 
 /// Only newly created local shells get the enclosing desktop's socket.
-pub fn Transport.wayland_display(mut t: Transport, path: str, xkb: str) {
+pub fn Transport.wayland_display(mut t: Transport, path: str, xkb: str, browser_scale: str = "") {
     t.display_env = [("WAYLAND_DISPLAY", path.clone()), ("XDG_SESSION_TYPE", "wayland")]
+    t.display_env.push(("BLOOD_OS_BROWSER_SCALE", browser_scale.clone()))
     if !xkb.is_empty() { t.display_env.push(("XKB_CONFIG_ROOT", xkb.clone())) }
 }
 
@@ -68,6 +69,36 @@ pub fn Transport.close(move t: Transport)
     for link in move links { close_attachment(move link) }
     close_shells(move shells)
 }
+
+// systemd creates the service directory before the tunnel is ready. During
+// that interval the ordinary Rex socket can already accept local sessions.
+// Refresh only between attachments, and never change an explicit path.
+priv fn picker_server(mut t: Transport, dir: str) -> bool needs { std.sys.Fs } {
+    if !t.opts.include_home || t.active() { return false }
+    let shared = "$dir/blood-rex"
+    if std.sys.Fs.exists("$shared/server.sock") ?? false {
+        t.opts.path = "$shared/server.sock"
+        return false
+    }
+    t.opts.path = "$dir/rex/server.sock"
+    std.sys.Fs.exists(shared) ?? false
+}
+
+pub fn Transport.waiting_for_shared(mut t: Transport) -> bool needs { std.sys.Env, std.sys.Fs } {
+    picker_server(mut t, rex_runtime())
+}
+
+// The socket unit accepts connections before the service can answer. Never
+// spend a WebSocket handshake timeout on the desktop input thread at boot.
+priv fn starting_server(t: Transport, dir: str) -> bool needs { std.sys.Fs } {
+    t.opts.include_home && !t.active() && (std.sys.Fs.exists("$dir/rex/starting") ?? false)
+}
+
+pub fn Transport.starting(t: Transport) -> bool needs { std.sys.Env, std.sys.Fs } {
+    starting_server(t, rex_runtime())
+}
+
+pub fn Transport.socket_path(t: Transport) -> str { t.opts.path.clone() }
 
 pub fn Transport.sessions(t: Transport) -> Vec<Session>
     needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
@@ -109,6 +140,11 @@ pub fn Client.new(cols: u64, rows: u64, cw: u64, ch: u64) -> Client {
 // The desktop glyph cache survives session changes.
 pub fn Client.cell_height(c: Client) -> u64 { c.state.cell_height }
 
+pub fn Client.set_menu_font(mut c: Client, move font: Map<u32, Letter>) {
+    c.state.graphics.canvas.menu_font = move font
+    c.state.redraw = true
+}
+
 pub fn Client.set_interface_font(mut c: Client, move letters: Vec<Letter>) {
     if letters.len() == 3*LETTERS || letters.is_empty() {
         c.state.graphics.canvas.letters = move letters
@@ -116,9 +152,15 @@ pub fn Client.set_interface_font(mut c: Client, move letters: Vec<Letter>) {
     }
 }
 
+pub fn Client.request_detach(mut c: Client) {
+    c.state.detach_requested = true
+    c.state.done = true
+}
+
 pub fn Client.reset(mut c: Client) {
     let next = Client.new(c.cols(), c.rows(), c.state.cell_width, c.state.cell_height)
     std.mem.swap(mut c.state.graphics.canvas.letters, mut next.state.graphics.canvas.letters)
+    std.mem.swap(mut c.state.graphics.canvas.menu_font, mut next.state.graphics.canvas.menu_font)
     c = move next
 }
 
@@ -131,17 +173,17 @@ pub fn Transport.detach(mut t: Transport) needs { std.os.Libc, std.sys.Random, s
 priv fn flush_attachment(mut link: Attachment, mut w: Workspace, cwd: str)
     needs { std.os.Libc, std.sys.Random } fails { RexError }
 {
-    if link.control.disconnected || w.panes.empty { return }
+    if link.control.disconnected || directory_only(w) || w.panes.empty { return }
     if link.streams.len() < w.views.len() {
         sync_rex(mut link.control, mut w, mut link.streams, cwd)?
     }
     drain_rex(mut link.control, mut w, link.streams.len())?
 }
 
-pub fn Transport.attach(mut t: Transport, mut client: Client, selection: str, mode: SessionMode)
+pub fn Transport.attach(mut t: Transport, mut client: Client, selection: str, mode: SessionMode, argv: Vec<str> = [], cwd: str = "")
     needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
 {
-    let opts = RexOptions { path: t.opts.path.clone(), cwd: t.opts.cwd.clone(), inside: t.opts.inside.clone(),
+    let opts = RexOptions { path: t.opts.path.clone(), cwd: if cwd.is_empty() { t.opts.cwd.clone() } else { cwd.clone() }, command: argv.clone(), inside: t.opts.inside.clone(),
         selection: selection.clone(), create: mode == .Create || mode == .Start, exact: mode == .Open || mode == .Pick }
     if !t.links.is_empty() { flush_attachment(mut t.links[0], mut client.state, opts.cwd)? }
     let next = connect_app(opts.path)?
@@ -153,16 +195,46 @@ pub fn Transport.attach(mut t: Transport, mut client: Client, selection: str, mo
     screen.shell = t.shell.clone()
     screen.display_env = t.display_env.clone()
     // Give the first shell the correct PTY size before it draws its prompt.
-    if mode == .Start || mode == .Pick { screen.sidebar = local_sidebar(true) }
-    begin_session(mut next, mut screen, opts)?
-    sync_rex(mut next, mut screen, mut data, opts.cwd)?
+    if mode == .Launch || mode == .Start || mode == .Pick { screen.sidebar = local_sidebar(true) }
+    if mode == .Launch {
+        // session.view needs the same subscription as the sidebar.
+        watch_activity(mut next, true, 0)?
+        // Skip empty sessions without creating a replacement shell.
+        for item in local_sessions(rex_sessions(mut next)?) {
+            let sid = quoted(item.id)
+            let view = try { rpc(mut next, "session.view", "{\"session_id\":$sid}")? } catch {
+                RexError { rejected: true, .. } => { continue },
+                _ => ?,
+            }
+            if rex_layout(view).blocks.is_empty() { continue }
+            opts.selection = item.id.clone()
+            opts.exact = true
+            break
+        }
+    }
+    if mode == .Launch && !opts.exact {
+        screen.rex = true
+        screen.welcome = true
+        screen.session_label = "Rex"
+        add_view(mut screen, 1)
+    } else {
+        begin_session(mut next, mut screen, opts)?
+        if mode == .Launch && active_block(screen).is_empty() { fail rex_error("Terminal unavailable") }
+        sync_rex(mut next, mut screen, mut data, opts.cwd)?
+    }
     // Commit only after all new blocks have an initial screen.
     t.detach()
     std.mem.swap(mut client.state.graphics.canvas.letters, mut screen.graphics.canvas.letters)
+    std.mem.swap(mut client.state.graphics.canvas.menu_font, mut screen.graphics.canvas.menu_font)
     client.state = move screen
     t.links.push_linear(Attachment { control: move next, streams: move data, directory: Vec.new_linear<DirectoryJob>() })
 }
 
+priv fn directory_only(w: Workspace) -> bool {
+    w.embedded && (w.welcome || w.panes.empty)
+}
+
+pub fn Client.in_app(c: Client) -> bool { c.state.rex }
 pub fn Client.session(c: Client) -> str { c.state.session_id.clone() }
 pub fn Client.previewing_remote(c: Client) -> bool { previewing(c.state) }
 pub fn Client.label(c: Client) -> str {
@@ -172,9 +244,9 @@ pub fn Client.tab(c: Client, slot: u64) -> Option<(bool, bool)> { bar_tab(c.stat
 pub fn Client.tab_range(c: Client, capacity: u64) -> (u64, u64) { tab_range(c.state, capacity) }
 pub fn Client.tab_cells(c: Client) -> u64 { tab_cells(c.state) }
 pub fn Client.free_tab(c: Client) -> u64 { new_slot(c.state) }
-pub fn Client.can_add_tab(c: Client) -> bool { c.state.sidebar.host.is_empty() && !selecting_session(c.state.sidebar) }
+pub fn Client.can_add_tab(c: Client) -> bool { !directory_only(c.state) && c.state.sidebar.host.is_empty() && !selecting_session(c.state.sidebar) }
 pub fn Client.select_tab(mut c: Client, slot: u64) {
-    if c.state.done || selecting_session(c.state.sidebar) || remote_blocked(c.state) ||
+    if directory_only(c.state) || c.state.done || selecting_session(c.state.sidebar) || remote_blocked(c.state) ||
         actions_open(c.state) || c.state.actions.waiting || c.pane_modal() || c.renaming() { return }
     if c.state.sidebar.host.is_empty() {
         choose(mut c.state, slot)
@@ -187,7 +259,7 @@ pub fn Client.sidebar_open(c: Client) -> bool { c.state.sidebar.open }
 pub fn Client.sidebar_width(c: Client) -> u64 { sidebar_cols(c.state) }
 
 pub fn Client.search_focused(c: Client) -> bool { searching(c.state) }
-pub fn Client.renaming(c: Client) -> bool { !c.state.sidebar.rename.id.is_empty() }
+pub fn Client.renaming(c: Client) -> bool { !c.state.sidebar.rename.id.is_empty() || c.state.actions.menu.operation == "session.rename" }
 
 pub fn Client.search_sessions(mut c: Client) {
     if !c.state.done && !selecting_session(c.state.sidebar) && !remote_blocked(c.state) &&
@@ -237,11 +309,16 @@ pub fn Client.focus(mut c: Client, focused: bool) {
     if !c.state.done && !sidebar_focused(c.state) { focus_event(mut c.state.views[c.state.active], focused) }
 }
 
-pub fn Client.mouse(mut c: Client, kind: u8, button: u8, x: u64, y: u64, mods: u8) {
+pub fn Client.mouse(mut c: Client, kind: u8, button: u8, x: u64, y: u64, mods: u8, scroll_pixels: u64 = 0) {
     if c.state.done { return }
     let cw = c.state.cell_width
     let ch = c.state.cell_height
-    mouse_at(mut c.state, kind, button, x / cw, y / ch, mods, x % cw, y % ch)
+    let opening = kind == terminal.MOUSE_PRESS && button == 2 && !actions_open(c.state)
+    mouse_at(mut c.state, kind, button, x / cw, y / ch, mods, x % cw, y % ch, scroll_pixels)
+    if opening && sidebar_popup(c.state.actions.menu) {
+        c.state.actions.menu.dx = x % cw
+        c.state.actions.menu.dy = y % ch
+    }
 }
 
 pub fn Client.resize(mut c: Client, cols: u64, rows: u64) {
@@ -250,6 +327,22 @@ pub fn Client.resize(mut c: Client, cols: u64, rows: u64) {
 
 pub fn Client.render(mut c: Client, now: u64) -> bool needs { Glyphs } {
     if c.state.done { return false }
+    if !c.state.panes.shrinking.is_empty() {
+        let start = c.state.panes.shrink_start
+        let step = (std.num.max(now, start)-start)/16_000_000
+        if step >= 8 { c.state.panes.shrinking = "" }
+        if step != c.state.panes.shrink_step {
+            c.state.panes.shrink_step = step
+            c.state.redraw = true
+        }
+    }
+    if c.state.sidebar.scrollbar_until == std.u64.MAX {
+        c.state.sidebar.scrollbar_until = now+650_000_000
+    } else if c.state.sidebar.scrollbar_until != 0 && now >= c.state.sidebar.scrollbar_until {
+        c.state.sidebar.scrollbar_until = 0
+        c.state.status_dirty = true
+    }
+    advance_disclosure(mut c.state, now)
     update_program_hint(mut c.state, now)
     if !paint(mut c.state, mut c.out, now) { return false }
     render_embedded(mut c.state, mut c.out)
@@ -257,6 +350,20 @@ pub fn Client.render(mut c: Client, now: u64) -> bool needs { Glyphs } {
 }
 
 pub fn Client.frame_pixels(c: Client) -> view Vec<u32> { c.state.graphics.canvas.pixels }
+
+// Only the plain terminal has a complete row mask. Overlays can draw anywhere.
+pub fn Client.repaint_band(c: Client) -> Option<(u64,u64)> {
+    let w = c.state
+    if !w.graphics.refresh_pixels || w.graphics.repaint.is_empty() || w.sidebar.open ||
+        pane_mode(w) || previewing(w) || actions_open(w) || pane_dialog(w) { return .None }
+    let first = w.rows
+    let end = 0u64
+    for i in 0..w.graphics.repaint.len() {
+        if w.graphics.repaint[i] { first = std.num.min(first, i); end = i+1 }
+    }
+    if first >= end { return .None }
+    .Some((first*w.cell_height, end*w.cell_height))
+}
 
 pub fn Client.blit(c: Client, mut pixels: Vec<u32>, stride: u64, left: u64, top: u64) {
     let canvas = c.state.graphics.canvas

@@ -1,0 +1,62 @@
+namespace blood_shell
+
+// Each compilation is independent. Save JSON values, never replay the
+// initializer (which may read input or perform another side effect).
+priv struct Binding {
+    priv name: str,
+    priv kind: str,
+    priv value: str = "",
+}
+
+priv fn declaration(code: str) -> Option<Binding> {
+    if !code.starts_with("let ") { return .None }
+    let at = code.find("=") ?? return .None
+    let head = code[4..at].trim()
+    let colon = head.find(":") ?? head.len()
+    let name = head[0..colon].trim()
+    if !valid_name(name) || name == "_" { return .None }
+    let kind = if colon < head.len() { head[colon+1..head.len()].trim() } else { "" }
+    if kind.is_empty() {
+        let expr = code[at+1..code.len()].trim()
+        for suffix in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"] {
+            if expr.ends_with(suffix) { kind = suffix.clone(); break }
+        }
+    }
+    .Some(Binding { name, kind })
+}
+
+priv fn restore_values(bindings: Vec<Binding>, dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let result = ""
+    for b in bindings {
+        std.sys.write_text("$dir/${b.name}.json", b.value)?
+        result.push("let ${b.name} = std.json.decode<${b.kind}>(std.sys.Fs.read_text(\"$dir/${b.name}.json\") ?? return) ?? return\n")
+    }
+    move result
+}
+
+priv fn save_values(bindings: Vec<Binding>, dir: str) -> str {
+    let result = ""
+    for b in bindings {
+        result.push("let _ = try std.sys.write_text(\"$dir/${b.name}\", std.json.encode(${b.name}))\n")
+    }
+    move result
+}
+
+priv fn collect_values(mut sh: Shell, move bindings: Vec<Binding>, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..bindings.len() {
+        let value = std.sys.Fs.read_text("$dir/${bindings[i].name}") ?? return
+        if bindings[i].kind.is_empty() {
+            bindings[i].kind = if value.starts_with("\"") { "str" }
+                else if value == "true" || value == "false" { "bool" }
+                else if value.starts_with("[") || value.starts_with("{") || value == "null" {
+                    let _ = error("give this binding an explicit type to keep it")
+                    return
+                } else if value.contains(".") || value.contains("e") || value.contains("E") { "f64" }
+                else { "i64" }
+        }
+        bindings[i].value = move value
+    }
+    sh.bindings = move bindings
+}

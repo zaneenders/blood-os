@@ -1,0 +1,113 @@
+namespace bsh_tools
+
+pub fn home_path(cwd: str, home: str) -> str {
+    if home.starts_with("/") {
+        if cwd == home { return "~" }
+        if cwd.starts_with("$home/") { return "~${cwd[home.len()..cwd.len()]}" }
+    }
+    cwd.clone()
+}
+
+// Porcelain v2 has fixed field names independent of the user's locale.
+pub fn git_label(status: str) -> str {
+    let branch = ""
+    let oid = ""
+    let changes = 0u64
+    for line in status.lines() {
+        if line.starts_with("# branch.head ") { branch = line[14..line.len()].clone() }
+        else if line.starts_with("# branch.oid ") && line.len() >= 20 && line.is_char_boundary(20) { oid = line[13..20].clone() }
+        else if !line.starts_with("#") && !line.is_empty() { changes += 1 }
+    }
+    if branch == "(detached)" { branch = oid.clone() }
+    if branch.is_empty() { return "" }
+    if changes > 0 { branch.push(" +$changes") }
+    move branch
+}
+
+
+pub fn suggestion(history: Vec<str>, typed: str) -> str {
+    if typed.is_empty() || typed.starts_with(" ") { return "" }
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        let line = history[i]
+        if line.starts_with(typed) {
+            return line[typed.len()..line.len()].clone()
+        }
+    }
+    ""
+}
+
+/// Newest first. The visible row and the accepted match use the same indices.
+pub fn matches(items: Vec<str>, query: str, before: u64, limit: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = before
+    while i > 0 && out.len() < limit {
+        i -= 1
+        if query.is_empty() || fuzzy.is_subseq(query, items[i], .Fold) { out.push(i) }
+    }
+    move out
+}
+
+pub fn builtins() -> Vec<str> {
+    ["alias", "bg", "cd", "exit", "export", "fg", "help", "history", "jobs", "run", "unalias", "unset", "z"]
+}
+
+pub fn command_matches(items: Vec<str>, query: str) -> Vec<u64> {
+    let hits = matches(items, query, items.len(), items.len())
+    if query.is_empty() { return move hits }
+    let ranked = Vec.new<u64>()
+    for i in hits { if items[i] == query { ranked.push(i+0u64) } }
+    for i in hits { if items[i] != query && items[i].starts_with(query) { ranked.push(i+0u64) } }
+    for i in hits { if !items[i].starts_with(query) { ranked.push(i+0u64) } }
+    move ranked
+}
+
+pub fn accent(name: str) -> str {
+    match name {
+        "cyan" => "\x1b[1;38;2;137;229;255m",
+        "blue" => "\x1b[1;38;2;147;196;255m",
+        "green" => "\x1b[1;38;2;158;235;176m",
+        "violet" => "\x1b[1;38;2;210;185;255m",
+        _ => "\x1b[1;38;2;255;164;184m",
+    }
+}
+
+// Byte offsets refer to plain text so clipping never cuts through an escape.
+pub struct Prompt {
+    text: str = "",
+    priv sections: Vec<(u64, str)> = [],
+}
+
+pub fn Prompt.empty() -> Prompt { Prompt {} }
+
+priv fn section(mut p: Prompt, text: str, style: str) {
+    p.text.push(text)
+    p.sections.push((p.text.len(), style.clone()))
+}
+
+pub fn prompt(path: str, host: str, git: str, seconds: u64, status: u8, theme: str = "") -> Prompt {
+    let p = Prompt {}
+    if !host.is_empty() { section(mut p, "$host  ", "\x1b[38;2;149;209;201m") }
+    let slash = std.bytes.rfind(path, "/") ?? 0u64
+    let base = if slash > 0 { slash+1 } else { 0u64 }
+    if base > 0 { section(mut p, path[0..base], "\x1b[38;2;158;151;177m") }
+    section(mut p, path[base..path.len()], accent(theme))
+    if !git.is_empty() { section(mut p, "  · $git", "\x1b[38;2;188;171;226m") }
+    if seconds >= 2 { section(mut p, "  ${seconds}s", "\x1b[38;2;234;198;150m") }
+    if status != 0 { section(mut p, "  [$status]", "\x1b[38;2;255;130;135m") }
+    p.text.push(" 🩸 ")
+    move p
+}
+
+pub fn styled(p: Prompt, start: u64) -> str {
+    let out = ""
+    let at = start
+    for (end, style) in p.sections {
+        if end <= at { continue }
+        out.push("$style${p.text[at..end]}\x1b[0m")
+        at = end
+    }
+    out.push(p.text[at..p.text.len()])
+    move out
+}

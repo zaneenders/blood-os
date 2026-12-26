@@ -75,7 +75,7 @@ priv fn read_keys(mut s: SignIn, mut keys: ConsoleKeys, mut field: [u8]) -> bool
 }
 
 priv fn ui_loop(mut s: SignIn, mut keys: ConsoleKeys, mut font: linuxvt.Typeface, mut t: Transaction) -> bool
-    needs { Display, ConsoleSys, Login, Pam, TerminalMode, linuxvt.Fonts, PrivateInput, LibInput, SignInInput,
+    needs { std.sys.Process, AccountSys, Display, ConsoleSys, Login, Pam, TerminalMode, linuxvt.Fonts, PrivateInput, LibInput, SignInInput,
         WallClock, std.os.Libc, std.mem.Arena, std.Unsafe }
 {
     let field = [0u8; 512]
@@ -115,7 +115,7 @@ priv fn ui_loop(mut s: SignIn, mut keys: ConsoleKeys, mut font: linuxvt.Typeface
             if date != clock { clock = date; s.redraw = true }
             update = now + 1_000_000_000
         }
-        if (s.length > 0 || s.focus == .Username) && now > s.touched + 60_000_000_000 {
+        if (s.setup || s.length > 0 || s.focus == .Username) && now > s.touched + 60_000_000_000 {
             reset_form(mut s, mut keys, mut field)
         }
         if s.redraw || s.moved {
@@ -125,17 +125,34 @@ priv fn ui_loop(mut s: SignIn, mut keys: ConsoleKeys, mut font: linuxvt.Typeface
             s.moved = false
         }
         if s.busy {
-            let result = authenticate(mut t, s.user, mut field)
+            let scan = s.scanning
+            let setup = s.setup
+            let result = authenticate(mut t, s.user, mut field, scan)
             reset_form(mut s, mut keys, mut field)
             let _ = TerminalMode.flush(0, 0)
+            if result is .Accepted && setup {
+                let allowed = t.answered && s.user == s.local && enrollment_account(s.user)
+                end_transaction(mut t)
+                let message = if allowed {
+                    enroll(mut s, mut frame, wall, mut font, clock)
+                } else { "Setup requires your local password" }
+                reset_form(mut s, mut keys, mut field)
+                let _ = TerminalMode.flush(0, 0)
+                s.progress = message
+                continue
+            }
             if result is .Accepted { return true }
             end_transaction(mut t)
+            if result is .PasswordRequired {
+                s.progress = "Enter your password to enable Touch ID"
+                continue
+            }
             failures += 1
             if result is .Console || failures >= 5 {
                 console_log(c"Blood Login: continuing with system login policy")
                 return false
             }
-            s.notice = "Couldn’t sign in. Try again."
+            s.notice = if scan { "Touch ID failed. Use your password." } else { "Couldn’t sign in. Try again." }
             continue
         }
         let input = keys.seat.input
@@ -210,8 +227,8 @@ priv fn start_login_display(mut grid: [u32], mut keys: ConsoleKeys, saved: [u64]
 
 /// Only startup is retried. After the form takes input, recovery requests,
 /// authentication results and VT cleanup each have a single path out.
-priv fn show_login(local: str, mut t: Transaction) -> Option<str>
-    needs { Display, ConsoleSys, Login, Pam, TerminalMode, linuxvt.Fonts, PrivateInput, LibInput, SignInInput,
+priv fn show_login(local: str, mut t: Transaction, touch: bool = false) -> Option<str>
+    needs { std.sys.Process, AccountSys, Display, ConsoleSys, Login, Pam, TerminalMode, linuxvt.Fonts, PrivateInput, LibInput, SignInInput,
         WallClock, std.os.Libc, std.mem.Arena, std.Unsafe }
 {
     let keys = ConsoleKeys {}
@@ -222,6 +239,7 @@ priv fn show_login(local: str, mut t: Transaction) -> Option<str>
     let grid = [0u32; 4]
     if !start_login_display(mut grid, mut keys, saved, std.perf.now_ns() + 6_000_000_000) { return .None }
     let s = sign_in(grid[0].to_u64(), grid[1].to_u64(), local)
+    s.touch = touch
     s.caps = (keys.leds & 4) != 0
     if !open_pointer(mut keys.seat) { close_seat(mut keys.seat) }
     let accepted = ui_loop(mut s, mut keys, mut font, mut t)

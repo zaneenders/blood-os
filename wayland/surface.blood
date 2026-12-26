@@ -128,7 +128,7 @@ priv fn commit(mut c: Peer, i: u64, mut sequence: u64) needs { Linux, std.os.Lib
             let pixels = if sync { Vec.new<u32>() } else { std.mem.take(mut c.surfaces[i].pixels) }
             if area is .Some(r) { c.copied += read_damage(mut pixels, obj, r)? }
             else { read_pixels(mut pixels, obj)?; c.copied += count }
-            u.content = .Some(Content { buffer: b, pixels: move pixels })
+            u.content = .Some(Content { buffer: b, pixels: move pixels, damage: area })
             event(mut c.io, id, 0, [])
             let releases = std.mem.take(mut c.surfaces[i].releases)
             for release in releases { callback(mut c, release, 0) }
@@ -136,6 +136,10 @@ priv fn commit(mut c: Peer, i: u64, mut sequence: u64) needs { Linux, std.os.Lib
     }
     let initial = (kind == .Top || kind == .Popup) && !c.surfaces[i].configured && c.surfaces[i].role != 0
     if kind == .Top {
+        if c.surfaces[i].decorated != c.surfaces[i].pending_frame {
+            c.surfaces[i].decorated = c.surfaces[i].pending_frame
+            c.dirty = true
+        }
         let s = c.surfaces[i]
         if (s.max_w > 0 && s.min_w > s.max_w) || (s.max_h > 0 && s.min_h > s.max_h) {
             fail protocol_error(s.role, 2, "invalid size hints")

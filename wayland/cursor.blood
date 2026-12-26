@@ -53,26 +53,41 @@ pub fn Server.cursor(s: Server) -> Option<Cursor> {
     .None
 }
 
-pub fn Cursor.draw(cursor: Cursor, mut pixels: Vec<u32>, mut under: Vec<u32>, stride: u64, px: u64, py: u64, restore: bool) {
-    if stride == 0 { return }
+// Use the same hotspot and clipping for drawing and scanout damage.
+pub fn Cursor.bounds(cursor: Cursor, stride: u64, rows: u64, px: u64, py: u64) -> (u64, u64, u64, u64) {
     let ox = px.to_i64()+cursor.x
     let oy = py.to_i64()+cursor.y
     let left = std.num.max(0i64, ox)
     let top = std.num.max(0i64, oy)
     let right = std.num.min(stride.to_i64(), ox+cursor.width.to_i64())
-    let bottom = std.num.min((pixels.len()/stride).to_i64(), oy+cursor.height.to_i64())
+    let bottom = std.num.min(rows.to_i64(), oy+cursor.height.to_i64())
+    if left >= right || top >= bottom { return (0,0,0,0) }
+    (left.to_u64(), top.to_u64(), (right-left).to_u64(), (bottom-top).to_u64())
+}
+
+test "cursor damage clips hotspots, hidden sprites and panel edges" {
+    let arrow = Cursor { width: 16, height: 18, x: -4, y: -5 }
+    assert arrow.bounds(80, 60, 0, 1) == (0u64, 0u64, 12u64, 14u64)
+    assert arrow.bounds(80, 60, 79, 59) == (75u64, 54u64, 5u64, 6u64)
+    assert Cursor {}.bounds(80, 60, 5, 9) == (0u64, 0u64, 0u64, 0u64)
+}
+
+pub fn Cursor.draw(cursor: Cursor, mut pixels: Vec<u32>, mut under: Vec<u32>, stride: u64, px: u64, py: u64, restore: bool) {
+    if stride == 0 { return }
+    let ox = px.to_i64()+cursor.x
+    let oy = py.to_i64()+cursor.y
+    let (left,top,width,height) = cursor.bounds(stride, pixels.len()/stride, px, py)
     if !restore { under.clear() }
-    if left >= right || top >= bottom { return }
     let n = 0u64
-    for y in top..bottom {
-        for x in left..right {
-            let at = y.to_u64()*stride + x.to_u64()
+    for y in top..(top+height) {
+        for x in left..(left+width) {
+            let at = y*stride + x
             if restore {
                 if n >= under.len() { return }
                 pixels[at] = under[n]
                 n += 1
             } else {
-                let src = (y-oy).to_u64()*cursor.width+(x-ox).to_u64()
+                let src = (y.to_i64()-oy).to_u64()*cursor.width+(x.to_i64()-ox).to_u64()
                 under.push(pixels[at])
                 pixels[at] = over(cursor.pixels[src], pixels[at])
             }

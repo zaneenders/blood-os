@@ -2,9 +2,42 @@
 /// local desktop. They never discover additional hosts from a remote.
 namespace blood_rex
 
+// Only inline previews carry a copy of the local server's host directory.
+// The separate host picker and standalone client keep a single-host list.
+priv fn preview_hosts(panel: Sidebar) -> bool {
+    panel.embedded && !panel.preview.session.is_empty() && panel.hosts.is_array()
+}
+
 priv struct HostSection {
+    priv windows: Map<str, Vec<DirectoryEntry>> = Map.new<str, Vec<DirectoryEntry>>(),
+    priv hidden: bool = false,
+    priv folded: Set<str> = Set.new<str>(),
     priv id: str, priv label: str, priv endpoints: Vec<str>,
     priv endpoint: u64 = 0, priv sessions: std.json.Value = .Null, priv failed: bool = false,
+}
+
+priv fn fold_child(mut group: HostSection, sid: str) {
+    if !group.folded.remove(sid) { let _ = group.folded.insert(sid.clone()) }
+}
+
+// Only the attached server supplies live program updates. Keep the last
+// known window IDs for the other machines so clicks can attach exactly.
+priv fn snapshot_section(mut group: HostSection, panel: Sidebar) {
+    if !panel.sessions.is_array() { return }
+    group.sessions = panel.sessions.clone()
+    group.windows.clear()
+    group.folded = panel.collapsed.clone()
+    for session in local_sessions(panel.sessions, false) {
+        let .Some(rows) = panel.programs.get_view(session.id) else { continue }
+        let tabs = Vec.new<DirectoryEntry>()
+        for row in sidebar_windows(rows, panel.active_block) {
+            let title = if row.caption.title.is_empty() { row.title.clone() } else { row.caption.title.clone() }
+            tabs.push(DirectoryEntry { kind: .Remote, home: group.id.is_empty(), parent_host: group.id.clone(),
+                remote_session: session.id.clone(), id: "${group.id}/${session.id}/${row.window}",
+                label: title.clone(), caption: Caption { title, codex: row.caption.codex, neovim: row.caption.neovim }, window: row.window.clone(), block: row.block.clone() })
+        }
+        group.windows.insert(session.id.clone(), move tabs)
+    }
 }
 
 priv fn section_index(panel: Sidebar, id: str) -> Option<u64> {
@@ -12,65 +45,137 @@ priv fn section_index(panel: Sidebar, id: str) -> Option<u64> {
     .None
 }
 
-priv fn append_host(mut panel: Sidebar, id: str, label: str, endpoints: Vec<str>, choosing: bool) {
+priv fn append_host(mut panel: Sidebar, id: str, label: str, endpoints: Vec<str>, choosing: bool,
+    mut live: Vec<DirectoryEntry>) {
     let found = if panel.embedded && !choosing { section_index(panel, id) } else { Option<u64>.None }
     if found is .Some(i) && (panel.expanded[i].label != label || panel.expanded[i].endpoints != endpoints) {
         // Editing the address invalidates the previously selected endpoint.
         let _ = panel.expanded.swap_remove(i) ?? { return }
         found = .None
     }
+    if found is .Some(i) && panel.expanded[i].hidden { found = .None }
     panel.entries.push(DirectoryEntry { kind: .Host, label: label.clone(), id: id.clone(),
         detail: ">", endpoints: endpoints.clone(), folded: found.is_none() })
     let .Some(index) = found else { return }
-    let group = panel.expanded[index]
+    if !panel.live_id.is_empty() && panel.live_id == id {
+        for row in move std.mem.take(mut live) { panel.entries.push(move row) }
+        return
+    }
+    append_children(mut panel.entries, panel.expanded[index], panel.preview, panel.host_id, panel.endpoints, panel.endpoint)
+}
+
+priv fn append_children(mut entries: Vec<DirectoryEntry>, group: HostSection, preview: Preview,
+    host_id: str, endpoints: Vec<str>, endpoint: u64) {
+    let id = group.id
+    let home = id.is_empty()
     if !group.sessions.is_array() {
-        panel.entries.push(DirectoryEntry { kind: .Note, parent_host: id.clone(),
+        if home { return }
+        entries.push(DirectoryEntry { kind: .Note, parent_host: id.clone(),
             label: if group.failed { "Unavailable · reopen to retry" } else { "Connecting…" } })
         return
     }
     let sessions = local_sessions(group.sessions, false)
-    for session in sessions {
-        panel.entries.push(DirectoryEntry { kind: .Remote, id: "$id/${session.id}",
-            parent_host: id.clone(), remote_session: session.id.clone(), label: session.label.clone(),
-            detail: session.suffix.clone() })
+    let rows = session_rows(sessions, session_matches(sessions, ""), "", true)
+    for session in rows {
+        if session.kind is .Heading {
+            entries.push(DirectoryEntry { kind: .Heading, home, parent_host: id.clone(),
+                label: session.label.clone(), group: session.group.clone() })
+            continue
+        }
+        let viewing = host_id == id && preview.session == session.id &&
+            endpoint < endpoints.len() && group.endpoint < group.endpoints.len() &&
+            endpoints[endpoint] == group.endpoints[group.endpoint]
+        let name = if viewing { preview.label.clone() } else { session.label.clone() }
+        entries.push(DirectoryEntry { kind: .Remote, home, id: "$id/${session.id}",
+            parent_host: id.clone(), remote_session: session.id.clone(), label: name, current: viewing,
+            detail: session.detail.clone(), group: session.group.clone(), folded: group.folded.contains(session.id),
+            empty: if group.windows.get_view(session.id) is .Some(known) { known.is_empty() } else { false } })
+        if !group.folded.contains(session.id) && group.windows.get_view(session.id) is .Some(tabs) {
+            for j in 0..tabs.len() { entries.push(tabs[j].clone()) }
+        }
     }
-    if sessions.is_empty() {
-        panel.entries.push(DirectoryEntry { kind: .NewRemote, id: "$id/new", label: "New session", parent_host: id.clone() })
+    if home && sessions.is_empty() {
+        entries.push(DirectoryEntry { kind: .NewLocal, id: "local.new", label: "New Session" })
+    } else if sessions.is_empty() {
+        entries.push(DirectoryEntry { kind: .NewRemote, id: "$id/new", label: "New session", parent_host: id.clone() })
     }
 }
 
-priv fn toggle_host_section(mut w: Workspace, index: u64) {
-    if !w.remote.host.is_empty() || remote_blocked(w) || w.sidebar.target.is_some() { return }
+priv fn toggle_host_section(mut w: Workspace, index: u64, disconnect: bool = false) {
+    if remote_blocked(w) || w.sidebar.target.is_some() { return }
+    start_disclosure(mut w, index)
     let row = w.sidebar.entries[index]
     let id = row.id.clone()
     if section_index(w.sidebar, id) is .Some(i) {
-        let _ = w.sidebar.expanded.swap_remove(i) ?? { return }
+        if disconnect || w.sidebar.expanded[i].failed {
+            let _ = w.sidebar.expanded.swap_remove(i) ?? { return }
+        } else if id == w.sidebar.live_id {
+            w.sidebar.expanded[i].hidden = !w.sidebar.expanded[i].hidden
+        } else if w.sidebar.expanded[i].hidden {
+            // Revalidate saved sessions on reopen, retaining the child folds.
+            w.sidebar.expanded[i].hidden = false
+            w.sidebar.expanded[i].sessions = .Null
+            w.sidebar.expanded[i].windows.clear()
+            w.sidebar.expanded[i].endpoint = 0
+        } else {
+            w.sidebar.expanded[i].hidden = true
+        }
     } else {
+        if disconnect { return }
         let section = HostSection { id: id.clone(), label: row.label.clone(), endpoints: row.endpoints.clone() }
         w.sidebar.expanded.push(move section)
     }
     w.sidebar.selected = index
     w.sidebar.first = sidebar_first(w)
-    w.sidebar.host_id = ""
+    if w.sidebar.host.is_empty() { w.sidebar.host_id = "" }
     build_directory(mut w.sidebar, w.session_id)
     w.sidebar.hover = .Some(index)
     w.sidebar.part = .Header
+    w.sidebar.hover_block = id.clone()
     w.sidebar.hint_visible = false
     w.sidebar.hint_at = 0
     w.status_dirty = true
     w.redraw = true
 }
 
+// Validate the selected endpoint again without replacing the desktop tree.
+priv fn create_in_section(mut w: Workspace, index: u64) {
+    if remote_blocked(w) || w.sidebar.target.is_some() { return }
+    let row = w.sidebar.entries[index].clone()
+    if row.id == w.sidebar.live_id {
+        if section_index(w.sidebar, row.id) is .Some(i) { w.sidebar.expanded[i].hidden = false }
+        new_sidebar_session(mut w, true)
+        return
+    }
+    if !w.sidebar.host.is_empty() { browse_host(mut w, index, true); return }
+    if section_index(w.sidebar, row.id) is .None { toggle_host_section(mut w, index) }
+    let i = section_index(w.sidebar, row.id) ?? { return }
+    let group = w.sidebar.expanded[i]
+    if group.failed || group.hidden { w.sidebar.expanded[i].endpoint = 0 }
+    w.sidebar.expanded[i].failed = false
+    w.sidebar.expanded[i].hidden = false
+    w.sidebar.expanded[i].sessions = .Null
+    w.sidebar.expanded[i].windows.clear()
+    w.sidebar.pending_host = row.id.clone()
+    w.sidebar.new_after_list = true
+    build_directory(mut w.sidebar, w.session_id)
+    w.status_dirty = true
+}
+
 // A plus click only schedules creation. A valid reply to the read-only
 // list request must arrive first. Escape, failure or retry drops the intent.
 priv fn browse_host(mut w: Workspace, index: u64, create: bool) {
     if !w.remote.host.is_empty() || remote_blocked(w) || w.sidebar.target.is_some() { return }
-    let row = w.sidebar.entries[index]
+    let row = w.sidebar.entries[index].clone()
+    browse_host_entry(mut w, row, create)
+}
+
+priv fn browse_host_entry(mut w: Workspace, row: DirectoryEntry, create: bool) {
     let next = Sidebar { open: true, embedded: w.embedded, host: row.label.clone(), host_id: row.id.clone(),
         host_picker: w.sidebar.host_picker, endpoints: row.endpoints.clone(), new_after_list: create }
     if create && section_index(w.sidebar, row.id) is .Some(i) {
         let section = w.sidebar.expanded[i]
-        if section.sessions.is_array() && section.endpoint < section.endpoints.len() {
+        if !section.hidden && section.sessions.is_array() && section.endpoint < section.endpoints.len() {
             next.endpoints = [section.endpoints[section.endpoint].clone()]
         }
     }
@@ -82,7 +187,7 @@ priv fn browse_host(mut w: Workspace, index: u64, create: bool) {
 }
 
 priv fn open_host_child(mut w: Workspace, index: u64) {
-    if !w.remote.host.is_empty() || remote_blocked(w) || w.sidebar.target.is_some() { return }
+    if remote_blocked(w) || w.sidebar.target.is_some() { return }
     let row = w.sidebar.entries[index]
     let i = section_index(w.sidebar, row.parent_host) ?? { return }
     let section = w.sidebar.expanded[i]
@@ -91,10 +196,30 @@ priv fn open_host_child(mut w: Workspace, index: u64) {
     if !create && (!(row.kind is .Remote) || row.remote_session.is_empty()) { return }
     let next = Sidebar { open: true, embedded: w.embedded, host: section.label.clone(), host_id: section.id.clone(),
         endpoints: [section.endpoints[section.endpoint].clone()], sessions: section.sessions.clone(), refresh: !create }
-    if !create { next.preview = Preview { session: row.remote_session.clone(), label: row.label.clone() } }
-    build_directory(mut next, w.session_id)
-    if !create { directory_focus(mut next, next.preview.session.clone()) }
+    if w.embedded {
+        w.sidebar.create_remote = create
+        w.sidebar.host_id = section.id.clone()
+        // Bind the click to the listed session and the endpoint that supplied it.
+        // Leave the directory intact until the staged connection succeeds.
+        w.sidebar.direct_session = row.remote_session.clone()
+        w.sidebar.target_block = row.block.clone()
+        w.sidebar.host = section.label.clone()
+        w.sidebar.endpoints = [section.endpoints[section.endpoint].clone()]
+        w.sidebar.endpoint = 0
+        w.sidebar.connect = true
+        w.sidebar.message = "Connecting..."
+        w.status_dirty = true
+        return
+    }
+    let key = row.id.clone()
+    if !create {
+        next.preview = Preview { session: row.remote_session.clone(), label: row.label.clone() }
+        if preview_hosts(w.sidebar) { next.first = sidebar_first(w) }
+        next.hosts = std.mem.replace(mut w.sidebar.hosts, .Null)
+    }
     next.expanded = std.mem.take(mut w.sidebar.expanded)
+    build_directory(mut next, w.session_id)
+    if !create { directory_focus(mut next, key) }
     if !sidebar_focused(w) { focus_event(mut w.views[w.active], false) }
     w.sidebar = move next
     if create { new_remote_session(mut w) }
@@ -105,25 +230,46 @@ priv fn open_host_child(mut w: Workspace, index: u64) {
 // Reuse the bounded CLI worker. Give first priority to local refreshes and
 // live previews. A collapsed/replaced group cannot consume an old result.
 priv fn start_section(mut jobs: Vec<DirectoryJob>, mut panel: Sidebar, now: u64) -> bool needs { std.sys.Process } {
-    if !panel.embedded || !panel.live_host.is_empty() || panel.host_picker || panel.activity_view ||
+    if !panel.pending_host.is_empty() && section_index(panel, panel.pending_host).is_none() {
+        panel.pending_host = ""
+        panel.new_after_list = false
+    }
+    if !panel.embedded || panel.host_picker || panel.activity_view ||
         !panel.query.is_empty() || panel.expanded.is_empty() { return false }
     for i in 0..panel.expanded.len() {
+        if !panel.pending_host.is_empty() && panel.pending_host != panel.expanded[i].id { continue }
         let group = panel.expanded[i]
-        if group.failed || group.sessions.is_array() { continue }
+        if group.id == panel.live_id || group.hidden || group.failed { continue }
+        let child = ""
+        if group.sessions.is_array() {
+            for session in local_sessions(group.sessions, false) {
+                if !group.windows.contains(session.id) && !group.folded.contains(session.id) {
+                    child = session.id.clone()
+                    break
+                }
+            }
+            if child.is_empty() { continue }
+        }
         let visible = for row in panel.entries {
             if row.kind is .Host && row.id == group.id && row.endpoints == group.endpoints { break true }
         } else { false }
-        if !visible { continue }
+        if !visible {
+            if panel.pending_host == group.id { panel.pending_host = ""; panel.new_after_list = false }
+            continue
+        }
         if group.endpoint < group.endpoints.len() {
             let address = group.endpoints[group.endpoint].clone()
             let query = Sidebar { host: group.label.clone(), endpoints: [address.clone()] }
+            if !child.is_empty() { query.preview.session = child.clone() }
             start_query(mut jobs, mut query, now)
             if !jobs.is_empty() {
+                jobs[0].child_session = child.clone()
                 jobs[0].section = group.id.clone()
                 jobs[0].address = move address
                 return false
             }
         }
+        if panel.pending_host == group.id { panel.pending_host = ""; panel.new_after_list = false }
         panel.expanded[i].failed = true
         panel.directory_event = .Some(.DirectoryFailed)
         return true
@@ -133,10 +279,25 @@ priv fn start_section(mut jobs: Vec<DirectoryJob>, mut panel: Sidebar, now: u64)
 
 priv fn finish_section(mut panel: Sidebar, job: DirectoryJob, ok: bool, current: str) {
     let i = section_index(panel, job.section) ?? { return }
+    if panel.expanded[i].hidden || job.section == panel.live_id { return }
+    if !panel.pending_host.is_empty() && job.section == panel.pending_host {
+        let listed = for row in panel.entries {
+            if row.kind is .Host && row.id == job.section && row.endpoints == panel.expanded[i].endpoints { break true }
+        } else { false }
+        if !listed { panel.pending_host = ""; panel.new_after_list = false; return }
+    }
     let at = panel.expanded[i].endpoint
     if at >= panel.expanded[i].endpoints.len() || panel.expanded[i].endpoints[at] != job.address { return }
     let result = if ok { std.json.Value.parse_bytes(job.output.view_of()) ?? .Null } else { std.json.Value.Null }
-    if result.get_view("sessions") is .Some(rows) && rows.is_array() {
+    if job.caption_need != .None {
+        finish_tab_caption(mut panel.expanded[i], job.child_session, job.caption_block, job.caption_need, result)
+        build_directory(mut panel, current)
+        return
+    }
+    if !job.child_session.is_empty() {
+        let tabs = remote_tabs(result, job.section, job.child_session)
+        panel.expanded[i].windows.insert(job.child_session.clone(), move tabs)
+    } else if result.get_view("sessions") is .Some(rows) && rows.is_array() {
         panel.directory_event = .Some(.Directory { sessions: rows.len() })
         panel.expanded[i].sessions = field(result, "sessions")
     } else if at+1 < panel.expanded[i].endpoints.len() { panel.expanded[i].endpoint += 1; return }
@@ -144,7 +305,96 @@ priv fn finish_section(mut panel: Sidebar, job: DirectoryJob, ok: bool, current:
         panel.expanded[i].failed = true
         panel.directory_event = .Some(.DirectoryFailed)
     }
+    if panel.pending_host == job.section && job.child_session.is_empty() {
+        panel.pending_host = ""
+        panel.new_after_list = false
+        if panel.expanded[i].sessions.is_array() {
+            panel.host_id = job.section.clone()
+            panel.host = panel.expanded[i].label.clone()
+            panel.endpoints = [job.address.clone()]
+            panel.endpoint = 0
+            panel.create_remote = true
+            panel.connect = true
+            return
+        }
+    }
+    build_directory(mut panel, current)
+    // A background reply can add rows beneath the pointer. Retain controls
+    // only if it still points at the same saved host.
+    if panel.hover is .Some(at) && at < panel.entries.len() && panel.entries[at].kind is .Host &&
+        panel.entries[at].id == panel.hover_block { return }
     panel.hover = .None
     panel.part = .None
-    build_directory(mut panel, current)
+}
+
+priv fn remote_tabs(data: std.json.Value, host: str, session: str) -> Vec<DirectoryEntry> {
+    let layout = rex_layout(data)
+    let tabs = Vec.new<DirectoryEntry>()
+    for i in 0..layout.windows.len() {
+        let win = layout.windows[i]
+        let block = win.focused.clone()
+        if !layout.blocks.contains(block) {
+            block = for id in layout.blocks {
+                if layout.slots.get_cloned(id) == .Some(i+1) { break id.clone() }
+            } else { "" }
+        }
+        if block.is_empty() { continue }
+        let title = explicit_window_label(win)
+        if title.is_empty() { title = layout.labels.get_cloned(block) ?? "" }
+        let caption = Caption { title: if title.is_empty() { "Terminal" } else { title.clone() } }
+        tabs.push(DirectoryEntry { kind: .Remote, id: "$host/$session/${win.id}", parent_host: host.clone(),
+            remote_session: session.clone(), caption, caption_need: .Title, label: title, window: win.id.clone(), block })
+    }
+    move tabs
+}
+
+// Only ask for a visible tab's title after its layout is known. Share the
+// single bounded worker with the host list and never attach a live terminal.
+priv fn start_tab_caption(mut jobs: Vec<DirectoryJob>, mut w: Workspace, now: u64) needs { std.sys.Process } {
+    let p = w.sidebar
+    if !p.embedded || !p.open || p.expanded.is_empty() || !p.host.is_empty() || p.host_picker ||
+        p.activity_view || !p.query.is_empty() || !p.pending_host.is_empty() || selecting_session(p) { return }
+    let first = sidebar_first(w)
+    for index in first..std.num.min(first+sidebar_rows(w, true), p.entries.len()) {
+        let row = p.entries[index]
+        if row.caption_need == .None || row.block.is_empty() || row.parent_host.is_empty() ||
+            row.parent_host == p.live_id { continue }
+        let i = section_index(p, row.parent_host) ?? continue
+        let group = p.expanded[i]
+        if group.failed || group.hidden || group.endpoint >= group.endpoints.len() { continue }
+        let address = group.endpoints[group.endpoint].clone()
+        let query = Sidebar { host: group.label.clone(), endpoints: [address.clone()] }
+        query.preview.session = row.remote_session.clone()
+        start_query(mut jobs, mut query, now, row.block, row.caption_need)
+        if jobs.is_empty() {
+            let session = row.remote_session.clone()
+            let block = row.block.clone()
+            let need = row.caption_need
+            finish_tab_caption(mut w.sidebar.expanded[i], session, block, need, .Null)
+            w.sidebar.entries[index].caption_need = .None
+        } else {
+            jobs[0].section = group.id.clone()
+            jobs[0].address = move address
+            jobs[0].child_session = row.remote_session.clone()
+        }
+        return
+    }
+}
+
+// The caption is presentation only. Keep the explicit window or block
+// label, and discard replies to a superseded layout or a different block.
+priv fn finish_tab_caption(mut group: HostSection, session: str, block: str, need: CaptionNeed, data: std.json.Value) {
+    let tabs = group.windows.remove(session) ?? { return }
+    for i in 0..tabs.len() {
+        if tabs[i].block != block || tabs[i].caption_need != need { continue }
+        tabs[i].caption_need = .None
+        if data.is_null() { break }
+        let value = if need == .Title { terminal_caption(data, false) } else { process_caption(data) }
+        if need == .Title && needs_process(value) { tabs[i].caption_need = .Process }
+        if value.title == "Terminal" { break }
+        if !tabs[i].label.is_empty() { value.title = tabs[i].label.clone() }
+        tabs[i].caption = move value
+        break
+    }
+    group.windows.insert(session.clone(), move tabs)
 }

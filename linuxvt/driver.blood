@@ -10,17 +10,20 @@ pub service Console {
     fn activate(number: u32) -> i32;
     fn leds(flags: u8) -> i32;
     fn journal(message: std.ffi.CStr);
+    fn desktop_scale(percent: u32);
     fn open(mut grid: [u32]) -> bool;
     fn offscreen(mut grid: [u32], width: u32, height: u32, size: u32) -> bool;
     fn start() -> bool;
     fn poll() -> i32;
     fn close();
+    fn emoji(mut pixels: [u32], stride: u64, x: u64, y: u64, text: str) -> bool;
     fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32);
     fn present(pixels: [u32], stride: u32);
     fn present_region(pixels: [u32], stride: u32, x: u64, y: u64, width: u64, height: u64);
 }
 
 priv struct State {
+    priv scale: u32 = 100,
     priv keyboard: vtinput.Keyboard = vtinput.Keyboard.new(),
     priv display: Output = Output {},
     priv font: Font = Font {},
@@ -55,7 +58,10 @@ priv fn open_screen(mut s: State, mut grid: [u32]) -> bool
     }
     let w = s.display.width
     let h = s.display.height
-    size_screen(mut s, mut grid, w, h, if h >= 1400 { 24u32 } else { 16u32 })
+    let base = if h >= 1400 { 24u32 } else { 16u32 }
+    let size = (base*s.scale+50)/100
+    let safe = if h < 20*size || w < 28*size { base } else { size }
+    size_screen(mut s, mut grid, w, h, safe)
 }
 
 priv fn shutdown(move state: std.sync.Mutex<State>) needs { Fonts, vtinput.Tty, Drm, std.Unsafe, std.os.Libc } {
@@ -90,6 +96,9 @@ pub layer Driver: Console needs { Fonts, vtinput.Tty, Drm, std.Unsafe, std.os.Li
     fn activate(number: u32) -> i32 { vtinput.activate(number) }
     fn leds(flags: u8) -> i32 { vtinput.leds(flags) }
     fn journal(message: std.ffi.CStr) { vtinput.journal(message) }
+    fn desktop_scale(percent: u32) {
+        state.with { mut s => s.scale = std.num.clamp(percent, 85u32, 150u32) }
+    }
     fn open(mut grid: [u32]) -> bool {
         if grid.len != 4 { return false }
         let (ok, dims) = state.with { mut s =>
@@ -113,6 +122,13 @@ pub layer Driver: Console needs { Fonts, vtinput.Tty, Drm, std.Unsafe, std.os.Li
     fn start() -> bool { state.with { mut s => s.keyboard.active() && start_output(mut s.display) } }
     fn poll() -> i32 { state.with { mut s => poll_output(mut s.display) } }
     fn close() { state.with { mut s => close_screen(mut s) } }
+    fn emoji(mut pixels: [u32], stride: u64, x: u64, y: u64, text: str) -> bool {
+        let (cw, ch, image) = state.with { mut s =>
+            (s.font.cw, s.font.ch, emoji_tile(mut s.font, text))
+        }
+        let .Some(tile) = image else { return false }
+        draw_emoji(tile, mut pixels, stride, x, y, 2*cw.to_u64(), ch.to_u64())
+    }
     fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32) {
         let (cw, ch, baseline, glyph) = state.with { mut s =>
             let mask = cell_glyph(mut s.font, cp, style)

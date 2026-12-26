@@ -25,6 +25,7 @@ test "Rex sidebar follows background program reports and renames sessions withou
                 let t = blood_rex.Transport.new(socket, home)
                 defer blood_rex.Transport.close(move t)
                 start_workspace(mut w, "", true)
+                w.target = .Some(SessionRequest { name: "", mode: .Start })
                 desktop_turn(mut w, mut t, std.perf.now_ns())
                 expect(mut w, mut t, "blood-os >")?
                 let current = w.client.session()
@@ -46,12 +47,12 @@ test "Rex sidebar follows background program reports and renames sessions withou
                 // Open the first session's context menu, then rename the
                 // active one with the keyboard while the sidebar is closed.
                 let x = w.frame.x + w.frame.w - 3*w.cell_width
-                let y = client_bounds(w).y + 3*w.cell_height
+                let y = client_bounds(w).y + 2*w.cell_height
                 pointer_report(mut w, .Motion { x: x.to_f64(), y: y.to_f64(), absolute: true }, 0)
                 pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
                 pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
                 assert w.client.actions_open()
-                click_at(mut w, x, y+3*w.cell_height)
+                click_at(mut w, x-w.cell_width, y+3*w.cell_height)
                 assert w.client.renaming()
                 desktop_paste(mut w, "work \"α\"")
                 handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)

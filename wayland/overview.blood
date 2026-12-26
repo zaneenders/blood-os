@@ -1,0 +1,58 @@
+namespace wayland
+
+pub struct WindowInfo {
+    order: u64, title: str, app: str, local: bool, active: bool,
+    preview: Vec<u32> = [],
+}
+
+// Sample the composed surface tree directly at thumbnail resolution. Avoid
+// reading back a full display for every open window on a switch.
+priv fn thumbnail(c: Peer, order: u64, r: Rect) -> Vec<u32> {
+    let pixels = Vec.filled<u32>(192*120, 0xff171924)
+    if r.w <= 0 || r.h <= 0 { return pixels }
+    let scale = std.num.max((r.w*1024+191)/192, (r.h*1024+119)/120)
+    for layer in layers(c, order) {
+        let surf = c.surfaces[layer.index]
+        let (width, height) = logical_size(surf)
+        for y in 0..120i64 {
+            let row = r.y + r.h/2 + (y-60)*scale/1024 - layer.y
+            if row < 0 || row >= height.to_i64() { continue }
+            for x in 0..192i64 {
+                let col = r.x + r.w/2 + (x-96)*scale/1024 - layer.x
+                if col < 0 || col >= width.to_i64() { continue }
+                let src = pixel_at(surf, col.to_u64(), row.to_u64())
+                if src >= surf.pixels.len() { continue }
+                let at = (y*192+x).to_u64()
+                let color = surf.pixels[src]
+                pixels[at] = if surf.front.opaque { color | 0xff000000 } else { over(color, pixels[at]) }
+            }
+        }
+    }
+    move pixels
+}
+
+pub fn Server.windows(s: Server, previews: bool = false) -> Vec<WindowInfo> {
+    let result = Vec.new<WindowInfo>()
+    for c in s.peers {
+        for surf in c.surfaces {
+            if surf.kind != .Top || surf.order == 0 || surf.role == 0 || surf.pixels.is_empty() { continue }
+            let item = WindowInfo { order: surf.order, title: surf.title.clone(), app: surf.app_id.clone(),
+                local: c.local_window, active: surf.order == s.active }
+            if previews && (result.len() < 12 || item.active) {
+                let rect = window_rect(c, surf)
+                let (x, y) = window_origin(c, surf, rect)
+                item.preview = thumbnail(c, surf.order, Rect { x, y, w: rect.w, h: rect.h })
+            }
+            result.push(move item)
+        }
+    }
+    move result
+}
+
+pub fn Server.focus_window(mut s: Server, order: u64) -> bool {
+    if order == 0 { return false }
+    for item in s.windows() {
+        if item.order == order { raise_window(mut s, order); return true }
+    }
+    false
+}

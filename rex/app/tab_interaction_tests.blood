@@ -1,0 +1,211 @@
+namespace blood_rex
+
+test "closing the last tab selects its adjacent neighbor after jumping from the first" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-tab-focus")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let w = embedded_grid(120, 35, 10, 19)
+        let opts = RexOptions { path: path.clone(), selection: "Focus", create: true, cwd: home.clone() }
+        begin_session(mut c, mut w, opts)?
+        sync_rex(mut c, mut w, mut streams, home)?
+        let first = active_block(w)
+        for i in 0..2u64 {
+            choose(mut w, 1)
+            sync_rex(mut c, mut w, mut streams, home)?
+            assert active_block(w) == first
+            assert local_command(mut w, "client.tab.new", "")
+            sync_rex(mut c, mut w, mut streams, home)?
+            refresh_rex(mut c, mut w, mut streams)?
+            assert selected_slot(w) == i+2
+        }
+        let second = w.views[lookup(w, 2) ?? fail pane_error("Missing second tab")].block_id.clone()
+        let third = selected_window(w)
+        let mark = ContextTarget { window: third.clone(), session: c.session.clone(), block: active_block(w) }
+        submit_tab_menu(mut w, mark, "tab.mark")
+        assert w.sidebar.marked.contains(third)
+        choose(mut w, 1)
+        sync_rex(mut c, mut w, mut streams, home)?
+        assert w.sidebar.marked.contains(third) && bar_tab(w, 3) == .Some((false, true))
+        choose(mut w, 3)
+        assert !w.sidebar.marked.contains(third)
+        w.sidebar.entries.push(DirectoryEntry { kind: .Session, id: c.session.clone(), label: "Focus",
+            current: true, block: active_block(w), window: third.clone(), slot: 3, total: 3 })
+        tab_menu(mut w, w.sidebar.entries.len()-1, 105, 3, false)
+        assert w.actions.menu.items[2].title == "Mark as Unread"
+        close_menu(mut w)
+        sync_rex(mut c, mut w, mut streams, home)?
+        assert w.last_slot == 1 && selected_slot(w) == 3
+        run_test_sleep(mut c, mut w, "10")?
+        w.sidebar = local_sidebar(true)
+        refresh_sessions(mut w.sidebar, c.session, .Some(rex_sessions(mut c)?), 1)
+        for i in 0..5u64 { let _ = update_activity(mut c, mut w, i)? }
+        let row = for y in 0..w.rows {
+            let hit = sidebar_hit(w, 117, y)
+            if hit is .Some(index) && w.sidebar.entries[index].window == third &&
+                program_part(w, hit, 117, y) == .Close { break y }
+        } else { fail pane_error("No close control") }
+        mouse_at(mut w, terminal.MOUSE_MOVE, 0, 117, row, 0, 0, 0)
+        mouse_at(mut w, terminal.MOUSE_PRESS, 0, 117, row, 0, 0, 0)
+        mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 117, row, 0, 0, 0)
+        assert !actions_open(w) && w.panes.confirm.is_empty() && w.panes.command == "client.tab.close"
+        assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+        assert last_tab(w) == 2 && active_block(w) == second && c.focused == second
+        test_pane_command(mut c, mut w, mut streams, "pane.split.right", "")?
+        run_test_sleep(mut c, mut w, "10")?
+        title_command(mut w, .ClosePane)
+        assert w.panes.confirm.is_empty() && w.panes.command == "pane.close"
+        assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+        assert active_block(w) == second && pane_area(pane_grid(w, 2), second) == .Some(full_area(w))
+        run_test_sleep(mut c, mut w, "10")?
+        title_command(mut w, .CloseTab)
+        assert w.panes.confirm.is_empty() && w.panes.command == "client.tab.close"
+        assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+        assert active_block(w) == first && last_tab(w) == 1
+        let sid = quoted(c.session)
+        assert rex_layout(rpc(mut c, "session.view", "{\"session_id\":$sid}")?).focused == first
+    }
+}
+
+test "selected sidebar tab shows blue unread badge alongside mute and hover close" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "here"
+    c.state.views[0].block_id = "shell"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.entries.push(DirectoryEntry { kind: .Heading, label: "SESSIONS" })
+    c.state.sidebar.entries.push(DirectoryEntry { kind: .Session, id: "here", label: "Work",
+        current: true, window: "window:one", block: "shell", slot: 1, total: 1, caption: Caption { title: "Shell" } })
+    provide { TestGlyphs } {
+        c.mouse(terminal.MOUSE_MOVE, 0, 1040, 75, 0)
+        for i in [1u64, 2u64] {
+            c.mouse(terminal.MOUSE_PRESS, 2, 1040, 75, 0)
+            let box = menu_geometry(c.state)
+            assert box.pixels
+            let x = box.x+20
+            let y = popup_top(c.state.actions.menu, box, i)+box.step/2
+            c.mouse(terminal.MOUSE_PRESS, 0, x, y, 0)
+            c.mouse(terminal.MOUSE_RELEASE, 0, x, y, 0)
+            assert !c.actions_open()
+        }
+        assert c.render(1)
+        // The unread dot stays on the badge when the trailing controls appear.
+        assert c.has_unread_tabs() && c.frame_pixels()[73*1200+1005] == 0xff7599ff
+        c.mouse(terminal.MOUSE_LEAVE, 0, 0, 0, 0)
+        assert c.render(2)
+        assert c.frame_pixels()[73*1200+1005] == 0xff7599ff
+        c.mouse(terminal.MOUSE_PRESS, 2, 1040, 75, 0)
+        assert c.state.actions.menu.items[1].title == "Unmute Tab"
+        assert c.state.actions.menu.items[2].title == "Mark as Read"
+    }
+}
+
+test "centered tab and remote host prompts clear, dismiss and release keyboard focus" {
+    let c = Client.new(120, 32, 10, 20)
+    c.state.rex = true
+    c.state.session_id = "here"
+    c.state.views[0].block_id = "shell"
+    c.state.sidebar = local_sidebar(true)
+    c.state.sidebar.entries.push(DirectoryEntry { kind: .Heading, label: "SESSIONS" })
+    c.state.sidebar.entries.push(DirectoryEntry { kind: .Session, id: "here", label: "Work",
+        current: true, window: "window:one", block: "shell", slot: 1, total: 1, caption: Caption { title: "Shell" } })
+    provide { TestGlyphs } {
+        c.mouse(terminal.MOUSE_PRESS, 2, 1043, 75, 0)
+        let popup = menu_geometry(c.state)
+        assert popup.pixels && popup.x+popup.width == 1043 && popup.y == 75
+        let items = c.state.actions.menu.items.clone()
+        assert items.len() == 6 && items[3].disabled && items[4].disabled
+        assert items[2].shortcut == "⌥⌘U" && items[5].shortcut == "⌥⌘W"
+        assert c.render(1) && !c.frame_pixels().contains(0xfff88219)
+        let x = popup.x+30
+        let y = popup.y+popup.pad+8
+        c.mouse(terminal.MOUSE_MOVE, 0, x, y, 0)
+        assert c.render(2) && c.frame_pixels().contains(0xfff88219)
+        let disabled = popup_top(c.state.actions.menu, popup, 3)
+        for py in [disabled-2, disabled+4] {
+            c.mouse(terminal.MOUSE_PRESS, 0, x, py, 0)
+            c.mouse(terminal.MOUSE_RELEASE, 0, x, py, 0)
+            assert c.state.actions.menu.unlit && c.actions_open()
+        }
+        c.mouse(terminal.MOUSE_PRESS, 0, x, y, 0)
+        c.mouse(terminal.MOUSE_RELEASE, 0, x, y, 0)
+        let rename = menu_geometry(c.state)
+        assert rename.rename && rename.y < 6 && rename.height == 4
+        assert c.render(3) && c.frame_pixels().contains(0xffd14cae)
+        c.paste("draft")
+        let clear = (rename.x+rename.width-2)*10
+        let field = (rename.y+1)*20
+        c.mouse(terminal.MOUSE_PRESS, 0, clear, field, 0)
+        c.mouse(terminal.MOUSE_RELEASE, 0, clear, field, 0)
+        assert c.actions_open() && c.state.actions.menu.query.is_empty()
+        c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        for mode in ["escape", "outside", "host"] {
+            if mode == "host" {
+                c.mouse(terminal.MOUSE_PRESS, 0, 1180, 625, 0)
+                c.mouse(terminal.MOUSE_RELEASE, 0, 1180, 625, 0)
+                assert c.state.actions.menu.title == "Add Remote Host"
+            } else {
+                c.mouse(terminal.MOUSE_PRESS, 2, 1040, 75, 0)
+                c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+                assert c.state.actions.menu.hint == "Shell"
+            }
+            assert c.state.actions.menu.query.is_empty()
+            c.paste("ssh://example.invalid")
+            let box = menu_geometry(c.state)
+            let label = menu_line(c.state.actions.menu, box, 2).text
+            assert label == (if mode == "host" { "Connect" } else { "Rename to “ssh://example.invalid”" })
+            assert c.render(1)
+            if mode == "outside" {
+                c.mouse(terminal.MOUSE_PRESS, 0, 20, 40, 0)
+                c.mouse(terminal.MOUSE_RELEASE, 0, 20, 40, 0)
+            } else {
+                c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+                assert c.actions_open() && c.state.actions.menu.query.is_empty() && c.state.actions.menu.cursor == 0
+                c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            }
+            assert !c.actions_open() && !c.search_focused() && c.state.sidebar.context.operation.is_empty()
+            assert c.state.actions.menu.host.op == .Idle && c.state.sidebar.host.is_empty()
+            c.paste("ok")
+            assert (c.take_input().to_str() ?? "") == "ok"
+        }
+    }
+}
+
+priv fn run_test_sleep(mut c: RexControl, mut w: Workspace, seconds: str)
+    needs { std.os.Libc, std.sys.Random, std.sys.SleepSys } fails { RexError }
+{
+    let id = active_block(w)
+    let deadline = std.perf.now_ns()+4_000_000_000
+    while !foreground_shell(terminal_rpc(mut c, id, "process", "{}")?) {
+        assert std.perf.now_ns() < deadline
+        let _ = std.sys.SleepSys.usleep(5000)
+    }
+    handle_paste(mut w, "sleep $seconds")
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    drain_rex(mut c, mut w, w.views.len())?
+    while text_field(field(terminal_rpc(mut c, id, "process", "{}")?, "foreground"), "name") != "sleep" {
+        assert std.perf.now_ns() < deadline
+        let _ = std.sys.SleepSys.usleep(5000)
+    }
+}
+
+test "sidebar shortcuts toggle unread and route tab movement to the selected window" {
+    for (key, cmd) in [(terminal.KEY_UP, "client.tab.left"), (terminal.KEY_DOWN, "client.tab.right")] {
+        let w = pane_fixture()?
+        let id = selected_window(w)
+        handle_key(mut w, 'u', terminal.MOD_ALT | terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert w.sidebar.marked.contains(id)
+        handle_key(mut w, 'u', terminal.MOD_ALT | terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+        assert !w.sidebar.marked.contains(id)
+        handle_key(mut w, key, terminal.MOD_CTRL | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+        assert w.panes.command == cmd && w.panes.window == id
+    }
+}

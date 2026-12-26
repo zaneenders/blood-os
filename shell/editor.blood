@@ -1,16 +1,24 @@
 namespace blood_shell
 
-priv const HISTORY_LIMIT: u64 = 500
-
 priv struct Editor {
     priv menu: Menu = Menu {},
     priv color: bool = false,
-    priv failed: bool = false,
-    priv line: tui.TextInputState = tui.TextInputState.single_line(),
+    priv prompt: bsh_tools.Prompt = bsh_tools.Prompt.empty(),
+    priv search_key: u32 = 'r',
+    priv palette_key: u32 = 't',
+    priv line: tui.TextInputState = tui.TextInputState.multiline(),
     priv at: u64,
-    priv draft: str = "",
+    priv draft: tui.TextInputState = tui.TextInputState.multiline(),
+    priv prefix: str = "",
     priv searching: bool = false,
     priv query: tui.TextInputState = tui.TextInputState.single_line(),
+    priv hits: Vec<u64> = [],
+    priv selected: u64 = 0,
+    priv palette: Vec<str> = [],
+    priv suggesting: bool = true,
+    priv hint: str = "",
+    priv invalid: bool = false,
+    priv aliases: Vec<str> = [],
     priv found: Option<u64> = .None,
 }
 
@@ -22,37 +30,52 @@ priv enum Edit {
     End,
     ClearScreen,
     Complete,
+    Palette,
 }
 
-priv fn remember(mut history: Vec<str>, line: str) {
-    if line.trim().is_empty() || line.starts_with(" ") { return }
-    if history.len() == HISTORY_LIMIT { let _ = history.try_remove(0) }
-    history.push(line.clone())
+priv fn recall(mut e: Editor, history: Vec<str>, index: u64) {
+    if e.at == history.len() {
+        e.draft = std.mem.replace(mut e.line, tui.TextInputState.multiline())
+    }
+    e.at = index
+    if index == history.len() {
+        e.line = std.mem.replace(mut e.draft, tui.TextInputState.multiline())
+    } else { e.line.set_text(history[index].clone()) }
 }
 
 priv fn browse(mut e: Editor, history: Vec<str>, older: bool) {
-    if older {
-        if e.at == 0 { return }
-        if e.at == history.len() { e.draft = e.line.text() }
-        e.at -= 1
-    } else {
-        if e.at == history.len() { return }
-        e.at += 1
+    // Recalled lines start at revision zero. Editing one starts a new search.
+    if e.at < history.len() && e.line.rev() != 0 { e.at = history.len() }
+    if e.at == history.len() {
+        let text = e.line.text()
+        e.prefix = text[0..e.line.caret()].clone()
     }
-    e.line.set_text(if e.at == history.len() { e.draft.clone() } else { history[e.at].clone() })
+    let i = e.at
+    while true {
+        if older {
+            if i == 0 { return }
+            i -= 1
+        } else {
+            if i == history.len() { return }
+            i += 1
+        }
+        if i == history.len() || history[i].starts_with(e.prefix) {
+            recall(mut e, history, i)
+            return
+        }
+    }
 }
 
 priv fn search(mut e: Editor, history: Vec<str>, before: u64) {
     let query = e.query.text()
-    let i = before
-    while i > 0 {
-        i -= 1
-        if history[i].contains(query) { e.found = .Some(i); return }
-    }
-    e.found = .None
+    e.hits = if e.palette.is_empty() { bsh_tools.matches(history, query, before, history.len()) }
+        else { bsh_tools.command_matches(e.palette, query) }
+    e.selected = 0
+    e.found = if e.hits.is_empty() { .None } else { .Some(e.hits[0]) }
 }
 
 priv fn paste(mut e: Editor, history: Vec<str>, text: str) {
+    e.hint = ""
     commit_menu(mut e)
     // Treat CR-only clipboard text as lines too. The single-line TUI
     // handles tabs, newlines and control sequences in one paste edit.
@@ -60,11 +83,14 @@ priv fn paste(mut e: Editor, history: Vec<str>, text: str) {
     if e.searching {
         let _ = e.query.paste(single)
         search(mut e, history, history.len())
-    } else { let _ = e.line.paste(single) }
+    } else { let _ = e.line.paste(single.replace("\n", " ")) }
 }
 
 priv fn commit_menu(mut e: Editor) {
-    if !e.menu.preview.is_empty() { let _ = e.line.insert(e.menu.preview) }
+    if !e.menu.preview.is_empty() {
+        let at = e.line.caret()
+        let _ = e.line.replace_range(at-e.menu.replace, at, e.menu.preview)
+    }
     e.menu = Menu {}
 }
 
@@ -73,7 +99,13 @@ priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
     if kind == terminal.KEY_RELEASE { return .Continue }
     if code >= 0x80 && terminal.is_term_hazard(code) { return .Continue }
     let ctrl = mods == terminal.MOD_CTRL
+    // Only accept a hint painted for the current input, even during typeahead.
+    let hint = std.mem.replace(mut e.hint, "")
     if !e.searching && code == terminal.KEY_TAB && (mods == 0 || mods == terminal.MOD_SHIFT) {
+        if mods == 0 && !hint.is_empty() {
+            let _ = e.line.insert(hint)
+            return .Continue
+        }
         return .Complete
     }
     if !e.menu.names.is_empty() {
@@ -89,37 +121,61 @@ priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
     }
     if ctrl && code == 'c' { return .Interrupt }
     if ctrl && code == 'l' { return .ClearScreen }
-    if ctrl && code == 'r' {
-        let before = if e.searching { e.found ?? history.len() } else { history.len() }
+    if ctrl && code == e.palette_key { return .Palette }
+    if ctrl && code == e.search_key && !e.searching {
         e.searching = true
-        search(mut e, history, before)
+        search(mut e, history, history.len())
+        return .Continue
+    }
+    if e.searching && (code == terminal.KEY_UP || code == terminal.KEY_DOWN || (ctrl && code == e.search_key)) {
+        if e.hits.is_empty() { return .Continue }
+        if code == terminal.KEY_DOWN {
+            if e.selected > 0 { e.selected -= 1 }
+        } else if e.selected + 1 < e.hits.len() { e.selected += 1 }
+        e.found = .Some(e.hits[e.selected])
         return .Continue
     }
     if e.searching {
         if code == terminal.KEY_ESCAPE || (ctrl && code == 'g') {
+            e.palette = []
             e.searching = false
             e.query.clear()
             return .Continue
         }
-        if code != terminal.KEY_ENTER && code != terminal.KEY_LEFT && code != terminal.KEY_RIGHT {
+        let tab = code == terminal.KEY_TAB && mods == 0
+        if !tab && code != terminal.KEY_ENTER && code != terminal.KEY_LEFT && code != terminal.KEY_RIGHT {
             let _ = e.query.handle_key(key)
             search(mut e, history, history.len())
             return .Continue
         }
         let .Some(i) = e.found else { return .Continue }
-        if e.at == history.len() { e.draft = e.line.text() }
-        e.at = i
-        e.line.set_text(history[i].clone())
+        if !e.palette.is_empty() {
+            e.line.set_text(e.palette[i].clone())
+            e.at = history.len()
+            e.palette = []
+            e.searching = false
+            e.query.clear()
+            return .Continue
+        }
+        e.prefix = ""
+        recall(mut e, history, i)
         e.searching = false
         e.query.clear()
+        if tab { return .Continue }
+    }
+    if code == terminal.KEY_ENTER {
+        if mods == terminal.MOD_ALT || mods == terminal.MOD_SHIFT {
+            let _ = e.line.insert("\n")
+            return .Continue
+        }
+        return .Submit
     }
     if ctrl && code == 'd' {
         if e.line.is_empty() { return .End }
         let _ = e.line.handle_key(tui.KeyEvent { code: terminal.KEY_DELETE })
-    } else if code == terminal.KEY_UP || (ctrl && code == 'p') {
-        browse(mut e, history, true)
-    } else if code == terminal.KEY_DOWN || (ctrl && code == 'n') {
-        browse(mut e, history, false)
+    } else if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        if e.line.line_count() > 1 { let _ = e.line.handle_key(key) }
+        else { browse(mut e, history, code == terminal.KEY_UP) }
     } else if (ctrl || mods == terminal.MOD_ALT) && (code == 'b' || code == 'f') {
         let arrow = if code == 'b' { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }
         let _ = e.line.handle_key(tui.KeyEvent { code: arrow, mods: if ctrl { 0u8 } else { mods } })
@@ -129,18 +185,21 @@ priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
 
 /// Render a one-line viewport. Trim only at grapheme boundaries and
 /// reserve the final cell so the terminal never wraps the prompt.
-priv fn frame(e: Editor, history: Vec<str>, label: str, columns: u64) -> str {
+priv fn frame(mut e: Editor, history: Vec<str>, columns: u64) -> str {
+    e.hint = ""
+    let label = e.prompt.text
     let width = if columns > 1 { columns - 1 } else { 0u64 }
     let left: str = ""
     let right: str = ""
     if e.searching {
         let query = e.query.text()
-        left = "(reverse-i-search) $query"
-        right = if e.found is .Some(i) { "  ${history[i]}" } else { "  [no match]" }
+        left = if e.palette.is_empty() { "history › $query" } else { "commands › $query" }
+        right = if e.found is .Some(i) { if e.palette.is_empty() { "  ${history[i]}" } else { "  ${e.palette[i]}" } } else { "  [no match]" }
     } else {
         let text = e.line.text()
         let at = e.line.caret()
-        left = "$label${text[0..at]}${e.menu.preview}"
+        let end = if e.menu.preview.is_empty() { at } else { at-e.menu.replace }
+        left = "$label${text[0..end]}${e.menu.preview}"
         right = text[at..text.len()].clone()
     }
     let head = ui.tokens.fit(left, width, .Left)
@@ -152,7 +211,15 @@ priv fn frame(e: Editor, history: Vec<str>, label: str, columns: u64) -> str {
         let start = left.len() + prefix.len() - head.len()
         let end = left.len() - label.len() + tail.len() - suffix.len()
         let text = "${left[label.len()..left.len()]}$right"
-        let colored = paint(label, text, start, end, e.failed)
+        let colored = paint(e.prompt, text, start, end, e.invalid)
+        if e.suggesting && head == left && right.is_empty() && e.menu.names.is_empty() && cursor < width {
+            let hint = bsh_tools.suggestion(history, text)
+            let ghost = ui.tokens.fit(hint, width-cursor, .Right)
+            if !ghost.is_empty() && (ghost != "…" || ghost == hint) {
+                colored.push("\x1b[90m$ghost$RESET")
+                e.hint = move hint
+            }
+        }
         return "\r$prefix$colored$suffix\x1b[K\x1b[${cursor+1}G"
     }
     "\r$head$tail\x1b[K\x1b[${cursor+1}G"

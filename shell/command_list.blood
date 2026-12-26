@@ -1,0 +1,149 @@
+namespace blood_shell
+
+priv struct CommandItem {
+    priv text: str,
+    priv when: str,
+    priv background: bool,
+    priv substitutions: Vec<str>,
+}
+
+priv fn word_break(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>' || c == ';' || c == '&' || c == '\n'
+}
+
+// Find a closing parenthesis in its own quoting context. A nested substitution
+// never closes a surrounding double quote or contributes list separators.
+priv fn substitution_end(line: str, start: u64, depth: u64) -> u64 fails { Syntax } {
+    if depth >= 32 { fail Syntax { reason: "command substitutions nested too deeply" } }
+    let quote = 0u8
+    let i = start
+    while i < line.len() {
+        let c = line.byte(i)
+        i += 1
+        if c == '\\' && quote != 39 { i += 1; continue }
+        if c == '$' && quote != 39 && i < line.len() && line.byte(i) == '(' {
+            i = substitution_end(line, i+1, depth+1)? + 1
+            continue
+        }
+        if quote != 0 { if c == quote { quote = 0 }; continue }
+        if c == 39 || c == '"' { quote = c }
+        if c == ')' { return i-1 }
+    }
+    fail Syntax { reason: "unclosed command substitution" }
+}
+
+priv fn command_list(line: str) -> Vec<CommandItem> fails { Syntax } {
+    let items = split_list(line)?
+    // Check every pipeline before the first one runs. Defer expansions until
+    // execution so earlier cd, export and status changes are visible.
+    if items.len() > 1 {
+        for item in items {
+            let _ = parse_words(item.text, std.sys.EnvMap.empty(), 0, item.substitutions, true)?
+        }
+    }
+    items
+}
+
+priv fn split_list(line: str) -> Vec<CommandItem> fails { Syntax } {
+    let commands = Vec.new<CommandItem>()
+    let substitutions = Vec.new<str>()
+    let when: str = ""
+    let quote = 0u8
+    let start = 0u64
+    let boundary = true
+    let i = 0u64
+    while i <= line.len() {
+        let at = i
+        let end = i == line.len()
+        let c = if end { 0u8 } else { line.byte(i) }
+        i += 1
+        if end && quote != 0 { fail Syntax { reason: "unclosed quote" } }
+        if c == '\\' && quote != 39 {
+            if i == line.len() { fail Syntax { reason: "invalid escape" } }
+            i += 1
+            boundary = false
+            continue
+        }
+        if c == '$' && quote != 39 && i < line.len() && line.byte(i) == '(' {
+            let close = substitution_end(line, i+1, 0)?
+            let inner = line[i+1..close]
+            if inner.trim().is_empty() { fail Syntax { reason: "empty command substitution" } }
+            substitutions.push(inner.clone())
+            i = close+1
+            boundary = false
+            continue
+        }
+        if quote != 0 { if c == quote { quote = 0 }; continue }
+        if c == 39 || c == '"' { quote = c; boundary = false; continue }
+        let comment = c == '#' && boundary
+        if c == '2' && boundary && line[at..line.len()].starts_with("2>&1") {
+            i += 3
+            continue
+        }
+        let doubled = (c == '&' || c == '|') && i < line.len() && line.byte(i) == c
+        if !end && !comment && !doubled && c != '&' && c != ';' && c != '\n' {
+            boundary = word_break(c)
+            continue
+        }
+        let text = line[start..at]
+        if comment {
+            while i < line.len() && line.byte(i) != '\n' { i += 1 }
+            if i < line.len() { i += 1 }
+        }
+        if text.trim().is_empty() {
+            if comment || c == '\n' {
+                start = i
+                boundary = true
+                continue
+            }
+            if !when.is_empty() || !end { fail Syntax { reason: "expected a command" } }
+        } else {
+            commands.push(CommandItem { text: text.clone(), when: move when,
+                background: c == '&' && !doubled, substitutions: move substitutions })
+            substitutions = []
+        }
+        if end { break }
+        if doubled { i += 1 }
+        when = if doubled { line[at..i].clone() } else { "" }
+        start = i
+        boundary = true
+    }
+    commands
+}
+
+// Command output is inserted by parse_words directly into the current argument.
+// It cannot synthesize quotes, redirects, wildcard patterns or further programs.
+priv fn substitute(source: str, env: std.sys.EnvMap) -> str needs { std.sys.Process } fails { Syntax } {
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = ["-c", source.clone()]
+    cmd.stderr = .Inherit
+    let entries = Vec.new<str>()
+    for entry in env.entries_bytes() {
+        let key = entry.key.to_str() ?? fail Syntax { reason: "non-UTF-8 environment key" }
+        let value = entry.value.to_str() ?? fail Syntax { reason: "non-UTF-8 environment value" }
+        entries.push("$key=$value")
+    }
+    cmd.env = .Some(move entries)
+    let output = std.sys.Process.run_status(cmd) ?? fail Syntax { reason: "command substitution failed" }
+    if output.stdout.contains("\x00") { fail Syntax { reason: "NUL in command substitution" } }
+    let n = output.stdout.len()
+    while n > 0 && output.stdout.byte(n-1) == '\n' { n -= 1 }
+    output.stdout[0..n].clone()
+}
+
+priv fn expand_pipeline(line: str, env: std.sys.EnvMap, status: u8) -> Vec<Stage>
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { Syntax }
+{
+    let parts = split_list(line)?
+    if parts.is_empty() { return [] }
+    if parts.len() != 1 || parts[0].background { fail Syntax { reason: "expected one pipeline" } }
+    let captures = Vec.new<str>()
+    if !parts[0].substitutions.is_empty() {
+        // Validate the outer pipeline before any substitutions have side effects.
+        let _ = parse_words(line, env, status, parts[0].substitutions)?
+        for source in parts[0].substitutions { captures.push(substitute(source, env)?) }
+    }
+    let stages = parse_words(line, env, status, captures)?
+    for i in 0..stages.len() { expand_patterns(mut stages[i])? }
+    stages
+}

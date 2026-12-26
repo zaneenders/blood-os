@@ -1,0 +1,80 @@
+namespace desktop
+
+@derive(Copy)
+priv struct Tiles {
+    priv local: i32 = 0, priv external: i32 = 0,
+    priv split: u64 = 0, priv left: u64 = 0, priv right: u64 = 0,
+    priv pending: i32 = 0, priv next_split: u64 = 0, priv target: u64 = 0,
+}
+
+priv fn tile_shortcut(w: Workspace, code: u32, mods: u8) -> bool {
+    !w.way.dedicated && (w.way.shown || (!w.home && !w.picker.open)) &&
+        (mods & ~terminal.MOD_SHIFT) == (terminal.MOD_SUPER | terminal.MOD_CTRL) &&
+        (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT)
+}
+
+priv fn tile_rex(mut w: Workspace, side: i32, split: u64) {
+    if !w.maximized && w.tiles.local == 0 { w.floating = w.frame }
+    w.tiles.local = side
+    w.tiles.split = split
+    w.maximized = false
+    w.fullscreen = false
+    w.drag = .None
+    let top = 2*w.cell_height
+    w.frame = if side < 0 { box(0,top,split,w.height-top) } else { box(split,top,w.width-split,w.height-top) }
+    let b = client_bounds(w)
+    w.client.resize(b.w/w.cell_width, b.h/w.cell_height)
+    w.way.local_dirty = true
+    w.way.local_pixels.clear()
+    w.redraw = true
+}
+
+priv fn snap_window(mut w: Workspace, right: bool, resize: bool) {
+    let side = if w.way.shown { w.tiles.external } else { w.tiles.local }
+    let edge = if resize && side != 0 { side } else if right { 1i32 } else { -1i32 }
+    let min = 40*w.cell_width
+    if w.width < 2*min { capture_notice(mut w, "Display too narrow for tiling"); return }
+    let split = w.width/2
+    if resize && side != 0 {
+        let step = 4*w.cell_width
+        split = std.num.clamp(if right { w.tiles.split+step } else { w.tiles.split-step }, min, w.width-min)
+    }
+    if !w.way.enabled || (!w.way.shown && w.way.front == 0) { tile_rex(mut w, edge, split); return }
+    w.tiles.pending = edge
+    w.tiles.next_split = split
+    w.tiles.target = if w.way.shown { w.way.generation } else { 0 }
+}
+
+priv fn apply_tile(mut w: Workspace, mut server: wayland.Server) {
+    let edge = std.mem.replace(mut w.tiles.pending, 0)
+    if edge == 0 { return }
+    let split = w.tiles.next_split
+    if !server.tile(w.tiles.target, edge, split.to_u32()) {
+        capture_notice(mut w, "Window does not fit this tile")
+        return
+    }
+    w.tiles.split = split
+    if w.tiles.target == 0 { tile_rex(mut w, edge, split) }
+    else if w.tiles.local != 0 { tile_rex(mut w, w.tiles.local, split) }
+    w.way.refresh = true
+    w.redraw = true
+}
+
+priv fn tiled_rex_visible(w: Workspace) -> bool {
+    !w.home && w.tiles.local != 0 && (!w.way.shown || w.tiles.external == -w.tiles.local)
+}
+
+priv fn tile_click(mut w: Workspace) -> bool {
+    if w.py.to_u64() < 2*w.cell_height || w.capture == .Toolbar || w.picker.open { return false }
+    let side = if w.px.to_u64() < w.tiles.split { -1i32 } else { 1i32 }
+    if w.way.shown && tiled_rex_visible(w) && side == w.tiles.local {
+        show_way(mut w, false)
+        return true
+    }
+    let current = if w.way.shown { w.tiles.external } else if w.home { 0i32 } else { w.tiles.local }
+    if current == 0 || current == side { return false }
+    let target = if side < 0 { w.tiles.left } else { w.tiles.right }
+    if target == 0 { return false }
+    w.way.focus_order = target
+    return true
+}

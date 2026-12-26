@@ -1,0 +1,150 @@
+namespace desktop
+
+// See GUIDE.md. The scenario runs in memory unless a caller requests PNGs.
+// Reuse the preview encoder (exclusive creation) and real desktop composition.
+priv fn rex_frame(mut w: Workspace, wall: Canvas, dir: str, name: str, now: u64)
+    needs { Display, linuxvt.Console, std.sys.Fs } fails { std.sys.IoError, image.Error }
+{
+    let _ = render_client(mut w.client, now)
+    let frame = canvas(w)
+    compose(mut frame, wall, w)
+    arrow(mut frame, w.px.to_u64(), w.py.to_u64())
+    if dir.is_empty() { return }
+    let path = "$dir/$name.png"
+    save(frame, path)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, 8*1024*1024)?
+    let decoded = image.decode(bytes.view_of(), image.Caps { max_pixels: frame.width*frame.height })?
+    assert decoded.w.to_u64() == frame.width && decoded.h.to_u64() == frame.height
+    assert decoded.pixels == frame_image(frame).pixels
+}
+
+priv fn frame_command(mut w: Workspace, query: str) {
+    w.client.title_command(.Palette)
+    assert w.client.actions_open()
+    desktop_paste(mut w, query)
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.client.actions_open()
+}
+
+test "isolated Rex frame sequence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.Unsafe, std.mem.Arena, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver, NativeScreen } {
+            let dir = std.sys.Env.var("BLOOD_REX_FRAMES") ?? ""
+            let agent = std.sys.Env.var("BLOOD_REX_AGENT") ?? ""
+            if !agent.is_empty() {
+                if !agent.starts_with("/") || !dir.is_empty() {
+                    fail std.sys.io(.Invalid, "Use a new absolute BLOOD_REX_AGENT path alone")
+                }
+                std.sys.Fs.create_dir_mode(agent, 0o700)?
+            }
+            if !dir.is_empty() {
+                if !dir.starts_with("/") || !std.sys.Fs.exists(dir)? {
+                    fail std.sys.io(.Invalid, "BLOOD_REX_FRAMES needs an existing absolute directory")
+                }
+            }
+            let temp = std.test.TempDir.new_in("/tmp", "rex-frames")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let home = temp.path()
+            let socket = "$home/rex.sock"
+            let server = private_server(home, socket)?
+            defer stop_server(move server)
+            let t = blood_rex.Transport.new(socket, home)
+            defer blood_rex.Transport.close(move t)
+            let grid = [0u32; 4]
+            assert linuxvt.Console.offscreen(mut grid, 1440, 900, 16)
+            defer linuxvt.Console.close()
+            let w = layout(1440, 900, grid[2].to_u64(), grid[3].to_u64(), true)
+            load_interface_font(mut w.client)
+            start_workspace(mut w, "", true)
+            w.target = .Some(SessionRequest { name: "", mode: .Start })
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            expect(mut w, mut t, "blood-os >")?
+            let id = w.client.session()
+            preview_panes(mut w, mut t)?
+            let wall = canvas(w)
+            wallpaper(mut wall)
+            if !agent.is_empty() {
+                drive_rex_surface(mut w, mut t, wall, agent)?
+                return
+            }
+            let b = client_bounds(w)
+            let cw = w.cell_width
+            let ch = w.cell_height
+            let x = rail_edge(w)+3*cw
+            let header = preview_header(w)
+            let y = header+w.client.sidebar_pitch()
+            if !dir.is_empty() {
+                pointer_report(mut w, .Motion { x: x.to_f64(), y: header.to_f64(), absolute: true }, 0)
+                rex_frame(mut w, wall, dir, "header", std.perf.now_ns())?
+                for action in ["collapse", "expand"] {
+                    click_at(mut w, x, header)
+                    let clock = std.perf.now_ns()
+                    for tick in 0..=blood_rex.SIDEBAR_TICKS {
+                        rex_frame(mut w, wall, dir, "$action-$tick", clock+tick*16_000_000)?
+                        assert w.client.sidebar_animating() == (tick < blood_rex.SIDEBAR_TICKS)
+                    }
+                }
+            }
+            pointer_report(mut w, .Motion { x: x.to_f64(), y: y.to_f64(), absolute: true }, 0)
+            rex_frame(mut w, wall, dir, "01-hover", std.perf.now_ns())?
+            pointer_report(mut w, .Button { code: 0x111, down: true }, 0)
+            pointer_report(mut w, .Button { code: 0x111, down: false }, 0)
+            assert w.client.sidebar_menu_open(true)
+            rex_frame(mut w, wall, dir, "02-tab-menu", std.perf.now_ns())?
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert w.client.actions_open() && !w.client.sidebar_menu_open(true)
+            desktop_paste(mut w, "Draft title")
+            rex_frame(mut w, wall, dir, "03-rename", std.perf.now_ns())?
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert w.client.actions_open()
+            rex_frame(mut w, wall, dir, "04-cleared", std.perf.now_ns())?
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert !w.client.actions_open() && !w.client.search_focused()
+            rex_frame(mut w, wall, dir, "05-dismissed", std.perf.now_ns())?
+
+            frame_command(mut w, "New Floating Pane")
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            expect(mut w, mut t, "blood-os >")?
+            desktop_paste(mut w, "echo Floating-$((6*7))")
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            expect(mut w, mut t, "Floating-42")?
+            expect(mut w, mut t, "blood-os >")?
+            rex_frame(mut w, wall, dir, "06-floating", std.perf.now_ns())?
+
+            frame_command(mut w, "Minimize Floating Layer")
+            let start = std.perf.now_ns()
+            desktop_turn(mut w, mut t, start)
+            assert w.client.window_caption() == "Rex client"
+            // Sample the animation clock independently of PNG encoding time.
+            for tick in 0..9u64 {
+                if tick == 4 { rex_frame(mut w, wall, dir, "07-minimizing", start+64_000_000)? }
+                else if !dir.is_empty() {
+                    rex_frame(mut w, wall, dir, "minimize-$tick", start+tick*16_000_000)?
+                }
+            }
+            rex_frame(mut w, wall, dir, "08-chip", start+144_000_000)?
+            click_at(mut w, rail_edge(w)-4*cw, b.y+w.client.rows()*ch-ch/2)
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            expect(mut w, mut t, "Floating-42")?
+            rex_frame(mut w, wall, dir, "09-restored", std.perf.now_ns())?
+
+            let minus = window_button(if w.maximized { bar_controls(w) } else { local_controls(w) }, .Minimize)
+            click_at(mut w, minus.x+minus.w/2, minus.y+minus.h/2)
+            let .Some(card) = rex_thumbnail(w) else { fail std.sys.io(.Invalid, "Missing Rex thumbnail") }
+            rex_frame(mut w, wall, dir, "10-thumbnail", std.perf.now_ns())?
+            click_at(mut w, card.x+card.w/2, card.y+card.h/2)
+            assert !w.home && !w.minimized && w.client.session() == id
+            expect(mut w, mut t, "Floating-42")?
+            rex_frame(mut w, wall, dir, "11-window", std.perf.now_ns())?
+            if !dir.is_empty() {
+                let html = std.sys.Fs.read("compositor/rex_review.html")?
+                let fd = std.sys.Fs.open("$dir/index.html", .CreateNew)?
+                let result = try std.sys.Fs.write_all(fd, html.view_of())
+                std.sys.Fs.close(move fd)?
+                result?
+            }
+        }
+    }
+}

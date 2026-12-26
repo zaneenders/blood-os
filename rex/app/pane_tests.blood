@@ -204,15 +204,17 @@ test "split clicks use local cells and preserve mouse capture and independent hi
     handle_paste(mut w, "typed")
     assert w.views[0].term.viewport_offset() == 0 && w.views[1].tx.is_empty()
     receive_bytes(mut w.views[1], b"\x1b[?1002h\x1b[?1006h", 2)
-    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 62, 3, 0, 0, 0)
+    mouse_at(mut w, terminal.MOUSE_PRESS, 0, 62, 3, terminal.MOD_SHIFT, 0, 0)
     mouse_at(mut w, terminal.MOUSE_DRAG, 0, 12, 10, 0, 0, 0)
     mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 11, 25, 0, 0, 0)
     assert w.active == 1
-    assert (w.views[1].tx.to_str() ?? "") == "\x1b[<0;2;3M\x1b[<32;1;10M\x1b[<0;1;16m"
+    assert (w.views[1].tx.to_str() ?? "") == "\x1b[<4;2;3M\x1b[<32;1;10M\x1b[<0;1;16m"
     assert std.bytes.eq(w.views[0].tx.view_of(), b"typed")
     mouse_at(mut w, terminal.MOUSE_PRESS, 0, 60, 9, 0, 0, 0)
     mouse_at(mut w, terminal.MOUSE_DRAG, 0, 74, 9, 0, 0, 0)
     assert w.panes.guide == .Some(CellRect { x: 74, rows: 35 })
+    assert pane_grid(w, 1, true)[0].panes[0].area.cols == 74
+    assert pane_grid(w, 1)[0].panes[0].area.cols == 60
     mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 74, 9, 0, 0, 0)
     assert w.panes.command == "pane.drag" && w.panes.guide is .None
     let fields = w.panes.argument
@@ -279,5 +281,52 @@ test "native panes clip graphics, draw independent backgrounds and never paint o
         assert c.pixels[first + 60*c.cw + c.cw/2] == RAIL_EDGE
         assert c.pixels[first + 61*c.cw] == 0xff2d4359u32
         assert c.pixels[0] != RAIL_ACTIVE && c.pixels[61*c.cw] == RAIL_ACTIVE
+    }
+}
+
+test "pane menu moves only to visible neighbors and best fit uses pixel dimensions" {
+    let w = pane_fixture()?
+    assert pane_neighbor(w, "pane.move.left") == "editor"
+    assert pane_neighbor(w, "pane.move.right").is_empty()
+    let c = Client { state: move w }
+    assert c.resize_axis(60*12, 4*23) == .Some(false)
+    assert c.resize_axis(64*12, 17*23) == .Some(true)
+    assert c.resize_axis(3*12, 3*23) is .None
+    choose(mut c.state, 2)
+    pane_menu(mut c.state, 10, 2)
+    let moves = 0u64
+    for item in c.state.actions.menu.items {
+        if item.id.starts_with("pane.move.") { moves += 1; assert item.disabled }
+    }
+    assert moves == 4
+    close_menu(mut c.state)
+    assert local_command(mut c.state, "pane.split.best", "")
+    assert c.state.panes.command == "pane.split.right"
+}
+
+test "minimized pane title moves to a rendered chip and restores by layer ID" {
+    let w = pane_fixture()?
+    w.layout.windows[0].layers[1].nodes[0].block = "float"
+    add_view(mut w, 1)
+    w.views[3].block_id = "float"
+    w.views[3].chip_program = "sleep"
+    w.panes.shrinking = "float"
+    w.panes.shrink_start = 1
+    w.active = 0
+    w.redraw = true
+    fixture_sizes(mut w)
+    let client = Client { state: move w }
+    provide { TestGlyphs } {
+        assert client.render(1)
+        let start = pane_chips(client.state)[0].area
+        assert client.render(64_000_001)
+        let middle = pane_chips(client.state)[0].area
+        assert client.render(128_000_001)
+        let end = pane_chips(client.state)[0].area
+        assert start.y < middle.y && middle.y < end.y
+        assert end.x+end.cols == content_cols(client.state) && end.y+1 == content_rows(client.state)
+        assert client.frame_pixels().contains(0xff514566)
+        client.mouse(terminal.MOUSE_PRESS, 0, (end.x+1)*12, end.y*23+5, 0)
+        assert client.state.panes.command == "layer.restore" && client.state.panes.argument == "overlay"
     }
 }

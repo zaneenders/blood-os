@@ -1,0 +1,70 @@
+namespace blood_shell
+
+test "interactive histories merge stale snapshots and skip private or unsafe entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-history")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let a = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME", root.clone())])? }
+        let b = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME", root.clone())])? }
+        sync_history(mut a)
+        sync_history(mut b)
+        save_history(mut a, "echo hello")
+        save_history(mut b, "echo 世界")
+        save_history(mut a, " private")
+        save_history(mut a, "echo \x1b[2J")
+        save_history(mut a, "echo hello")
+        sync_history(mut b)
+        assert b.history == ["echo 世界", "echo hello"]
+        assert std.sys.Fs.read_text("$root/bsh/history")? == "echo 世界\necho hello\n"
+        let st = std.os.stat_bytes("$root/bsh/history")?
+        assert (std.sys.stat_mode(st) & 0o777) == 0o600
+    }
+}
+
+test "disabled or unsafe state files leave an in-memory history" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-history")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let sh = Shell { env: std.sys.EnvMap.from([("HOME", root.clone()), ("BSH_HISTORY", "off")])? }
+        save_history(mut sh, "local")
+        assert sh.history == ["local"]
+        assert !std.sys.Fs.exists("$root/.local")?
+        sh.env = std.sys.EnvMap.from([("HOME", root.clone())])?
+        let path = "$root/.local/state/bsh/history"
+        std.sys.write_text("$root/target", "secret\n")?
+        sync_history(mut sh)
+        std.sys.Fs.symlink("$root/target", path)?
+        save_history(mut sh, "safe")
+        sync_history(mut sh)
+        assert sh.history == ["safe"]
+        assert std.sys.Fs.read_text("$root/target")? == "secret\n"
+        assert (std.sys.stat_mode(std.os.lstat(path)?) & 0o170000) == 0o120000
+    }
+}
+
+test "directory jumps balance frequency and recency across terminals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-jump")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let first = "$root/Alpha Project"
+        let last = "$root/Other project"
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.make_dir_all(last)?
+        let a = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME", root.clone())])? }
+        let b = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME", root.clone())])? }
+        visit(mut a, first)
+        visit(mut a, first)
+        visit(mut b, last)
+        visit(mut b, "$root/missing project")
+        sync_history(mut a)
+        assert jump(a, "PROJECT") == .Some(first.clone())
+        assert jump(a, "other") == .Some(last.clone())
+        assert jump(a, "missing") == .None
+        for i in 0..64u64 { remember_visit(mut a.visits, "$root/unrelated") }
+        remember_visit(mut a.visits, last)
+        assert jump(a, "project") == .Some(last.clone())
+    }
+}

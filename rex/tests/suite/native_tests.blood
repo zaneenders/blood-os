@@ -88,7 +88,8 @@ priv fn console_rex(home: str, socket: str)
         let d = start(home, ["--graphics=blocks", "-s", "native"], opts)?
         defer stop(move d)
         d.expect("WAIT_POINTER")?
-        let _ = std.os.Libc.write(pipe.write, b"X\x06Y\x04d\x00X\x0au\x00f\xf4")?
+        // BTN_MIDDLE forwards a drag directly to the mouse-tracking application.
+        let _ = std.os.Libc.write(pipe.write, b"X\x06Y\x04d\x02X\x0au\x02f\xf4")?
         d.expect("POINTER_OK")?
         d.expect("\x1b[5;11H\x1b[0;30;47m+")?
         d.send(b"\x7d\x20\xa0\xfd")?

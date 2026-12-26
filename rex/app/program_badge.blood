@@ -23,28 +23,43 @@ pub fn draw_codex_mark(mut pixels: [u32], stride: u64, cx: u64, cy: u64, side: u
     }
 }
 
-priv fn program_badge(mut c: Canvas, cx: u64, cy: u64, codex: bool) {
-    let h = std.num.min(c.ch, c.cw*2)*7/8
-    let w = h*5/4
+// Rounded 20 × 16 point tiles. Use coverage at the actual pixel size so
+// the rim stays smooth at both laptop and high-density desktop sizes.
+priv fn program_badge(mut c: Canvas, cx: u64, cy: u64, pitch: u64, caption: Caption) {
+    let h = pitch/2
+    let w = (pitch*5+4)/8
+    if h < 4 || cx < w/2 || cy < h/2 { return }
     let x = cx-w/2
     let y = cy-h/2
-    let radius = h/4
-    let edge = std.num.max(1u64, h/18)
-    let border = if codex { 0xfffafafcu32 } else { 0xff524d5du32 }
-    let base = if codex { 0xfff8f8f9u32 } else { 0xff27282eu32 }
+    if x+w > c.width || y+h > c.height { return }
+    let r = h.to_f64()*0.28
+    let rim = std.num.max(0.8, h.to_f64()/24.0)
+    let (light, base, shade, edge) = if caption.codex { (0xffffffffu32, 0xfff8f8f9u32, 0xffe4e4e6u32, 0xffdcdce0u32) }
+        else if caption.neovim { (0xff67c5eeu32, 0xff069ed5u32, 0xff0088b9u32, 0xff79c7f0u32) }
+        else { (0xff4b4d52u32, 0xff27282eu32, 0xff202225u32, 0xff54565bu32) }
     for row in 0..h {
-        let dy = std.num.max(0.0, radius.to_f64()-std.num.min(row,h-1-row).to_f64()-0.5)
-        let inset = (radius.to_f64()-std.f64.sqrt(radius.to_f64()*radius.to_f64()-dy*dy)).to_u64()
-        fill_rect(mut c, x+inset, y+row, w-2*inset, 1, border)
-        if row >= edge && row+edge < h && w > 2*(inset+edge) {
-            fill_rect(mut c, x+inset+edge, y+row, w-2*(inset+edge), 1, base)
+        let t = row*255/h
+        let fill = if t < 110 { composite(light, base, (255-t*255/110).to_u32()) }
+            else if t < 144 { base } else { composite(shade, base, ((t-144)*255/111).to_u32()) }
+        let dy = std.num.max(0.0, r - std.num.min(row,h-1-row).to_f64() - 0.5)
+        for col in 0..w {
+            let dx = std.num.max(0.0, r - std.num.min(col,w-1-col).to_f64() - 0.5)
+            let d = r + 0.5 - std.f64.sqrt(dx*dx + dy*dy)
+            if d <= 0.0 { continue }
+            let at = (y+row)*c.width+x+col
+            let color = composite(fill, edge, (255.0*std.num.clamp(d-rim, 0.0, 1.0)).to_u32())
+            c.pixels[at] = composite(color, c.pixels[at], (255.0*std.num.min(1.0,d)).to_u32())
         }
     }
-    if codex {
-        draw_codex_mark(mut c.pixels.view_of_mut(), c.width, cx, cy, h*4/5, 0xff17161a)
+    if caption.codex {
+        draw_codex_mark(mut c.pixels.view_of_mut(), c.width, cx, cy, h*3/4, 0xff17161a)
+    } else if caption.neovim {
+        for i in 0..3u8 {
+            rail_stroke(mut c, cx-h/2, y, h, [6+i,16+i, 6+i,7-i, 16+i,19-i, 16+i,5+i], 0xfffafcff)
+        }
     } else {
-        rail_stroke(mut c, cx-h/2, y, h, [6,7, 11,12, 6,17], 0xff89ed9b)
-        rail_stroke(mut c, cx-h/2, y, h, [12,17, 19,17], 0xff89ed9b)
+        rail_stroke(mut c, cx-h/2, y, h, [6,7, 11,12, 6,17], 0xff80e88d)
+        rail_stroke(mut c, cx-h/2, y, h, [12,17, 18,17], 0xff80e88d)
     }
 }
 

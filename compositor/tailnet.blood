@@ -7,6 +7,7 @@ priv struct TailPeer { priv name: str, priv ip: str, priv state: str }
 priv struct TailStatus {
     priv detail: str = "Checking tailnet…", priv op: RadioOp = .Idle,
     priv peers: Vec<TailPeer> = [],
+    priv host: str = "", priv remote: str = "", priv port: str = "", priv expiry: str = "",
 }
 
 // The helper has a fixed invocation. Peer fields are display text only.
@@ -23,15 +24,23 @@ priv fn tail_status(raw: str) -> TailStatus {
     }
     let result = TailStatus { op: .TailStop }
     let lines = raw.trim().split("\n")
-    if lines.len() > 4097 { return unavailable }
+    if lines.len() > 4098 { return unavailable }
     let online = 0u64
     let own = ""
     for i in 0..lines.len() {
         let parts = lines[i].split("\t")
+        if i > 0 && i+1 == lines.len() && parts.len() == 4 && parts[0] == "remote" {
+            if parts[2] != "443" && parts[2] != "8443" { return unavailable }
+            result.remote = parts[1].clone()
+            result.port = parts[2].clone()
+            result.expiry = radio_label(parts[3])
+            continue
+        }
         if parts.len() != 3 || (try std.sys.IpAddr.parse(parts[1])).is_err() { return unavailable }
         if i == 0 {
             if parts[0] != "local" { return unavailable }
             own = parts[1].clone()
+            result.host = parts[2].clone()
             continue
         }
         let state = match parts[0] {
@@ -53,6 +62,26 @@ priv fn tail_items(status: TailStatus) -> Vec<LaunchItem> {
     if status.op == .Idle { return [LaunchItem { action: .Radio(.Idle), name: "Check again" }] }
     let items: Vec<LaunchItem> = [LaunchItem { action: .Radio(status.op),
         name: if status.op == .TailStart { "Connect tailnet" } else { "Disconnect tailnet" } }]
+    if !status.remote.is_empty() {
+        let host = status.host
+        let state = match status.remote {
+            "ready" => "HTTPS", "warning" => "Check renewal", "pending" => "Requesting certificate…",
+            "http" => "HTTP over WireGuard", "renamed" => "Name changed", "failed" => "Check HTTPS",
+            "off" => "Off", _ => "Unavailable",
+        }
+        items.push(LaunchItem { action: .Info, name: "Remote Access", detail: state })
+        if status.remote == "ready" || status.remote == "warning" {
+            let url = if status.port == "443" { "https://$host" } else { "https://$host:8443" }
+            items.push(LaunchItem { action: .Info, name: url })
+            items.push(LaunchItem { action: .Info, name: "Certificate expires", detail: status.expiry.clone() })
+        }
+        if status.remote != "ready" && status.remote != "pending" {
+            items.push(LaunchItem { action: .Radio(.RemoteOn), name: "Enable Rex HTTPS", terms: host.clone() })
+        }
+        if status.remote != "off" {
+            items.push(LaunchItem { action: .Radio(.RemoteOff), name: "Turn off Remote Access" })
+        }
+    }
     for state in ["Online", "Unknown", "Offline"] {
         for peer in status.peers {
             if peer.state == state {

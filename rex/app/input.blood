@@ -94,7 +94,7 @@ priv fn handle_paste(mut w: Workspace, text: str) {
         set_query(mut w, query)
         return
     }
-    if sidebar_focused(w) || w.active >= w.views.len() { return }
+    if directory_only(w) || sidebar_focused(w) || w.active >= w.views.len() { return }
     if w.rex {
         if !text.is_empty() { paste_terminal(mut w, text) }
         return
@@ -174,7 +174,7 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
             else if w.sidebar.host.is_empty() {
                 let id = w.session_id.clone()
                 let name = w.session_label.clone()
-                start_rename(mut w, id, name)
+                rename_palette(mut w, id, name)
             }
         }
         return
@@ -185,6 +185,11 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
             let keep_open = w.sidebar.open
             new_sidebar_session(mut w, keep_open)
         }
+        return
+    }
+    if directory_only(w) {
+        if searching(w) { search_key(mut w, code, mods, kind, shifted) }
+        else if sidebar_focused(w) { sidebar_key(mut w, code, mods, kind) }
         return
     }
     if action_key(mut w, code, mods, kind, shifted, origin) { return }

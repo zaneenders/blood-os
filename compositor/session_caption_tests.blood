@@ -51,6 +51,15 @@ test "Rex uses the program title and keeps the session label through title and f
                 assert frame.pixels[w.width*(w.height-1)] == 0xff14101f
                 assert frame.pixels[frame.pixels.len()-1] == 0xff14101f
                 let id = w.client.session()
+                let minus = window_button(bar_controls(w), .Minimize)
+                click_at(mut w, minus.x+minus.w/2, minus.y+minus.h/2)
+                let .Some(card) = rex_thumbnail(w) else { assert false; return }
+                compose(mut frame, wall, w)
+                let preview = (card.y+w.cell_height/2)*w.width+card.x+w.cell_width
+                assert !w.client.frame_pixels().is_empty()
+                assert frame.pixels[preview] == w.client.frame_pixels()[0]
+                click_at(mut w, card.x+card.w/2, card.y+card.h/2)
+                assert w.client.session() == id && !w.home && !w.minimized
                 handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
                 assert w.client.window_caption() == "editor"
                 handle_key(mut w, '/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)

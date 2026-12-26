@@ -30,22 +30,39 @@ test "left drag copies graphemes with both halves of wide characters and ordinar
     assert (w.views[0].tx.to_str() ?? "") == "A猫"
 }
 
-test "mouse reporting wins except for Shift selection and Ctrl-click links" {
+test "plain drag selects while Shift drag reaches the application and Ctrl-click copies links" {
     let w = action_workspace()
     w.views[0].term.feed_str("\x1b[?1049h\x1b[H\x1b[?1002h\x1b[?1006h\x1b]8;;https://example.test/\x07link\x1b]8;;\x07")
     select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
     select_at(mut w, terminal.MOUSE_DRAG, 3, 0)
     select_at(mut w, terminal.MOUSE_RELEASE, 3, 0)
-    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<0;1;1M\x1b[<32;4;1M\x1b[<0;4;1m"
-    w.views[0].tx.clear()
-    select_at(mut w, terminal.MOUSE_PRESS, 0, 0, terminal.MOD_SHIFT)
-    select_at(mut w, terminal.MOUSE_DRAG, 2, 0)
-    select_at(mut w, terminal.MOUSE_RELEASE, 3, 0)
     assert w.files.clipboard == "link" && w.views[0].tx.is_empty()
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0, terminal.MOD_SHIFT)
+    select_at(mut w, terminal.MOUSE_DRAG, 2, 0, terminal.MOD_SHIFT)
+    select_at(mut w, terminal.MOUSE_RELEASE, 3, 0, terminal.MOD_SHIFT)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<4;1;1M\x1b[<36;3;1M\x1b[<4;4;1m"
+    w.views[0].tx.clear()
     select_at(mut w, terminal.MOUSE_PRESS, 1, 0, terminal.MOD_CTRL)
     select_at(mut w, terminal.MOUSE_RELEASE, 1, 0)
     assert w.files.clipboard == "https://example.test/" && w.views[0].term.selection() is .None
     assert w.views[0].tx.is_empty()
+}
+
+test "Codex mouse tracking keeps clicks and wheel reports independent of drag selection" {
+    let w = action_workspace()
+    w.views[0].term.feed_str("\x1b[?1049h\x1b[H\x1b[?1003h\x1b[?1006hhello")
+    select_at(mut w, terminal.MOUSE_PRESS, 1, 0)
+    assert w.views[0].tx.is_empty()
+    select_at(mut w, terminal.MOUSE_RELEASE, 1, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<0;2;1M\x1b[<0;2;1m"
+    w.views[0].tx.clear()
+    select_at(mut w, terminal.MOUSE_PRESS, 0, 0)
+    select_at(mut w, terminal.MOUSE_DRAG, 4, 0)
+    select_at(mut w, terminal.MOUSE_SCROLL_UP, 4, 0)
+    select_at(mut w, terminal.MOUSE_RELEASE, 4, 0)
+    select_at(mut w, terminal.MOUSE_SCROLL_DOWN, 3, 0)
+    assert (w.views[0].tx.to_str() ?? "") == "\x1b[<64;5;1M\x1b[<65;4;1M"
+    assert w.files.clipboard == "hello" && w.views[0].term.viewport_offset() == 0
 }
 
 test "selection follows absolute scrollback rows while dragging and enforces bracketed paste" {

@@ -30,6 +30,17 @@ priv struct Slot {
 }
 
 pub extern service Fonts {
+    priv fn strike(face: u64, index: i32) -> i32 = "FT_Select_Size";
+    priv fn load_id(face: u64, id: u32, flags: i32) -> i32 = "FT_Load_Glyph";
+    priv fn hb_font(face: u64) -> u64 = "hb_ft_font_create_referenced";
+    priv fn hb_close(font: u64) = "hb_font_destroy";
+    priv fn buffer() -> u64 = "hb_buffer_create";
+    priv fn release(buf: u64) = "hb_buffer_destroy";
+    priv fn content(buf: u64, kind: u32) = "hb_buffer_set_content_type";
+    priv fn add_cp(buf: u64, cp: u32, cluster: u32) = "hb_buffer_add";
+    priv fn guess(buf: u64) = "hb_buffer_guess_segment_properties";
+    priv fn shape(font: u64, buf: u64, features: u64, count: u32) = "hb_shape";
+    priv fn infos(buf: u64, mut count: u32) -> u64 = "hb_buffer_get_glyph_infos";
     priv fn init(mut library: u64) -> i32 = "FT_Init_FreeType";
     priv fn size(face: u64, width: u32, height: u32) -> i32 = "FT_Set_Pixel_Sizes";
     priv fn load(face: u64, cp: u64, flags: i32) -> i32 = "FT_Load_Char";
@@ -57,17 +68,20 @@ priv struct Font {
     priv library: u64 = 0, priv face: u64 = 0, priv glyph: u64 = 0,
     priv cw: u32 = 0, priv ch: u32 = 0, priv baseline: i64 = 0,
     priv cache: Vec<Option<Glyph>> = [],
+    priv emoji: u64 = 0, priv shaper: u64 = 0,
+    priv colors: Vec<EmojiTile> = [],
 }
 
 priv fn close_font(mut f: Font) needs { Fonts } {
+    if f.shaper != 0 { Fonts.hb_close(f.shaper) }
+    if f.emoji != 0 { let _ = Fonts.close(f.emoji) }
     if f.face != 0 { let _ = Fonts.close(f.face) }
     if f.library != 0 { let _ = Fonts.finish(f.library) }
     f = Font {}
 }
 
-priv fn open_font(mut f: Font, size: u32) -> bool needs { Fonts, std.Unsafe } {
-    if Fonts.init(mut f.library) != 0 { return false }
-    let pattern = Fonts.parse(c"monospace")
+priv fn match_face(library: u64, name: std.ffi.CStr, mut face: u64) -> bool needs { Fonts } {
+    let pattern = Fonts.parse(name)
     if pattern == 0 { return false }
     defer Fonts.drop_pattern(pattern)
     let _ = Fonts.configure(0, pattern, 0)
@@ -79,8 +93,13 @@ priv fn open_font(mut f: Font, size: u32) -> bool needs { Fonts, std.Unsafe } {
     let index = 0i32
     let _ = Fonts.index(font, c"index", 0, mut index)
     let path = 0u64
-    if Fonts.file(font, c"file", 0, mut path) != 0 || path == 0 ||
-        Fonts.open_path(f.library, path, index.to_i64(), mut f.face) != 0 ||
+    Fonts.file(font, c"file", 0, mut path) == 0 && path != 0 &&
+        Fonts.open_path(library, path, index.to_i64(), mut face) == 0
+}
+
+priv fn open_font(mut f: Font, size: u32) -> bool needs { Fonts, std.Unsafe } {
+    if Fonts.init(mut f.library) != 0 { return false }
+    if !match_face(f.library, c"monospace", mut f.face) ||
         Fonts.size(f.face, 0, size) != 0 || Fonts.load(f.face, 77, 0) != 0 { return false }
     let face = std.ffi.Ptr.from_raw<Face>(f.face).read()
     if face.glyph == 0 || face.size == 0 { return false }
@@ -94,6 +113,8 @@ priv fn open_font(mut f: Font, size: u32) -> bool needs { Fonts, std.Unsafe } {
     f.cw = width.to_u32()
     f.ch = height.to_u32()
     f.cache = Vec.filled<Option<Glyph>>(4 * PRINTABLE_ASCII, .None)
+    if match_face(f.library, c"Noto Color Emoji:color=true", mut f.emoji) &&
+        Fonts.strike(f.emoji, 0) == 0 { f.shaper = Fonts.hb_font(f.emoji) }
     true
 }
 

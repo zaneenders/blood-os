@@ -31,6 +31,8 @@ priv fn radio_args(op: RadioOp, id: str, ask: bool, private_rex: bool = false) -
     }
     if (op == .Join || op == .Pair || op == .Connect || op == .Disconnect) && !radio_address(id) { return [] }
     match op {
+        .RemoteOn => ["blood-tailnet", "remote", "enable", id.clone(), "--accept-terms"],
+        .RemoteOff => ["blood-tailnet", "remote", "disable"],
         .TailStatus => ["blood-tailnet", "status"],
         .TailStart | .TailStop => ["systemctl", "--no-ask-password", "--no-block", if op == .TailStart { "start" } else { "stop" }, "blood-tailnet.service"],
         .WifiStatus => ["nmcli", "-c", "no", "-t", "-e", "yes", "-f", "WIFI-HW,WIFI,CONNECTIVITY", "general", "status"],
@@ -71,19 +73,24 @@ priv fn start_radio(mut jobs: Vec<RadioJob>, move req: RadioRequest, now: u64, t
     let ask = op == .Join && !password.is_empty()
     if ask && (password.len() > 128 || password.contains("\n") || password.contains("\r") ||
         password.contains("\x00")) { return false }
-    let tail = tools == "/usr/bin" && (op == .TailStatus || op == .TailStart || op == .TailStop)
+    let tail = tools == "/usr/bin" && radio_control(op) == .Tailnet
     let home = if tail { std.sys.Env.var("HOME") ?? "" } else { "" }
     let runtime = if tail { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "" } else { "" }
     let private_rex = home.starts_with("/") && runtime.starts_with("/") &&
         (std.sys.Fs.exists("$home/.config/systemd/user/blood-rex.service") ?? false)
-    let argv = radio_args(op, req.id, ask, private_rex)
+    let host = private_rex && runtime.starts_with("/run/user/") &&
+        (std.sys.Fs.exists("/etc/blood-rex-host-${runtime[10..runtime.len()]}") ?? false)
+    let remote = op == .RemoteOn || op == .RemoteOff
+    if remote && !host { return false }
+    let argv: Vec<str> = if host && op == .TailStatus { ["blood-tailnet", "desktop-status"] }
+        else { radio_args(op, req.id, ask, private_rex && !host) }
     if argv.is_empty() { return false }
-    let dir = if private_rex && op == .TailStatus { "$home/.local/lib/blood-rex" }
+    let dir = if private_rex && (op == .TailStatus || remote) { "$home/.local/lib/blood-rex" }
         else if op == .TailStatus && tail { "/usr/local/bin" } else { tools.clone() }
     let cmd = std.sys.command("$dir/${argv[0]}")
     cmd.args = argv.slice(1, argv.len())
     cmd.env = .Some(["LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "TERM=dumb", "NO_COLOR=1"])
-    if private_rex { cmd.env = .Some(["LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=$runtime"]) }
+    if private_rex { cmd.env = .Some(["LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=$runtime", "HOME=$home"]) }
     let options = std.sys.SpawnOptions {
         stdin: if ask || op == .Pair { .Pipe } else { .Null },
         stdout: if radio_output(op) { .Capture } else { .Null },
@@ -201,7 +208,7 @@ priv fn radio_notice(op: RadioOp, pending: bool, success: bool) -> str {
     if success { return if op == .Pair { "Device paired" } else { "" } }
     match op {
         .Join => "Join failed. Check the password.",
-        .TailStart | .TailStop => "Check service and user permissions",
+        .TailStart | .TailStop | .RemoteOn | .RemoteOff => "Check service and user permissions",
         .Pair => "Pairing failed or cancelled",
         .Connect => "Could not connect to device",
         .Disconnect => "Could not disconnect device",
@@ -218,7 +225,10 @@ priv fn update_radio(mut w: Workspace, op: RadioOp, raw: str, success: bool, now
         w.status.radios.tail = move next
     } else if op == .BlueStatus {
         let next = if success { blue_status(raw) } else { Bluetooth {} }
-        if w.status.radios.blue == next { return }
+        if w.status.radios.blue == next {
+            if w.launcher.control != .Bluetooth { w.status.radios.blue_due = now + 60_000_000_000 }
+            return
+        }
         w.status.radios.blue = move next
     } else if op == .WifiStatus {
         let next = if success { wifi_status(raw) } else { Wifi {} }
@@ -226,7 +236,10 @@ priv fn update_radio(mut w: Workspace, op: RadioOp, raw: str, success: bool, now
         if next.powered { next.networks = std.mem.take(mut w.status.radios.wifi.networks) }
         let previous = std.mem.replace(mut w.status.radios.wifi, move next)
         if previous.powered == w.status.radios.wifi.powered && previous.blocked == w.status.radios.wifi.blocked &&
-            previous.known == w.status.radios.wifi.known && previous.connectivity == w.status.radios.wifi.connectivity { return }
+            previous.known == w.status.radios.wifi.known && previous.connectivity == w.status.radios.wifi.connectivity {
+            if w.launcher.control != .Wifi { w.status.radios.wifi_due = now + 60_000_000_000 }
+            return
+        }
     } else if op == .WifiList {
         let next = if success { wifi_networks(raw) } else { [] }
         if w.status.radios.wifi.networks == next { return }

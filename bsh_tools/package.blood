@@ -1,0 +1,6 @@
+Package {
+    name: "bsh_tools"
+    src: "."
+    caps: []
+    deps: [Dep { name: "fuzzy" }]
+}

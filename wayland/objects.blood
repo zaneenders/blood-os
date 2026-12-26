@@ -5,7 +5,7 @@ priv enum Kind {
     Display, Registry, Callback, Compositor, Surface, Region, Shm, Pool, Buffer,
     Output, Seat, Pointer, Keyboard, Touch, Shell, Positioner, Xdg, Top, Popup,
     Subcompositor, Subsurface, Cursor, Fixes, Manager, Device, Source, Offer, DragIcon,
-    Viewporter, Viewport, SinglePixel,
+    Viewporter, Viewport, SinglePixel, DecorationManager, Decoration, ScaleManager, FractionalScale,
 }
 
 @derive(Copy)
@@ -32,6 +32,7 @@ priv struct Object {
 }
 
 priv struct Surface {
+    priv revision: u64 = 0, priv last_damage: Option<Bounds> = .None,
     priv app_id: str = "",
     priv id: u32, priv xdg: u32 = 0, priv role: u32 = 0,
     priv kind: Kind = .Surface, priv parent: u32 = 0,
@@ -45,6 +46,7 @@ priv struct Surface {
     priv x: i64 = 0, priv y: i64 = 0,
     priv geometry: Option<Rect> = .None, priv pending_geometry: Option<Rect> = .None,
     priv viewport: u32 = 0, priv view: Viewport = Viewport {}, priv pending_view: Viewport = Viewport {},
+    priv fractional_scale: u32 = 0,
     priv transform: u32 = 0, priv pending_transform: u32 = 0,
     priv input: Region = Region {}, priv pending_input: Option<Region> = .None,
     priv dx: i64 = 0, priv dy: i64 = 0,
@@ -60,7 +62,11 @@ priv struct Surface {
     priv front: Buffer = Buffer {},
     priv pixels: Vec<u32> = [],
     priv order: u64 = 0,
+    priv tile: i32 = 0, priv split: u32 = 0,
     priv fullscreen: bool = false, priv maximized: bool = true,
+    priv minimized: bool = false,
+    priv decoration: u32 = 0, priv server_frame: bool = true,
+    priv frame_modes: Vec<bool> = [], priv pending_frame: bool = false, priv decorated: bool = false,
 }
 
 priv struct Peer {
@@ -178,7 +184,7 @@ priv fn remove_object(mut c: Peer, id: u32) needs { std.os.Libc } fails { Invali
         if c.drag.target == id { end_drag(mut c, true) }
         for s in mut c.surfaces { if s.parent == id { s.parent = 0; s.pixels = []; s.front = Buffer {}; s.order = 0 } }
         // A stale role must never refer to a newly allocated surface with the same ID.
-        for child in [gone.xdg, gone.role, gone.viewport] {
+        for child in [gone.xdg, gone.role, gone.viewport, gone.fractional_scale] {
             if child != 0 && c.objects.lookup(child) is .Some(old) {
                 let inert = old
                 inert.surface = 0
@@ -186,6 +192,15 @@ priv fn remove_object(mut c: Peer, id: u32) needs { std.os.Libc } fails { Invali
             }
         }
         c.dirty = true
+    } else if obj.kind == .Decoration {
+        let i = index_of(c, obj.surface)?
+        c.surfaces[i].decoration = 0
+        c.surfaces[i].pending_frame = false
+    } else if obj.kind == .FractionalScale {
+        if obj.surface != 0 {
+            let i = index_of(c, obj.surface)?
+            c.surfaces[i].fractional_scale = 0
+        }
     } else if obj.kind == .Viewport {
         if obj.surface != 0 {
             let i = index_of(c, obj.surface)?
@@ -219,7 +234,11 @@ priv fn remove_object(mut c: Peer, id: u32) needs { std.os.Libc } fails { Invali
                 c.surfaces[i].x = 0
                 c.surfaces[i].y = 0
             }
-            if obj.kind == .Top { unmap_toplevel(mut c, i) }
+            if obj.kind == .Top {
+                let decoration = c.surfaces[i].decoration
+                if decoration != 0 { fail protocol_error(decoration, 2, "decoration outlived toplevel") }
+                unmap_toplevel(mut c, i)
+            }
             forget_updates(mut c, obj.surface)
             c.surfaces[i].parent = 0
             c.surfaces[i].role = 0
@@ -246,11 +265,13 @@ priv fn close_peer(move c: Peer) needs { std.os.Libc } {
     close_stream(move c.io)
 }
 
-priv fn globals() -> [(str, Kind, u32); 10] {
+priv fn globals() -> [(str, Kind, u32); 12] {
     [("wl_compositor", .Compositor, 7), ("wl_shm", .Shm, 3), ("wl_output", .Output, 4),
      ("wl_seat", .Seat, 11), ("xdg_wm_base", .Shell, 7), ("wl_subcompositor", .Subcompositor, 1),
      ("wl_fixes", .Fixes, 2), ("wl_data_device_manager", .Manager, 4),
-     ("wp_viewporter", .Viewporter, 1), ("wp_single_pixel_buffer_manager_v1", .SinglePixel, 1)]
+     ("wp_viewporter", .Viewporter, 1), ("wp_single_pixel_buffer_manager_v1", .SinglePixel, 1),
+     ("zxdg_decoration_manager_v1", .DecorationManager, 1),
+     ("wp_fractional_scale_manager_v1", .ScaleManager, 1)]
 }
 
 priv fn display_request(mut c: Peer, op: u32, data: [u8]) fails { Invalid } {

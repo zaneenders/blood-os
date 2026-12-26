@@ -178,6 +178,11 @@ priv fn bar_tab(w: Workspace, slot: u64) -> Option<(bool, bool)> {
     }
     if slot > w.layout.windows.len() && lookup(w, slot) is .None { return .None }
     if selected_slot(w) == slot { return .Some((true, false)) }
+    if slot <= w.layout.windows.len() {
+        let id = w.layout.windows[slot-1].id
+        if w.sidebar.marked.contains(id) { return .Some((false, true)) }
+        if w.sidebar.muted.contains(id) { return .Some((false, false)) }
+    }
     let unread = for p in w.views { if p.slot == slot && p.unread { break true } } else { false }
     .Some((false, unread))
 }

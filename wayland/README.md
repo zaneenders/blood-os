@@ -10,13 +10,15 @@ From a new local Rex or standalone shell on the desktop, run the application by 
 ladybird https://example.org
 ```
 
+New local shells receive `BLOOD_OS_BROWSER_SCALE` with the desktop's Ladybird scale. It is `1.75` on displays at least 2240×1400 and empty on smaller displays. For Chromium, a launcher can pass `--force-device-scale-factor="$BLOOD_OS_BROWSER_SCALE"` when the variable is nonempty. Close the existing Chromium process before changing scale. After updating the compositor, start a new desktop session and open a fresh shell.
+
 **Ctrl+L** focuses the address bar and **Ctrl+Q** closes Ladybird. This command uses the browser's normal profile. For an isolated window, run `ladybird --temporary-profile https://example.org`. If a graphics driver cannot present Vulkan frames, Ladybird can fall back to Qt. Use `--force-cpu-painting` if needed.
 
 Blood OS runs [Blood Rex](../rex/app/embedded.blood) in the desktop process. Its [Wayland client](local_window.blood) uses a private socket pair to create an xdg toplevel and commit shared-memory frames. Rex keeps a separate connection to its session server. The desktop handles its keyboard, pointer and window decorations. New local terminals inherit the space's absolute `WAYLAND_DISPLAY` path and `XDG_SESSION_TYPE=wayland`. Graphical clients launched there connect directly to that display. Remote sessions use the remote environment.
 
 Use **Command+Space → Ladybird** or click **Ladybird** on an empty desktop to open the graphical browser independently of the shell environment. A reattached shell might have no display address or still point to the space where it started. In that case the installed `ladybird` command can open in terminal mode or fail to connect. Launch from the desktop or use a new local terminal.
 
-Desktop launches use a saved Ladybird profile per space (`blood-os-1` through `blood-os-9`). This lets each space open its own browser process on its own display. Settings, browsing history and site data persist when you reopen that space. The plain shell command still uses Ladybird’s default profile. The offline preview always uses a temporary profile.
+By default, all spaces use the same Ladybird desktop profile (`blood-os`) and Chromium’s usual profile. The first launch opens on the current display. Subsequent launches switch to the space running that browser. To open it elsewhere, quit the browser and launch it in the desired space. Blood OS [selects an existing profile automatically on upgrade](../GUIDE.md#browser-profiles-after-an-upgrade). The plain shell command still uses Ladybird’s default profile. The offline preview always uses a temporary profile.
 
 These options apply when starting `blood-os` and affect Ladybird launched by the desktop.
 
@@ -51,13 +53,20 @@ Native modes need seat access on a foreground VT. Nested mode can run alongside 
 | --- | --- |
 | **Super+B** | Launch Ladybird if no app window is mapped, otherwise switch between Rex and the app |
 | **Super+Tab** | Cycle windows in this space, including Rex |
+| **Super+M** | Minimize the focused window. Cycle back to restore it |
+| **Super+Enter** | Toggle between maximized and the app's preferred size |
+| **Ctrl+Super+F** | Toggle full screen within the desktop work area |
+| **Super+W** or **Alt+F4** | Close the front window |
+| **Super+Q** | Request closure of every mapped top-level window on the focused client connection. Rex detaches from its session |
 | **Super+Space** | Open the searchable launcher |
 | **Super+1–9** | Switch desktop spaces |
 | **Super+Shift+Space** | Return from the app or switch between Rex and the desktop |
 | **Ctrl+Alt+Esc** | Exit the desktop |
 | **F12** | Exit nested mode |
 
-Nested mode also accepts **Alt+B** and **Alt+Tab** for switching when an app window is open. With no app open, **Alt+B** moves back a word in Blood Shell. The native console keeps **Alt+Fn** for VT switching. **Super+Shift+5** opens the existing capture toolbar.
+Nested mode also accepts **Alt+B** and **Alt+Tab** for switching when an app window is open. With no app open, **Alt+B** moves back a word in Blood Shell. The native console uses **Ctrl+Alt+Fn** for VT switching. **Super+Shift+5** opens the capture toolbar.
+
+Rex displays Blood OS window controls in its title bar. Wayland clients can negotiate [server-side decorations](https://wayland.app/protocols/xdg-decoration-unstable-v1) to use the same controls at the left of the desktop bar beside the Blood OS icon. The desktop keeps the client area unchanged. Clients that select client-side decorations or skip negotiation retain their own controls. The window shortcuts work in either mode.
 
 ## Protocol references
 
@@ -74,13 +83,15 @@ Ladybird uses Qt popups for link previews. The server allows Qt to reuse a surfa
 | `wl_output` | 4 | One work area below the desktop bar, scale 1, 60 Hz, name and description |
 | `wl_seat` | 11 | Pointer, button grabs, high-resolution wheel and touchpad scroll, cursor surfaces, keyboard focus, modifiers and repeat |
 | `xdg_wm_base` | 7 | Configure and remap, activation, size hints, constrained edges, window geometry, maximize, fullscreen, popup placement, grabs, dismissal and reposition |
+| `zxdg_decoration_manager_v1` | 1 | Client or desktop window controls, applied on commit after configure acknowledgment |
 | `wl_subcompositor` | 1 | Synchronized and desynchronized commits, parent-relative positions and stacking |
 | `wl_fixes` | 2 | Registry destruction and validation of removal acknowledgements for a fixed set of globals |
 | `wl_data_device_manager` | 4 | Clipboard offers between focused clients and pointer drags within the visible window tree |
 | `wp_viewporter` | 1 | Fractional source crops, destination sizing and nearest-neighbor scaling |
+| `wp_fractional_scale_manager_v1` | 1 | Per-surface preferred scale of 120/120 for native pixels, with client-side UI scaling |
 | `wp_single_pixel_buffer_manager_v1` | 1 | Premultiplied RGBA buffers for solid colors |
 
-Protocol coverage is partial. The shell shows one toplevel tree at a time. It can decline interactive moves, resizes and minimization. Fullscreen fills the work area under the bar. The native VT forwards key presses, repeats and releases with a US keymap. The nested terminal translates individual keys into taps. There is no IME, touch seat, primary selection, Xwayland, DMA-BUF, GPU presentation or multi-monitor layout. The server targets little-endian 64-bit Linux. The nested display encodes each changed frame as a PNG.
+Protocol coverage is partial. The shell shows one toplevel tree or two side-by-side tiles. Both visible tiles receive frame callbacks. Only the focused tile receives keyboard input. The shell can decline interactive moves, resizes and minimization. Fullscreen fills the work area under the bar. The native VT forwards key presses, repeats and releases with a US keymap. The nested terminal translates individual keys into taps. There is no IME, touch seat, primary selection, Xwayland, DMA-BUF, GPU presentation or multi-monitor layout. The server targets little-endian 64-bit Linux. The nested display encodes each changed frame as a PNG.
 
 Wayland clients can exchange selections directly. Blood OS also requests a bounded UTF-8 copy for the [desktop clipboard](../GUIDE.md#clipboard-and-neovim). Only the keyboard-focused client receives a text offer. Neither changing the selection nor focusing a new client generates a paste keystroke. **Super+C**, **Super+X** and **Super+V** send the corresponding Ctrl shortcuts to the focused Wayland app.
 

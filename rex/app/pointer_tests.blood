@@ -26,13 +26,13 @@ test "native pointer uses the same coordinates for motion, dragging, release and
     receive_bytes(mut w.views[0], b"\x1b[?1003h\x1b[?1006h", 1)
     pointer_motion(mut w, 8.0, 32.0, true, 0)
     pointer_motion(mut w, 1.0, 0.0, false, 0)
-    pointer_button(mut w, 0x110, true, 0)
-    pointer_motion(mut w, 16.0, 16.0, false, 0)
-    pointer_button(mut w, 0x110, false, 0)
+    pointer_button(mut w, 0x110, true, terminal.MOD_SHIFT)
+    pointer_motion(mut w, 16.0, 16.0, false, terminal.MOD_SHIFT)
+    pointer_button(mut w, 0x110, false, terminal.MOD_SHIFT)
     pointer_report(mut w, .Wheel(-60.0), 0)
     pointer_report(mut w, .Wheel(-60.0), 0)
     assert (w.views[0].tx.to_str() ?? "") ==
-        "\x1b[<35;2;3M\x1b[<0;2;3M\x1b[<32;4;4M\x1b[<0;4;4m\x1b[<64;4;4M"
+        "\x1b[<35;2;3M\x1b[<4;2;3M\x1b[<36;4;4M\x1b[<4;4;4m\x1b[<64;4;4M"
     w.views[0].tx.clear()
     pointer_button(mut w, 0x111, true, terminal.MOD_CTRL)
     pointer_report(mut w, .Reset, 0)

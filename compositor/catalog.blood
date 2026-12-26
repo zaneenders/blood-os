@@ -1,0 +1,261 @@
+namespace desktop
+
+@derive(std.Json)
+priv struct DesktopApp {
+    priv name: str = "", priv icon: str = "", priv terms: str = "", priv cwd: str = "",
+    priv argv: Vec<str> = [], priv terminal_app: bool = false,
+}
+
+priv struct Catalog {
+    priv next_index: u64 = 0, priv socket: str = "",
+    priv apps: Vec<DesktopApp> = [], priv files: Vec<str> = [],
+    priv windows: Vec<LaunchItem> = [],
+    priv sessions: Vec<blood_rex.Session> = [],
+    priv refresh: bool = false, priv home: str = "",
+}
+
+// Exec is an argument vector. Never interpret it as shell source.
+priv fn desktop_args(line: str, app: DesktopApp, path: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    let word = ""
+    let quote = false
+    let escape = false
+    let started = false
+    for cp in line.chars() {
+        if escape { std.text.push_char(mut word, cp); escape = false }
+        else if cp == '\\' { escape = true }
+        else if cp == '"' { quote = !quote }
+        else if !quote && (cp == ' ' || cp == 9) {
+            if started { words.push(std.mem.take(mut word)); started = false }
+            continue
+        } else { std.text.push_char(mut word, cp) }
+        started = true
+    }
+    if quote || escape { return [] }
+    if started { words.push(move word) }
+    let args = Vec.new<str>()
+    for token in words {
+        if token == "%i" {
+            if !app.icon.is_empty() { args.push("--icon"); args.push(app.icon.clone()) }
+            continue
+        }
+        if token == "%c" { args.push(app.name.clone()); continue }
+        if token == "%k" { args.push(path.clone()); continue }
+        if token == "%u" || token == "%U" || token == "%f" || token == "%F" { continue }
+        if token.replace("%%", "").contains("%") { return [] }
+        args.push(token.replace("%%", "%"))
+    }
+    move args
+}
+
+priv fn desktop_entry(text: str, path: str) -> Option<DesktopApp> needs { std.sys.Env, std.sys.Fs } {
+    let app = DesktopApp {}
+    let section = false
+    let graphical = false
+    let exec = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            if section { break }
+            section = line == "[Desktop Entry]"
+            continue
+        }
+        if !section { continue }
+        if line == "Hidden=true" || line == "NoDisplay=true" { return .None }
+        if line == "Terminal=true" { app.terminal_app = true }
+        if line.starts_with("OnlyShowIn=") && !line[11..line.len()].clone().split(";").contains("Blood") { return .None }
+        if line.starts_with("NotShowIn=") && line[10..line.len()].clone().split(";").contains("Blood") { return .None }
+        if line == "Type=Application" { graphical = true }
+        if line.starts_with("Name=") { app.name = line[5..line.len()].trim() }
+        if line.starts_with("Icon=") { app.icon = line[5..line.len()].trim() }
+        if line.starts_with("Path=/") { app.cwd = line[5..line.len()].trim() }
+        if line.starts_with("Exec=") { exec = line[5..line.len()].trim() }
+        if line.starts_with("TryExec=") && std.sys.which(line[8..line.len()].trim(), .BinaryOnly).is_none() { return .None }
+        if line.starts_with("Keywords=") || line.starts_with("GenericName=") { app.terms.push(" $line") }
+    }
+    if !graphical || app.name.is_empty() || terminal.has_term_hazard(app.name) { return .None }
+    app.argv = desktop_args(exec, app, path)
+    if app.argv.is_empty() || std.sys.which(app.argv[0], .BinaryOnly).is_none() { return .None }
+    .Some(move app)
+}
+
+priv fn discover_apps(dirs: Vec<str>) -> Vec<DesktopApp> needs { std.sys.Fs, std.sys.Env } {
+    let apps = Vec.new<DesktopApp>()
+    let seen = Map.new<str, bool>()
+    for dir in dirs {
+        if !dir.starts_with("/") { continue }
+        let entries = std.sys.Fs.list("$dir/applications") ?? continue
+        let names = Vec.new<str>()
+        for entry in entries { if entry.name.ends_with(".desktop") { names.push(entry.name.clone()) } }
+        names.sort()
+        for id in names {
+            if seen.get_cloned(id).is_some() { continue }
+            seen.insert(id.clone(), true)
+            let path = "$dir/applications/$id"
+            let bytes = std.sys.Fs.read_regular_bounded(path, 262144) ?? continue
+            let body = bytes.to_str() ?? continue
+            let .Some(app) = desktop_entry(body, path) else { continue }
+            let name = std.text.lower(app.name)
+            if name != "ladybird" && name != "chromium" && name != "rex" { apps.push(move app) }
+        }
+    }
+    move apps
+}
+
+priv fn app_dirs(home: str) -> Vec<str> needs { std.sys.Env } {
+    let local = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let dirs: Vec<str> = [if local.starts_with("/") { local.clone() } else { "$home/.local/share" }]
+    let system = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    if system.is_empty() { system = "/usr/local/share:/usr/share" }
+    for root in system.split(":") { if root.starts_with("/") { dirs.push(root.clone()) } }
+    move dirs
+}
+
+// Index a bounded set of visible files, never file contents or hidden trees.
+priv fn home_files(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let files = Vec.new<str>()
+    if !home.starts_with("/") { return files }
+    let dirs: Vec<str> = [home.clone()]
+    for folder in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"] { dirs.push("$home/$folder") }
+    let index = 0u64
+    while index < dirs.len() && files.len() < 4096 {
+        let dir = dirs[index].clone()
+        index += 1
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries {
+            if entry.name.starts_with(".") || terminal.has_term_hazard(entry.name) { continue }
+            let path = "$dir/${entry.name}"
+            if entry.kind == .Dir && index > 1 && dirs.len() < 48 { dirs.push(move path) }
+            else if entry.kind == .File { files.push(move path) }
+            if files.len() >= 4096 { break }
+        }
+    }
+    files.sort()
+    move files
+}
+
+priv fn window_results(mut items: Vec<LaunchItem>, h: WayHost, space: u64, caption: str, active: bool) {
+    let detail = if active { "Window" } else { "Space $space" }
+    if h.servers.is_empty() {
+        if !caption.is_empty() {
+            items.push(LaunchItem { action: .Focus(space, 0, true), name: caption.clone(), detail: detail.clone(), terms: "Rex window" })
+        }
+        return
+    }
+    for win in h.servers[0].windows() {
+        let name = if win.local { caption.clone() } else if win.title.is_empty() { win.app.clone() } else { win.title.clone() }
+        if !name.is_empty() {
+            items.push(LaunchItem { action: .Focus(space, win.order, win.local), name, detail: detail.clone(), terms: "window ${win.app}" })
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct SearchIndex {
+    priv apps: Vec<DesktopApp>, priv files: Vec<str>, priv sessions: Vec<blood_rex.Session>,
+}
+
+priv struct IndexJob {
+    priv child: std.sys.IoChild, priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv deadline: u64, priv socket: str,
+}
+
+priv fn close_indexes(move jobs: Vec<IndexJob>) needs { std.sys.Process } {
+    for job in move jobs {
+        let IndexJob { child, .. } = move job
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+// Run directory scans and the Rex handshake outside the input loop. Keep
+// filenames and session labels in a private pipe, never in a disk cache.
+priv fn write_index(socket: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let home = std.sys.Env.var("HOME") ?? ""
+    let sessions = Vec.new<blood_rex.Session>()
+    if !socket.is_empty() {
+        let t = blood_rex.Transport.new(socket, "")
+        defer blood_rex.Transport.close(move t)
+        sessions = t.sessions() ?? []
+    }
+    let index = SearchIndex { apps: discover_apps(app_dirs(home)), files: home_files(home), sessions: move sessions }
+    std.sys.Stdio.write_out(std.json.encode(index))?
+    0
+}
+
+priv fn index_done(mut job: IndexJob, now: u64) -> Option<bool> {
+    if now >= job.deadline { return .Some(false) }
+    for i in 0..32 {
+        let n = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => return .Some(false),
+        }
+        if job.output.len() > 8_388_608 { return .Some(false) }
+        if n == 0 {
+            let .Some(status) = job.child.try_wait() ?? { return .Some(false) } else { return .None }
+            return .Some(status is .Code { code: 0 })
+        }
+    }
+    .None
+}
+
+priv fn search_open(w: Workspace) -> bool {
+    w.launcher.open && !w.launcher.settings && !w.launcher.zones && w.launcher.control == .None
+}
+
+priv fn apply_index(mut w: Workspace, raw: str, now: u64) {
+    let index = std.json.decode<SearchIndex>(raw) ?? return
+    w.status.catalog.next_index = now + 10_000_000_000
+    w.status.catalog.apps = move index.apps
+    w.status.catalog.files = move index.files
+    w.status.catalog.sessions = move index.sessions
+    if search_open(w) {
+        let query = w.launcher.query.clone()
+        launch_search(mut w, query, false)
+    }
+}
+
+priv fn refresh_catalog(mut w: Workspace, mut t: blood_rex.Transport, h: WayHost, spaces: Vec<Space>,
+    mut jobs: Vec<IndexJob>, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !jobs.is_empty() && index_done(mut jobs[0], now) is .Some(ok) {
+        let job = jobs.pop_linear() ?? return
+        let IndexJob { child, output, socket, .. } = move job
+        if ok {
+            let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+            // Never replace an app index underneath a keyboard selection.
+            if socket == w.status.catalog.socket && (!search_open(w) || w.launcher.selected == 0) {
+                apply_index(mut w, output.to_str() ?? "", now)
+            }
+        } else { std.sys.IoChild.abort(move child) }
+    }
+    if !std.mem.replace(mut w.status.catalog.refresh, false) || !search_open(w) { return }
+    let windows = Vec.new<LaunchItem>()
+    window_results(mut windows, h, w.space, if t.active() { w.client.window_caption() } else { "" }, true)
+    for entry in spaces {
+        let other = entry.desktop
+        window_results(mut windows, entry.host, other.space, if entry.transport.active() { other.client.window_caption() } else { "" }, false)
+    }
+    w.status.catalog.windows = move windows
+    w.status.catalog.home = std.sys.Env.var("HOME") ?? ""
+    let socket = if w.rex && !t.starting() && !t.waiting_for_shared() { t.socket_path() } else { "" }
+    if socket != w.status.catalog.socket {
+        w.status.catalog.sessions.clear()
+        w.status.catalog.socket = socket.clone()
+        w.status.catalog.next_index = 0
+        close_indexes(std.mem.replace(mut jobs, Vec.new_linear<IndexJob>()))
+    }
+    if jobs.is_empty() && now >= w.status.catalog.next_index {
+        let cmd = std.sys.command("/proc/self/exe")
+        cmd.args = ["--launcher-index", socket.clone()]
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+        if (try std.sys.spawn_io(cmd, opts)) is .Ok(child) {
+            jobs.push_linear(IndexJob { child: move child, deadline: now+5_000_000_000, socket: move socket })
+        }
+    }
+    if search_open(w) {
+        let query = w.launcher.query.clone()
+        launch_search(mut w, query, false)
+    }
+}

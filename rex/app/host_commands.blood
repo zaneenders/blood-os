@@ -3,7 +3,7 @@
 namespace blood_rex
 
 @derive(Copy, Eq)
-priv enum HostOp { Idle, Pick, Add, Remove }
+priv enum HostOp { Idle, Pick, Add, Remove, Inspect, Edit }
 
 priv struct HostTask {
     priv op: HostOp = .Idle,
@@ -11,6 +11,8 @@ priv struct HostTask {
     priv endpoint: str = "",
     priv id: str = "",
     priv revision: str = "",
+    priv editing: bool = false,
+    priv connect: bool = false,
 }
 
 priv fn local_hosts(w: Workspace) -> bool {
@@ -26,6 +28,7 @@ priv fn add_host_command() -> RexCommand {
 priv fn host_commands(mut items: Vec<RexCommand>, w: Workspace) {
     if !local_hosts(w) { return }
     items.push(add_host_command())
+    if w.embedded { items.push(remote_host_command()) }
     items.push(RexCommand { kind: .File, id: "host.remove", title: "Remove Saved Host" })
 }
 
@@ -59,6 +62,22 @@ priv fn host_endpoint_ok(address: str) -> bool {
 }
 
 priv fn host_action(mut w: Workspace, item: RexCommand, arg: str, first: str) -> bool {
+    if item.id == "host.edit" {
+        let task = w.actions.menu.host.clone()
+        if first.is_empty() {
+            if !host_label_ok(arg) { w.actions.menu.error = "Enter a valid host label"; return true }
+            begin_menu(mut w, ActionMenu { kind: .Argument, title: "Edit Host", hint: "Primary endpoint",
+                target: active_block(w), host: task.clone(), items: [item.clone()], first_arg: arg.clone(),
+                query: task.endpoint.clone(), select_all: true })
+        } else if !host_endpoint_ok(arg) && arg != task.endpoint {
+            w.actions.menu.error = "Use a network URL without a password or token"
+        } else {
+            w.actions.menu.host.op = .Edit
+            w.actions.menu.host.label = first.clone()
+            w.actions.menu.host.endpoint = arg.clone()
+        }
+        return true
+    }
     if item.id != "host.add" && item.id != "host.remove" { return false }
     if !local_hosts(w) { close_menu(mut w); action_notice(mut w, "Return to the local session first"); return true }
     if item.id == "host.remove" {
@@ -117,11 +136,60 @@ priv fn apply_host_task(mut c: RexControl, mut w: Workspace, task: HostTask) -> 
         let host = "{\"label\":${quoted(task.label)},\"endpoints\":[${quoted(task.endpoint)}]}"
         let reply = rpc(mut c, "hosts.put", "{\"host\":$host}")?
         c.hosts_changed = true
-        if !text_field(field(reply, "host"), "id").starts_with("host:") { return "Could not verify saved host" }
+        let id = text_field(field(reply, "host"), "id")
+        if !id.starts_with("host:") { return "Could not verify saved host" }
+        if task.connect {
+            let entry = DirectoryEntry { kind: .Host, id, label: task.label.clone(), endpoints: [task.endpoint.clone()] }
+            browse_host_entry(mut w, entry, false)
+        }
         return "Saved ${task.label}"
     }
     let data = rpc(mut c, "hosts.list", "{}")?
     let menu = removable_hosts(data)
+    if task.op == .Inspect || task.op == .Edit {
+        let rows = field(data, "hosts")
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { continue }
+            if text_field(row, "id") != task.id || row.get_view("source") is .Some(_) || menu.host.revision.is_empty() { continue }
+            let addresses = field(row, "endpoints")
+            if task.op == .Inspect {
+                if task.label != text_field(row, "label") { break }
+                if !task.editing {
+                    for j in 0..menu.items.len() {
+                        if menu.items[j].id != task.id { continue }
+                        menu_filter(mut menu)
+                        menu.selected = j
+                        w.actions.menu = move menu
+                        confirm_host_removal(mut w)
+                        return ""
+                    }
+                    break
+                }
+                let .Some(first) = addresses.at_view(0) else { break }
+                let edit = HostTask { id: task.id.clone(), revision: menu.host.revision.clone(),
+                    endpoint: first.as_str() ?? "" }
+                let item = RexCommand { kind: .File, id: "host.edit", title: "Edit Host" }
+                begin_menu(mut w, ActionMenu { kind: .Argument, title: "Edit Host", hint: "Host label",
+                    host: edit, target: active_block(w), query: task.label.clone(), select_all: true, items: [item] })
+                return ""
+            }
+            if task.revision != menu.host.revision || !host_label_ok(task.label) { break }
+            let endpoints = Vec.new<str>()
+            endpoints.push(task.endpoint.clone())
+            for j in 1..addresses.len() {
+                if addresses.at_view(j) is .Some(value) { endpoints.push(value.as_str() ?? "") }
+            }
+            let extra = ""
+            for key in ["host_id", "icon", "added_from"] {
+                if row.get_view(key) is .Some(_) { extra.push(",\"${key}\":${quoted(text_field(row,key))}") }
+            }
+            let host = "{\"id\":${quoted(task.id)},\"label\":${quoted(task.label)},\"endpoints\":${std.json.encode(endpoints)}$extra}"
+            let _ = rpc(mut c, "hosts.put", "{\"host\":$host}")?
+            c.hosts_changed = true
+            return "Saved ${task.label}"
+        }
+        return "Host changed or managed by configuration"
+    }
     if task.op == .Pick {
         if menu.items.is_empty() { return "No removable saved hosts" }
         menu.target = active_block(w)
@@ -157,4 +225,66 @@ priv fn service_hosts(mut c: RexControl, mut w: Workspace) -> bool
     }
     if !notice.is_empty() { action_notice(mut w, notice) }
     true
+}
+
+priv fn host_menu(mut w: Workspace, index: u64, col: u64, row: u64) {
+    let e = w.sidebar.entries[index]
+    let menu = ActionMenu { kind: .Context, target: active_block(w),
+        context: ContextTarget { session: e.id.clone(), label: e.label.clone(), col, row } }
+    menu.items.push(RexCommand { id: "host.new", title: "New Session on Host", disabled: e.endpoints.is_empty() })
+    menu.items.push(RexCommand { id: "host.disconnect", title: "Disconnect", disabled: section_index(w.sidebar, e.id).is_none() })
+    menu.items.push(RexCommand { id: "host.edit", title: "Edit Host" })
+    menu.items.push(RexCommand { id: "host.remove", title: "Remove Host" })
+    begin_menu(mut w, move menu)
+}
+
+priv fn submit_host_menu(mut w: Workspace, target: ContextTarget, op: str) {
+    if target.operation == "connected" {
+        if !w.remote.host.is_empty() && target.session == w.remote.address {
+            if op == "host.disconnect" { w.remote.returning = true }
+            if op == "host.new" { new_sidebar_session(mut w, true) }
+        }
+        return
+    }
+    if !local_hosts(w) { return }
+    for i in 0..w.sidebar.entries.len() {
+        let e = w.sidebar.entries[i]
+        if !(e.kind is .Host) || e.id != target.session || e.label != target.label { continue }
+        if op == "host.new" { browse_host(mut w, i, true) }
+        else if op == "host.disconnect" {
+            toggle_host_section(mut w, i, true)
+        } else {
+            w.actions.menu.host = HostTask { op: .Inspect, editing: op == "host.edit",
+                id: target.session.clone(), label: target.label.clone() }
+            w.actions.menu.target = active_block(w)
+            w.actions.menu.window = selected_window(w)
+        }
+        return
+    }
+    action_notice(mut w, "Host list changed. Choose again")
+}
+
+priv fn connected_host_menu(mut w: Workspace, col: u64, row: u64) {
+    let menu = ActionMenu { kind: .Context, target: active_block(w),
+        context: ContextTarget { operation: "connected", session: w.remote.address.clone(), col, row } }
+    menu.items.push(RexCommand { id: "host.new", title: "New Session on Host" })
+    menu.items.push(RexCommand { id: "host.disconnect", title: "Disconnect" })
+    // Saved addresses belong to the local server, never the connected peer.
+    menu.items.push(RexCommand { id: "host.edit", title: "Edit Host", disabled: true })
+    menu.items.push(RexCommand { id: "host.remove", title: "Remove Host", disabled: true })
+    begin_menu(mut w, move menu)
+}
+
+priv fn remote_host_command() -> RexCommand {
+    RexCommand { kind: .File, id: "host.connect", title: "Add Remote Host", prompt: "ssh://user@host or https://host" }
+}
+
+priv fn connect_prompt(mut w: Workspace, address: str) {
+    if !local_hosts(w) || !host_endpoint_ok(address) {
+        w.actions.menu.error = "Use a network URL without a password or token"
+        return
+    }
+    let url = std.url.parse_view(address) ?? { return }
+    if !host_label_ok(url.host) { w.actions.menu.error = "Use Add Saved Host to specify a label"; return }
+    w.actions.menu.host = HostTask { op: .Add, label: url.host.to_owned(), endpoint: address.clone(), connect: true }
 }

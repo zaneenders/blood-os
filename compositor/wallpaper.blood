@@ -59,3 +59,36 @@ priv fn gpu_wallpaper(mut wall: Canvas, verbose: bool) -> bool
     if verbose { std.sys.Stdio.eprintln(renderer) }
     true
 }
+
+priv fn photo_wallpaper(mut wall: Canvas) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = desktop_config_directory()
+    if dir.is_empty() { return false }
+    let bytes = std.sys.Fs.read_regular_bounded("$dir/wallpaper.jpg", 32 * 1024 * 1024) ?? return false
+    let photo = image.jpeg_decode(bytes.view_of(), image.Caps {}, 8) ?? return false
+    cover_wallpaper(mut wall, photo)
+}
+
+/// Scale to cover, rounding up so the centered crop never exposes an edge.
+priv fn cover_wallpaper(mut wall: Canvas, photo: view image.Image) -> bool {
+    let w = photo.w.to_u64()
+    let h = photo.h.to_u64()
+    let width = std.num.max(wall.width, (wall.height * w + h - 1) / h)
+    let height = std.num.max(wall.height, (wall.width * h + w - 1) / w)
+    if width * height > image.DEFAULT_MAX_PIXELS { return false }
+    let scaled = image.resize(photo, width.to_u32(), height.to_u32()) ?? return false
+    let left = (width - wall.width) / 2
+    let top = (height - wall.height) / 2
+    for y in 0..wall.height {
+        let row = (top + y) * width + left
+        for x in 0..wall.width {
+            let i = (row + x) * 4
+            wall.pixels[y * wall.width + x] = 0xff000000 | (scaled.pixels[i].to_u32() << 16)
+                | (scaled.pixels[i+1].to_u32() << 8) | scaled.pixels[i+2].to_u32()
+        }
+    }
+    true
+}
+
+priv fn software_wallpaper(mut wall: Canvas) needs { std.sys.Env, std.sys.Fs } {
+    if !photo_wallpaper(mut wall) { wallpaper(mut wall) }
+}

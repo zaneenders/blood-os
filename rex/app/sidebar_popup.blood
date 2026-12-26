@@ -1,0 +1,241 @@
+namespace blood_rex
+
+priv fn sidebar_popup(menu: ActionMenu) -> bool {
+    if menu.kind != .Context || menu.items.is_empty() { return false }
+    let first = menu.items[0].id
+    first == "tab.rename" || first == "new" || first == "host.new"
+}
+
+priv fn popup_separator(id: str) -> bool {
+    id == "tab.up" || id == "tab.close" || id == "rename" || id == "up" || id == "close" ||
+        id == "host.edit" || id == "host.remove"
+}
+
+// Use the same pixel coordinates for drawing and hit testing, including
+// the gaps around separators. On tiny grids retain the text layout.
+priv fn popup_geometry(w: Workspace) -> Option<MenuGeometry> {
+    let menu = w.actions.menu
+    let u = w.cell_width
+    let h = w.cell_height
+    if !w.embedded || !sidebar_popup(menu) || u < 4 || h < 8 || w.cols < 24 { return .None }
+    let pitch = rail_pitch(sidebar_cols(w)*u, h)
+    let pad = pitch*5/32
+    let gap = pitch*11/32
+    let step = pitch*3/4
+    let n = menu.items.len()
+    let height = step*n+pad*2
+    for item in menu.items { if popup_separator(item.id) { height += gap } }
+    if height > w.rows*h { return .None }
+    let width = pitch*(if menu.items[0].id == "new" { 154u64 }
+        else if menu.items[0].id == "tab.rename" { 194u64 } else { 210u64 })/32
+    let margin = pitch/2
+    for item in menu.items {
+        let hint = if item.shortcut.is_empty() { 0u64 } else { pop_width(w.graphics.canvas, item.shortcut)+u }
+        width = std.num.max(width, 2*margin+pop_width(w.graphics.canvas, item.title)+hint)
+    }
+    width = std.num.min(w.cols*u, width)
+    let anchor = menu.context.col*u+menu.dx
+    let x = if anchor+width <= w.cols*u { anchor } else { std.num.max(width, anchor)-width }
+    let y = std.num.min(menu.context.row*h+menu.dy, w.rows*h-height)
+    .Some(MenuGeometry { x, y, width, height, step, first: 0, visible: n, pixels: true, pad, gap })
+}
+
+priv fn popup_top(menu: ActionMenu, box: MenuGeometry, i: u64) -> u64 {
+    let top = box.y+box.pad+i*box.step
+    for j in 0..(i+1) { if popup_separator(menu.items[j].id) { top += box.gap } }
+    top
+}
+
+priv fn popup_mouse(mut w: Workspace, box: MenuGeometry, x: u64, y: u64, click: bool) {
+    if x < box.x || x >= box.x+box.width || y < box.y || y >= box.y+box.height {
+        if click { cancel_menu(mut w) }
+        else if w.actions.menu.destination is .None { w.actions.menu.unlit = true; w.redraw = true }
+        return
+    }
+    w.redraw = true
+    for i in 0..box.visible {
+        let top = popup_top(w.actions.menu, box, i)
+        if y < top || y >= top+box.step { continue }
+        if w.actions.menu.items[i].disabled { break }
+        w.actions.menu.unlit = false
+        w.actions.menu.selected = i
+        if w.actions.menu.items[i].id == "tab.to" && destination_box(w, box) is .Some(_) {
+            if w.actions.menu.destination is .None { w.actions.menu.destination = .Some(0) }
+        } else {
+            w.actions.menu.destination = .None
+            if click { submit_menu(mut w, false) }
+        }
+        return
+    }
+    w.actions.menu.destination = .None
+    w.actions.menu.unlit = true
+}
+
+// The compositor supplies proportional masks for menu text. Unsupported
+// scalars still use the terminal's Unicode fallback.
+priv fn pop_advance(c: Canvas, cp: u32) -> u64 {
+    if c.menu_font.get_view(cp) is .Some(g) { g.advance } else { c.cw }
+}
+
+priv fn pop_width(c: Canvas, text: str) -> u64 {
+    let width = 0u64
+    for cp in text.chars() { width += pop_advance(c, cp) }
+    width
+}
+
+priv fn pop_label(mut c: Canvas, x: u64, mid: u64, room: u64, text: str, ink: u32) needs { Glyphs } {
+    let pen = x
+    let limit = x+room
+    let clip = pop_width(c, text) > room
+    let pad = if clip { pop_width(c, "…") } else { 0u64 }
+    for cp in text.chars() {
+        let glyph = c.menu_font.get_cloned(cp)
+        let advance = if glyph is .Some(g) { g.advance } else { c.cw }
+        if pen+advance+pad > limit { break }
+        if glyph is .Some(g) { put_letter(mut c.pixels.view_of_mut(), c.width, pen, mid, g, ink) }
+        else { draw_scalar(mut c, pen, mid-c.ch/2, cp, ink, 0) }
+        pen += advance
+    }
+    if clip && pad <= room { pop_label(mut c, pen, mid, pad, "…", ink) }
+}
+
+priv fn pop_fill(mut c: Canvas, x: u64, y: u64, width: u64, height: u64, r: u64, ink: u32, opacity: u32) {
+    if x+width > c.width || y+height > c.height { return }
+    let radius = std.num.min(r, std.num.min(width,height)/2)
+    for i in 0..height {
+        let offset = std.num.min(i, height-1-i)
+        let inset = 0u64
+        if offset < radius {
+            let d = (radius-offset).to_f64()-0.5
+            inset = radius-std.f64.sqrt((radius*radius).to_f64()-d*d).to_u64()
+        }
+        let at = (y+i)*c.width+x
+        for j in inset..(width-inset) { c.pixels[at+j] = composite(ink, c.pixels[at+j], opacity) }
+    }
+}
+
+priv fn draw_popup(mut c: Canvas, menu: ActionMenu, box: MenuGeometry) needs { Glyphs } {
+    let u = c.cw
+    let edge = std.num.max(1u64, u/8)
+    let r = box.step/2
+    let x = box.x
+    let y = box.y
+    if x+box.width > c.width || y+box.height > c.height { return }
+    if box.width > 2*r { popup_glass(mut c, box, r) }
+    pop_fill(mut c, x, y, box.width, box.height, r, 0xff8e8599, 60)
+    pop_fill(mut c, x+edge, y+edge, box.width-2*edge, box.height-2*edge, r-edge, 0xff211e29, 211)
+    let margin = box.step*2/3
+    for i in 0..box.visible {
+        let item = menu.items[i]
+        let top = popup_top(menu, box, i)
+        let mid = top+box.step/2
+        if box.gap > 0 && popup_separator(item.id) {
+            fill_rect(mut c, x+margin, top-box.gap/2, box.width-margin*2, edge, 0xff514b56)
+        }
+        let hot = !menu.unlit && menu.selected == i && !item.disabled
+        if hot {
+            pop_fill(mut c, x+box.pad, top, box.width-2*box.pad, box.step, c.ch/3, 0xfff88219, 255)
+        }
+        let ink = if item.disabled { 0xff67626fu32 } else if hot { 0xffffffffu32 } else { 0xffe1dfe5u32 }
+        let space = box.width-margin*2
+        let detail = pop_width(c, item.shortcut)
+        if detail != 0 && detail+6*u < space {
+            let dim = if item.disabled { 0xff77727du32 } else if hot { 0xffffe8d6u32 } else { 0xff98929fu32 }
+            pop_label(mut c, x+box.width-margin-detail, mid, detail, item.shortcut, dim)
+            space -= detail+u
+        }
+        pop_label(mut c, x+margin, mid, space, item.title, ink)
+    }
+}
+
+priv fn draw_rename(mut c: Canvas, menu: ActionMenu, box: MenuGeometry) needs { Glyphs } {
+    let u = c.cw
+    let h = c.ch
+    let x = box.x*u
+    let y = box.y*h
+    let width = box.width*u
+    let pad = h/4
+    let edge = std.num.max(1u64, u/8)
+    let radius = h*3/4
+    let field = y+h
+    let entry = x+4*u
+    let room = width-8*u
+    let clear = x+width-2*u
+    pop_fill(mut c, x, y, width, 4*h, radius, 0xff524e5b, 255)
+    pop_fill(mut c, x+edge, y+edge, width-2*edge, 4*h-2*edge, radius-edge, 0xff231f2c, 255)
+    pop_fill(mut c, x+pad, y+pad, width-2*pad, 2*(h-pad), h/2, 0xff393743, 255)
+    rail_icon(mut c, .Search, x+2*u, field, 0xffaba9b3)
+    let caret = entry
+    if menu.query.is_empty() {
+        pop_label(mut c, entry+u/2, field, room+u, menu.hint, 0xff9b99a6)
+    } else {
+        let start = menu.cursor
+        while start > 0 {
+            let previous = menu.query.floor_char_boundary(start-1)
+            let dx = pop_width(c, menu.query[previous..start])
+            if caret+dx+u > entry+room { break }
+            caret += dx
+            start = previous
+        }
+        if menu.select_all {
+            pop_fill(mut c, entry, field-h/2, room, h, edge, 0xff654766, 255)
+        }
+        pop_label(mut c, entry, field, room, menu.query[start..menu.query.len()], 0xfff1eff5)
+        let side = std.num.min(h, 2*u)
+        pill(mut c, clear-side/2, field-side/2, side, side, 0xff928f99)
+        rail_stroke(mut c, clear-side/2, field-side/2, side, [7,7,17,17], 0xffffffff)
+        rail_stroke(mut c, clear-side/2, field-side/2, side, [7,17,17,7], 0xffffffff)
+    }
+    if !menu.select_all { fill_rect(mut c, caret, field-h/2, 2*edge, h, 0xfffa72df) }
+    let action = menu_line(menu, box, 2)
+    let active = action.ink is .Selected
+    if active {
+        pop_fill(mut c, x+pad, y+2*h+pad, width-2*pad, 2*(h-pad), h/2, 0xffd14cae, 255)
+        pop_label(mut c, clear-u, y+3*h, 3*u, "↩", 0xff511443)
+    }
+    pop_label(mut c, x+2*u, y+3*h, width-6*u, action.text, if active { 0xff170d1a } else { RAIL_MUTED })
+}
+
+// Average small tiles of the underlying frame, then interpolate their
+// centers. Read the entire footprint before painting over any of it.
+priv fn popup_glass(mut c: Canvas, box: MenuGeometry, radius: u64) {
+    let tile = 12u64
+    let cols = (box.width+tile-1)/tile
+    let colors = Vec.new<u32>()
+    for row in 0..((box.height+tile-1)/tile) {
+        for col in 0..cols {
+            let red = 0u32
+            let green = 0u32
+            let blue = 0u32
+            let count = 0u32
+            for y in row*tile..std.num.min(box.height, (row+1)*tile) {
+                let base = (box.y+y)*c.width+box.x
+                for x in col*tile..std.num.min(box.width, (col+1)*tile) {
+                    let p = c.pixels[base+x]
+                    red += (p>>16)&255
+                    green += (p>>8)&255
+                    blue += p&255
+                    count += 1
+                }
+            }
+            colors.push(0xff000000u32 | ((red/count)<<16) | ((green/count)<<8) | (blue/count))
+        }
+    }
+    for y in 0..box.height {
+        let v = std.num.max(y, tile/2)-tile/2
+        let a = (v/tile)*cols
+        let b = std.num.min(a+cols, colors.len()-cols)
+        let fy = (v%tile*255/tile).to_u32()
+        let base = (box.y+y)*c.width+box.x
+        let inset = if y < radius || y+radius >= box.height { radius } else { 1u64 }
+        for x in inset..(box.width-inset) {
+            let u = std.num.max(x, tile/2)-tile/2
+            let i = u/tile
+            let j = std.num.min(i+1, cols-1)
+            let fx = (u%tile*255/tile).to_u32()
+            let top = composite(colors[a+j], colors[a+i], fx)
+            let bottom = composite(colors[b+j], colors[b+i], fx)
+            c.pixels[base+x] = composite(bottom, top, fy)
+        }
+    }
+}

@@ -1,5 +1,39 @@
 namespace wayland
 
+// Opt in to measuring scene composition alone, excluding socket and DRM I/O.
+test "panel sized single row updates match full scene painting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, Linux } {
+        if std.sys.Env.var("BLOOD_BENCH_SCENE") != .Some("1") { return }
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-bench")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Server.open("${tmp.path()}/display", 2560, 1600, false)?
+        defer Server.close(move s)
+        let data = Vec.filled<u32>(2560*1600, 0xff010203)
+        let stamp = (0u64,0u64)
+        let cached = Vec.new<u32>()
+        let full = Vec.new<u32>()
+        assert s.present_local("Rex", "blood.rex", 2560, 1600, data.view_of())
+        let _ = s.paint_cached(mut cached, mut stamp)
+        s.paint(mut full)
+        let incremental = 0u64
+        let reference = 0u64
+        for i in 0..20u64 {
+            let row = i*79
+            data[row*2560] = 0x00112233
+            assert s.present_local("Rex", "blood.rex", 2560, 1600, data.view_of(), .Some((row,row+1)))
+            let start = std.perf.now_ns()
+            assert s.paint_cached(mut cached, mut stamp) == .Some((row,row+1))
+            let middle = std.perf.now_ns()
+            s.paint(mut full)
+            let end = std.perf.now_ns()
+            incremental += middle-start
+            reference += end-middle
+            assert cached == full
+        }
+        std.sys.Stdio.eprintln("20 single-row updates at 2560x1600, full_ns=$reference incremental_ns=$incremental")
+    }
+}
+
 test "the Rex window sends only the changed band and skips identical frames" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
         let tmp = std.test.TempDir.new_in("/tmp", "wl-rows")?
@@ -12,10 +46,17 @@ test "the Rex window sends only the changed band and skips identical frames" {
         assert s.local_damage() == (0u64, 10u64)
         s.copy_local(mut out, true)
         assert out == data && s.peers[0].copied == 160
+        let stamp = (0u64,0u64)
+        let scene = Vec.new<u32>()
+        assert s.paint_cached(mut scene, mut stamp).is_none()
+        assert scene == data
+        assert s.paint_cached(mut scene, mut stamp) == .Some((0u64,0u64))
         for row in [0u64, 5, 9] {
             data[row*16+15] = 0xff112233
-            assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
+            assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of(), .Some((row, row+1)))
             assert s.local_damage() == (row, row+1)
+            assert s.paint_cached(mut scene, mut stamp) == .Some((row,row+1))
+            assert scene == data
             s.copy_local(mut out, true)
             assert out == data && s.peers[0].copied == 16
             assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
@@ -25,11 +66,24 @@ test "the Rex window sends only the changed band and skips identical frames" {
             s.copy_local(mut out, true)
             assert out == data
         }
+        // Two commits between paints must not lose the older damage.
+        data[1] = 0xff223344
+        assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
+        data[158] = 0xff111111
+        assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
+        assert s.paint_cached(mut scene, mut stamp).is_none()
+        assert scene == data
         data[0] = 0xff445566
         data[159] = 0xff778899
         assert s.present_local("Rex", "blood.rex", 16, 10, data.view_of())
         s.copy_local(mut out, true)
         assert out == data && s.peers[0].copied == 160
+        // A non-opaque surface returns to the general blending path.
+        s.peers[0].surfaces[0].front.opaque = false
+        s.peers[0].surfaces[0].pixels[1] = 0
+        assert s.paint_cached(mut scene, mut stamp).is_none()
+        s.paint(mut out)
+        assert scene == out && stamp == (0u64,0u64)
     }
 }
 

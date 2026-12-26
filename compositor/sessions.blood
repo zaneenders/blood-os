@@ -3,6 +3,7 @@ namespace desktop
 priv struct SessionRequest {
     priv name: str,
     priv mode: blood_rex.SessionMode,
+    priv argv: Vec<str> = [], priv cwd: str = "",
 }
 
 priv enum PendingInput {
@@ -12,7 +13,8 @@ priv enum PendingInput {
 
 priv struct Picker {
     priv open: bool = false,
-    priv start_new: bool = false,
+    priv waiting_shared: bool = false,
+    priv starting: bool = false,
     priv loaded: bool = false,
     priv items: Vec<blood_rex.Session> = [],
     priv matches: Vec<u64> = [],
@@ -38,7 +40,11 @@ priv fn picker_top(w: Workspace) -> u64 {
 priv fn picker_bounds(w: Workspace) -> Bounds {
     let width = w.client.sidebar_width() * w.cell_width
     let bar = 2 * w.cell_height
-    if w.home { return box(w.width - width, bar, width, w.height - bar) }
+    if w.home {
+        let wide = std.num.min(48*w.cell_width, w.width - 4*w.cell_width)
+        let height = std.num.min(20*w.cell_height, w.height - 2*bar)
+        return box((w.width-wide)/2, (w.height-height)/2, wide, height)
+    }
     let pad = if w.maximized { 0u64 } else { w.cell_width }
     box(w.frame.x + w.frame.w - pad - width, w.frame.y + bar + pad, width, w.client.rows() * w.cell_height)
 }
@@ -46,12 +52,12 @@ priv fn picker_bounds(w: Workspace) -> Bounds {
 priv fn new_button(w: Workspace) -> Bounds {
     let b = picker_bounds(w)
     let width = if b.w >= 30*w.cell_width { 10u64 } else { 7u64 }
-    box(b.x + b.w - (width + 7)*w.cell_width, b.y + w.cell_height/4, width*w.cell_width, 3*w.cell_height/2)
+    box(b.x + b.w - (width + 2)*w.cell_width, b.y + w.cell_height/4, width*w.cell_width, 3*w.cell_height/2)
 }
 
 priv fn hide_button(w: Workspace) -> Bounds {
     let b = picker_bounds(w)
-    box(b.x + b.w - 7*w.cell_width, b.y, 7*w.cell_width, 2*w.cell_height)
+    box(b.x, b.y, 4*w.cell_width, 2*w.cell_height)
 }
 
 priv fn over_bounds(w: Workspace, b: Bounds) -> bool {
@@ -63,6 +69,7 @@ priv fn over_bounds(w: Workspace, b: Bounds) -> bool {
 priv fn open_picker(mut w: Workspace) {
     reset_pointer(mut w)
     if !w.client.session().is_empty() {
+        w.minimized = false
         w.home = false
         w.client.resume_sidebar(true)
         w.redraw = true
@@ -73,6 +80,7 @@ priv fn open_picker(mut w: Workspace) {
 }
 
 priv fn close_picker(mut w: Workspace) {
+    if w.picker.starting { w.target = .None; w.waiting = WaitingInput {} }
     w.picker = Picker {}
     w.redraw = true
 }
@@ -94,10 +102,20 @@ priv fn match_sessions(mut p: Picker, keep: str, rows: u64) {
     reveal_session(mut p, rows)
 }
 
-priv fn refresh_picker(mut w: Workspace, t: blood_rex.Transport, now: u64)
-    needs { std.os.Libc, std.sys.Random, std.sys.Process }
+priv fn refresh_picker(mut w: Workspace, mut t: blood_rex.Transport, now: u64)
+    needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Fs }
 {
     w.picker.refresh_at = now + 3_000_000_000
+    w.picker.waiting_shared = t.waiting_for_shared()
+    if w.picker.waiting_shared {
+        w.picker.refresh_at = now + 500_000_000
+        w.picker.loaded = false
+        w.picker.items.clear()
+        w.picker.matches.clear()
+        w.picker.list_error = ""
+        w.redraw = true
+        return
+    }
     let items = try { t.sessions()? } catch {
         blood_rex.RexError { message, .. } => {
             w.picker.list_error = message.clone()
@@ -124,7 +142,7 @@ priv fn refresh_picker(mut w: Workspace, t: blood_rex.Transport, now: u64)
 }
 
 priv fn request_session(mut w: Workspace, create: bool) {
-    w.picker.start_new = false
+    if w.picker.starting { return }
     let p = w.picker
     if !create && !p.loaded { return }
     let new = create || p.matches.is_empty()
@@ -138,7 +156,6 @@ priv fn filter_sessions(mut w: Workspace, text: str) {
 }
 
 priv fn set_filter(mut w: Workspace, query: str) {
-    w.picker.start_new = false
     w.picker.query = query.clone()
     if w.picker.loaded { w.picker.message = "" }
     let rows = picker_rows(w)
@@ -182,14 +199,17 @@ priv fn session_hit(w: Workspace) -> Option<u64> {
 }
 
 priv fn picker_click(mut w: Workspace) {
-    if !over_bounds(w, picker_bounds(w)) || over_bounds(w, hide_button(w)) { close_picker(mut w); return }
+    if !over_bounds(w, picker_bounds(w)) || over_bounds(w, hide_button(w)) {
+        w.target = .None
+        w.waiting = WaitingInput {}
+        close_picker(mut w)
+        return
+    }
     if over_bounds(w, new_button(w)) { request_session(mut w, true); return }
     if over_bounds(w, search_box(w)) { open_picker(mut w); return }
     if session_hit(w) is .Some(index) {
-        w.picker.start_new = false
         w.picker.selected = index
-        let id = w.picker.items[w.picker.matches[index]].id.clone()
-        w.target = .Some(SessionRequest { name: id, mode: .Pick })
+        request_session(mut w, false)
     }
 }
 

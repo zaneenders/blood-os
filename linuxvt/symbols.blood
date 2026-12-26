@@ -8,6 +8,11 @@ priv fn symbol_ink(cp: u32, x: f64, y: f64) -> bool {
         return y > 6.75 && x >= 9.8 - 0.3*y && x <= 21.0 - y
     }
     let dx = std.f64.abs(x - 8.0)
+    if cp == '🩸' {
+        let dy = y - 10.0
+        if y < 7.5 { return dx <= (y - 0.5)*0.64 }
+        return dx*dx + dy*dy <= 26.5
+    }
     if cp == '⌘' {
         let dy = std.f64.abs(y - 8.0)
         if dx < 5.0 && dy < 5.0 {
@@ -40,7 +45,8 @@ pub fn draw_symbol(mut pixels: [u32], stride: u64, ch: u64, x: u64, y: u64, widt
                 }
             }
             let at = (top + row)*stride + left + col
-            pixels[at] = blend(fg, pixels[at], (coverage*255 + 128)/256)
+            let ink = if cp == '🩸' { 0xffff4055 } else { fg }
+            pixels[at] = blend(ink, pixels[at], (coverage*255 + 128)/256)
         }
     }
 }

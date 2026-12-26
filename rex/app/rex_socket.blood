@@ -53,13 +53,18 @@ priv fn close_socket(move s: RexSocket) needs { std.os.Libc, std.sys.Random } {
     std.os.close_quiet(move fd)
 }
 
-priv fn rex_path(override_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if !override_path.is_empty() { return override_path.clone() }
+priv fn rex_runtime() -> str needs { std.sys.Env } {
     let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     if dir.is_empty() {
         let uid = std.os.current_euid() ?? 0u32
         dir = "/run/user/$uid"
     }
+    dir
+}
+
+priv fn rex_path(override_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !override_path.is_empty() { return override_path.clone() }
+    let dir = rex_runtime()
     let primary = "$dir/blood-rex/server.sock"
     if std.sys.Fs.exists(primary) ?? false { return primary }
     "$dir/rex/server.sock"

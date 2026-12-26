@@ -4,6 +4,9 @@
 namespace blood_rex
 
 priv struct DirectoryJob {
+    priv caption_block: str = "",
+    priv caption_need: CaptionNeed = .None,
+    priv child_session: str = "",
     priv section: str = "", priv address: str = "",
     priv child: std.sys.IoChild,
     priv deadline: u64,
@@ -33,40 +36,53 @@ priv fn session_suffix(id: str) -> str {
     status_label(part)
 }
 
+// Live and cached hosts must agree on group order, labels and the rows
+// between sessions. Search keeps the full label and its relevance order.
+priv fn session_rows(sessions: Vec<Session>, matches: Vec<u64>, current: str, grouped: bool) -> Vec<DirectoryEntry> {
+    let entries = Vec.new<DirectoryEntry>()
+    let indexes = Map.new<str, u64>()
+    let groups = Vec.new<Vec<DirectoryEntry>>()
+    let loose = Vec.new<DirectoryEntry>()
+    for i in matches {
+        let item = sessions[i]
+        let entry = DirectoryEntry { kind: .Session, id: item.id.clone(), label: item.label.clone(),
+            detail: item.suffix.clone(), current: item.id == current }
+        // A spaced separator keeps ordinary paths and branch names intact.
+        // Search remains flat and keeps the original relevance order.
+        if grouped && (try item.label.find(" / ")) is .Ok(at) && at > 0 && at+3 < item.label.len() {
+            let name = item.label[0..at].clone()
+            if !indexes.contains(name) {
+                indexes.insert(name.clone(), groups.len())
+                groups.push([DirectoryEntry { kind: .Heading, label: name.clone(), group: name.clone() }])
+            }
+            entry.group = name.clone()
+            let index = indexes.get_cloned(name) ?? 0
+            groups[index].push(move entry)
+        } else { loose.push(move entry) }
+    }
+    let separate = !groups.is_empty() && !loose.is_empty()
+    for group in move groups { for entry in move group { entries.push(move entry) } }
+    if separate {
+        entries.push(DirectoryEntry { kind: .Heading, label: "Other sessions" })
+    }
+    for entry in move loose { entries.push(move entry) }
+    move entries
+}
+
 priv fn build_sessions(mut panel: Sidebar, current: str, remote: bool) {
     if panel.embedded && !remote {
         let sessions = local_sessions(panel.sessions, false)
         let matches = program_matches(panel, sessions, panel.query)
         let total = matches.len()
         panel.entries.push(DirectoryEntry { kind: .Heading, label: "SESSIONS", detail: "$total" })
-        let indexes = Map.new<str, u64>()
-        let groups = Vec.new<Vec<DirectoryEntry>>()
-        let loose = Vec.new<DirectoryEntry>()
-        for i in matches {
-            let item = sessions[i]
-            let entry = DirectoryEntry { kind: .Session, id: item.id.clone(), label: item.label.clone(),
-                detail: item.suffix.clone(), current: item.id == current }
-            // A spaced separator keeps ordinary paths and branch names intact.
-            // Search remains flat and keeps the original relevance order.
-            if panel.query.trim().is_empty() && (try item.label.find(" / ")) is .Ok(at) && at > 0 && at+3 < item.label.len() {
-                let name = item.label[0..at].clone()
-                if !indexes.contains(name) {
-                    indexes.insert(name.clone(), groups.len())
-                    groups.push([DirectoryEntry { kind: .Heading, label: name.clone(), group: name.clone() }])
-                }
-                entry.group = name.clone()
-                let index = indexes.get_cloned(name) ?? 0
-                groups[index].push(move entry)
-            } else { loose.push(move entry) }
-        }
-        let separate = !groups.is_empty() && !loose.is_empty()
-        for group in move groups { for entry in move group { panel.entries.push(move entry) } }
-        if separate {
-            panel.entries.push(DirectoryEntry { kind: .Heading, label: "Other sessions" })
-        }
-        for entry in move loose { panel.entries.push(move entry) }
+        let tree = session_rows(sessions, matches, current, panel.query.trim().is_empty())
+        for row in move tree { panel.entries.push(move row) }
         if total == 0 {
-            if panel.query.trim().is_empty() { panel.entries.push(panel_note("No sessions")) }
+            if panel.query.trim().is_empty() {
+                if panel.sessions.is_array() && panel.live_host.is_empty() {
+                    panel.entries.push(DirectoryEntry { kind: .NewLocal, id: "local.new", label: "New Session" })
+                } else { panel.entries.push(panel_note("No sessions")) }
+            }
             else {
                 panel.entries.push(panel_note("No matching sessions"))
                 panel.entries.push(panel_note("Enter to create one"))
@@ -114,7 +130,8 @@ priv fn build_directory(mut panel: Sidebar, current: str) {
     let remote = !panel.host.is_empty()
     let choosing = !remote && panel.host_picker
     panel.current = current.clone()
-    if !choosing { build_sessions(mut panel, current, remote) }
+    let tree = preview_hosts(panel)
+    if !choosing && !tree { build_sessions(mut panel, current, remote) }
     if panel.embedded && !remote && !choosing {
         expand_programs(mut panel)
         if panel.activity_view {
@@ -128,12 +145,29 @@ priv fn build_directory(mut panel: Sidebar, current: str) {
         return
     }
     let local = !remote && panel.live_host.is_empty()
+    let live = Vec.new<DirectoryEntry>()
+    let unified = panel.embedded && !remote && !choosing && !panel.live_id.is_empty() && panel.hosts.is_array()
+    if unified {
+        for row in move std.mem.take(mut panel.entries) {
+            if row.kind is .Heading && row.group.is_empty() && row.label == "SESSIONS" { continue }
+            live.push(move row)
+        }
+        panel.entries.push(DirectoryEntry { kind: .Heading, label: "Local" })
+        if !panel.home.hidden {
+            append_children(mut panel.entries, panel.home, panel.preview, "", [], 0)
+        }
+    } else if panel.embedded && local && !choosing && panel.home.hidden {
+        panel.entries.clear()
+        panel.entries.push(DirectoryEntry { kind: .Heading, label: "SESSIONS" })
+    }
     let empty_hosts = local && !panel.hosts.is_null() && panel.hosts.len() == 0
-    if local && !empty_hosts {
+    if (local && !empty_hosts) || tree || unified {
         let count = panel.hosts.len()
         let needle = std.text.lower(panel.query.trim())
         let start = panel.entries.len()
-        panel.entries.push(DirectoryEntry { kind: .Heading, label: if choosing { "New session on" } else { "HOSTS" }, detail: "$count" })
+        if !tree && (!panel.embedded || choosing) {
+            panel.entries.push(DirectoryEntry { kind: .Heading, label: if choosing { "New session on" } else { "HOSTS" }, detail: "$count" })
+        }
         for i in 0..count {
             let .Some(record) = panel.hosts.at_view(i) else { continue }
             // hosts.list returns the record directly. The CLI adds its source.
@@ -151,10 +185,10 @@ priv fn build_directory(mut panel: Sidebar, current: str) {
                 for target in endpoint_choices(endpoint) { endpoints.push(target.clone()) }
             }
             let key = if id.is_empty() { "host:$label" } else { id.clone() }
-            append_host(mut panel, key, label, endpoints, choosing)
+            append_host(mut panel, key, label, endpoints, choosing, mut live)
         }
         if choosing { panel.entries[start].detail = "${panel.entries.len()-start-1}" }
-        if count == 0 { panel.entries.push(panel_note("Host list unavailable")) }
+        if count == 0 && (!panel.embedded || choosing || !panel.hosts.is_null()) { panel.entries.push(panel_note("Host list unavailable")) }
         else if choosing && panel.entries.len() == start+1 { panel.entries.push(panel_note("No matching hosts")) }
     }
     if panel.tabs.len() > 1 && !choosing {
@@ -167,7 +201,7 @@ priv fn build_directory(mut panel: Sidebar, current: str) {
                 label: "$slot   $name", current: tab.active })
         }
     }
-    if remote && panel.sessions.is_array() {
+    if remote && !tree && panel.sessions.is_array() {
         panel.entries.push(DirectoryEntry { kind: .NewRemote, id: "remote.new", label: "New session" })
         if panel.host_picker && (keep.is_empty() || keep == panel.host_id) { keep = "remote.new" }
     }
@@ -180,7 +214,7 @@ priv fn build_directory(mut panel: Sidebar, current: str) {
     // The empty list used to have no keyboard target. Keep Down from the
     // last session pointed at the first tab or launcher when one exists.
     if empty_hosts && panel.embedded {
-        panel.entries.push(DirectoryEntry { kind: .AddHost, id: "host.add", label: "Add saved host" })
+        panel.entries.push(DirectoryEntry { kind: .AddHost, id: "host.add", label: "Add Remote Host" })
     } else if empty_hosts {
         panel.entries.push(DirectoryEntry { kind: .Heading, label: "HOSTS", detail: "0" })
         panel.entries.push(panel_note("No saved hosts"))
@@ -204,7 +238,8 @@ priv fn cancel_query(mut jobs: Vec<DirectoryJob>) needs { std.sys.Process } {
     abort_directory(move job)
 }
 
-priv fn start_query(mut jobs: Vec<DirectoryJob>, mut panel: Sidebar, now: u64) needs { std.sys.Process } {
+priv fn start_query(mut jobs: Vec<DirectoryJob>, mut panel: Sidebar, now: u64,
+    block: str = "", need: CaptionNeed = .None) needs { std.sys.Process } {
     let cmd = std.sys.command("rex")
     cmd.args = ["--autostart=false", "--timeout=2s", "--color=never"]
     let preview = !panel.preview.session.is_empty()
@@ -237,7 +272,12 @@ priv fn start_query(mut jobs: Vec<DirectoryJob>, mut panel: Sidebar, now: u64) n
             if preview {
                 let sid = panel.preview.session
                 cmd.args.push("--session=$sid")
-                if frame {
+                if need != .None {
+                    let method = if need == .Title { "title" } else { "process" }
+                    let id = quoted(block)
+                    cmd.args.push("block.method")
+                    cmd.args.push("{\"block_id\":$id,\"method\":\"$method\",\"args\":{}}")
+                } else if frame {
                     let id = quoted(panel.preview.blocks[panel.preview.active])
                     let args = r#"{"format":"vt","trim":true,"area":{"from":{"tag":"active","x":0,"y":0}}}"#
                     cmd.args.push("block.method")
@@ -260,7 +300,8 @@ priv fn start_query(mut jobs: Vec<DirectoryJob>, mut panel: Sidebar, now: u64) n
         else if !panel.host.is_empty() { directory_error(mut panel, "Rex CLI unavailable") }
         return
     }
-    jobs.push_linear(DirectoryJob { child: move child, capture, frame, deadline: now + 5_000_000_000 })
+    jobs.push_linear(DirectoryJob { child: move child, capture, frame, caption_block: block.clone(),
+        caption_need: need, deadline: now + 5_000_000_000 })
 }
 
 /// Bound both the storage and the work in any one foreground turn.
@@ -366,13 +407,13 @@ priv fn update_directory(mut panel: Sidebar, mut jobs: Vec<DirectoryJob>, mut c:
         changed = true
     }
     if jobs.is_empty() {
-        if local && start_section(mut jobs, mut panel, now) { build_directory(mut panel, c.session); changed = true }
+        if (local || preview_hosts(panel)) && start_section(mut jobs, mut panel, now) { build_directory(mut panel, c.session); changed = true }
         return changed
     }
     let .Some(ok) = query_complete(mut jobs[0], now) else { return changed }
     let job = jobs.swap_remove(0) ?? { return changed }
     if !job.section.is_empty() {
-        if local { finish_section(mut panel, job, ok, c.session) }
+        if local || preview_hosts(panel) { finish_section(mut panel, job, ok, c.session) }
         abort_directory(move job)
         return true
     }

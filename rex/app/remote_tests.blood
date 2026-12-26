@@ -601,6 +601,43 @@ test "server restart restores the exact session and a replacement with the same 
     }
 }
 
+test "desktop waits for shared Rex and pins each attachment to its original server" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, pty.PtySys } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-boot")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let local = "$dir/rex/server.sock"
+        let shared = "$dir/blood-rex/server.sock"
+        std.sys.Fs.make_dir_all("$dir/rex")?
+        let first = test_server("$dir/rex", local)?
+        defer stop_test_server(move first)
+        let t = Transport.new("", dir)
+        defer Transport.close(move t)
+        let explicit = Transport.new(local, dir)
+        defer Transport.close(move explicit)
+        std.sys.write_text("$dir/rex/starting", "")?
+        assert starting_server(t, dir) && !starting_server(explicit, dir)
+        std.sys.Fs.remove("$dir/rex/starting")?
+        assert !starting_server(t, dir)
+        assert !picker_server(mut t, dir) && t.opts.path == local
+        std.sys.Fs.make_dir_all("$dir/blood-rex")?
+        assert picker_server(mut t, dir) && t.opts.path == local
+        let client = Client.new(80, 24, 8, 16)
+        t.attach(mut client, "Offline", .Create)?
+        let second = test_server("$dir/blood-rex", shared)?
+        defer stop_test_server(move second)
+        assert !picker_server(mut t, dir) && t.opts.path == local
+        t.detach()
+        assert !picker_server(mut t, dir) && t.opts.path == shared
+        t.attach(mut client, "Shared", .Start)?
+        let other = Transport.new(shared, dir)
+        defer Transport.close(move other)
+        assert other.sessions()?[0].id == client.session()
+        assert !picker_server(mut explicit, dir) && explicit.sessions()?[0].label == "Offline"
+    }
+}
+
 test "Blood Rex selects a unique mapped peer for every channel" {
     let rows = "local\t100.64.0.1\there.lab.ts.net\nonline\t100.64.0.2\ttower.lab.ts.net\n"
     for host in ["tower", "tower.lab.ts.net", "100.64.0.2"] {

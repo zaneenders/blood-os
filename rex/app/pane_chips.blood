@@ -1,0 +1,62 @@
+namespace blood_rex
+
+priv struct PaneChip {
+    priv layer: str, priv index: u64, priv area: CellRect,
+}
+
+// Use the same animated bounds for hit testing and drawing. Overflow
+// remains accessible from the Restore picker.
+priv fn pane_chips(w: Workspace) -> Vec<PaneChip> {
+    let slot = selected_slot(w)
+    if slot == 0 || slot > w.layout.windows.len() { return [] }
+    let full = full_area(w)
+    if full.cols < 5 || full.rows < 2 { return [] }
+    let width = std.num.min(20u64, full.cols)
+    let result = Vec.new<PaneChip>()
+    for layer in w.layout.windows[slot-1].layers {
+        if !layer.minimized || result.len() >= full.rows-1 { continue }
+        for node in layer.nodes {
+            if node.block.is_empty() { continue }
+            let .Some(index) = block_index(w, node.block) else { continue }
+            let r = CellRect { x: full.cols-width, y: full.rows-1-result.len(), cols: width }
+            if w.panes.shrinking == node.block {
+                let start = layer_area(layer.bounds, full)
+                let t = std.num.min(8u64, w.panes.shrink_step)
+                r.x = (start.x*(8-t)+r.x*t)/8
+                r.y = (start.y*(8-t)+r.y*t)/8
+                r.cols = (start.cols*(8-t)+r.cols*t)/8
+            }
+            result.push(PaneChip { layer: layer.id.clone(), index, area: r })
+            break
+        }
+    }
+    result
+}
+
+priv fn chip_title(p: View) -> str {
+    if !p.block_label.is_empty() || p.chip_program.is_empty() { return pane_name(p) }
+    p.chip_program.clone()
+}
+
+// A minimized process can finish without emitting an OSC title.
+priv fn update_chip_titles(mut c: RexControl, mut w: Workspace, now: u64)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    for chip in pane_chips(w) {
+        let i = chip.index
+        if now < w.views[i].chip_due { continue }
+        w.views[i].chip_due = now + 1_000_000_000
+        let id = w.views[i].block_id.clone()
+        let data = try { terminal_rpc(mut c, id, "process", "{}")? } catch {
+            RexError { rejected: true, .. } => std.json.Value.Null,
+            _ => ?,
+        }
+        let name = action_label(text_field(field(data, "foreground"), "name"))
+        if name != w.views[i].chip_program {
+            w.views[i].chip_program = name
+            w.redraw = true
+        }
+        // At most one extra request per turn.
+        break
+    }
+}

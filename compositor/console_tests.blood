@@ -16,7 +16,7 @@ priv fn prepare_simulator(home: str)
 {
     let dest = "$home/compositor"
     let copy = std.sys.command("cp")
-    copy.args = ["-R", "compositor", "graphics", "login", "rex", "linuxvt", "shell", "wayland", "workspace.blood", "pkg", home.clone()]
+    copy.args = ["-R", "compositor", "graphics", "login", "rex", "linuxvt", "shell", "bsh_tools", "wayland", "tailnet", "workspace.blood", "pkg", home.clone()]
     checked(copy)?
     let keys = std.sys.command("loadkeys")
     keys.args = ["-b", "defkeymap"]
@@ -186,6 +186,35 @@ priv fn exercise_console(home: str, failure: str)
     assert (tty.load_u32_le(12) & 11) == 11
 }
 
+priv fn exercise_index(home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.SleepSys, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let root = "$home/index"
+    std.sys.Fs.make_dir_all("$root/Documents")?
+    std.sys.write_text("$root/Documents/launcher notes", "contents stay private")?
+    let cmd = std.sys.command("$home/simulator")
+    cmd.args = ["--launcher-index", ""]
+    cmd.env = .Some(["HOME=$root", "XDG_DATA_HOME=$root", "XDG_DATA_DIRS=$root"])
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let jobs = Vec.new_linear<IndexJob>()
+    defer close_indexes(move jobs)
+    let child = std.sys.spawn_io(cmd, opts)?
+    jobs.push_linear(IndexJob { child: move child, deadline: std.perf.now_ns()+5_000_000_000, socket: "" })
+    loop {
+        if index_done(mut jobs[0], std.perf.now_ns()) is .Some(ok) { assert ok; break }
+        let _ = std.sys.SleepSys.usleep(1000)
+    }
+    let job = jobs.pop_linear() ?? fail std.sys.io(.Invalid, root)
+    let IndexJob { child, output, .. } = move job
+    let _ = std.sys.IoChild.wait(move child)?
+    let w = sample()
+    let raw = output.to_str() ?? ""
+    assert !raw.contains("contents stay private")
+    apply_index(mut w, raw, 0)
+    assert w.status.catalog.files == ["$root/Documents/launcher notes"]
+}
+
 test "simulated console restores the keyboard on startup failures and after live Blood Rex" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.os.Libc,
         std.sys.ProcSys, std.sys.SleepSys, pty.PtySys } {
@@ -194,6 +223,7 @@ test "simulated console restores the keyboard on startup failures and after live
         let home = dir.path()
         try {
             build_simulator(home)?
+            exercise_index(home)?
             for stage in ["open", "start", ""] { exercise_console(home, stage)? }
             if std.sys.Env.var("BLOOD_TEST_LADYBIRD") == .Some("1") { exercise_wayland_console(home)? }
         } catch {

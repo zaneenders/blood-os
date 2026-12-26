@@ -1,0 +1,91 @@
+namespace desktop
+
+priv struct Switcher {
+    priv until: u64 = 0, priv first: u64 = 0,
+    priv cards: Vec<wayland.WindowInfo> = [], priv icons: Vec<Vec<u32>> = [],
+}
+
+priv fn app_icon(app: str, catalog: Catalog) -> Vec<u32> needs { std.sys.Fs, std.sys.Env } {
+    let name = std.text.lower(app)
+    if name.contains("chromium") { name = "chromium" }
+    for item in catalog.apps {
+        if !item.icon.is_empty() && (std.text.lower(item.name) == name || std.text.lower(item.icon) == name) {
+            name = item.icon.clone()
+            break
+        }
+    }
+    if name.is_empty() || name.contains("..") { return [] }
+    let paths = Vec.new<str>()
+    if name.starts_with("/") { paths.push(name.clone()) }
+    else if !name.contains("/") {
+        for root in app_dirs(std.sys.Env.var("HOME") ?? "") {
+            for size in [48u64, 64, 32, 128] { paths.push("$root/icons/hicolor/${size}x$size/apps/$name.png") }
+            paths.push("$root/pixmaps/$name.png")
+        }
+    }
+    for path in paths {
+        let data = std.sys.Fs.read_regular_bounded(path, 524288) ?? continue
+        let icon = image.decode(data.view_of(), image.Caps { max_pixels: 512*512 }) ?? continue
+        let scaled = image.resize(icon, 24, 24) ?? continue
+        let pixels = Vec.new<u32>()
+        for j in 0..576u64 {
+            let i = j*4
+            let rgb = 0xff000000 | (scaled.pixels[i].to_u32()<<16) | (scaled.pixels[i+1].to_u32()<<8) | scaled.pixels[i+2].to_u32()
+            pixels.push(mix(0xff282335, rgb, scaled.pixels[i+3].to_u32()))
+        }
+        return move pixels
+    }
+    []
+}
+
+priv fn switch_count(w: Workspace) -> u64 {
+    std.num.min(w.switcher.cards.len(), std.num.clamp(w.cols/24, 1u64, 5u64))
+}
+
+priv fn switch_card(w: Workspace, index: u64) -> Bounds {
+    let count = switch_count(w)
+    let cw = w.cell_width
+    let width = std.num.min(28*cw, (w.width-2*cw)/count)
+    let height = (width-3*cw)*120/192+3*w.cell_height
+    box((w.width-count*width)/2+index*width, (w.height-height)/2, width-cw, height)
+}
+
+priv fn show_switcher(mut w: Workspace, server: wayland.Server, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    w.switcher = Switcher { cards: server.windows(true), until: now+900_000_000 }
+    let count = switch_count(w)
+    for i in 0..w.switcher.cards.len() {
+        if w.switcher.cards[i].active && i >= count { w.switcher.first = i+1-count }
+    }
+    for i in w.switcher.first..w.switcher.first+count {
+        let icon = app_icon(w.switcher.cards[i].app, w.status.catalog)
+        w.switcher.icons.push(move icon)
+    }
+    w.redraw = true
+}
+
+priv fn preview_pixels(mut c: Canvas, b: Bounds, pixels: Vec<u32>, width: u64, height: u64) {
+    if pixels.len() != width*height || b.x+b.w > c.width || b.y+b.h > c.height { return }
+    for y in 0..b.h {
+        let row = (b.y+y)*c.width+b.x
+        let src = y*height/b.h*width
+        for x in 0..b.w { c.pixels[row+x] = pixels[src+x*width/b.w] }
+    }
+}
+
+priv fn draw_switcher(mut c: Canvas, w: Workspace) needs { Display } {
+    let cw = c.cw
+    let ch = c.ch
+    for i in 0..switch_count(w) {
+        let win = w.switcher.cards[w.switcher.first+i]
+        let b = switch_card(w, i)
+        pill(mut c, b, cw, 0xff282335, if win.active { accent(w) } else { 0xff655c77 }, std.num.max(2u64, cw/5))
+        preview_pixels(mut c, box(b.x+cw,b.y+cw,b.w-2*cw,b.h-3*ch), win.preview, 192, 120)
+        let y = b.y+b.h-2*ch
+        let icon = w.switcher.icons[i]
+        if !icon.is_empty() { preview_pixels(mut c, box(b.x+cw,y,2*cw,2*cw), icon, 24, 24) }
+        else if win.local { label(mut c, b.x+cw, y, ">_", accent(w), 1) }
+        else { symbol(mut c, b.x+cw, y, 2*cw, '🌐', SESSION_INK) }
+        let title = if win.local { w.client.window_caption() } else if win.title.is_empty() { win.app.clone() } else { win.title.clone() }
+        clipped_label(mut c, b.x+4*cw, y, title, b.w/cw-5, SESSION_INK, 1)
+    }
+}

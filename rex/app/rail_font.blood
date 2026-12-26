@@ -27,13 +27,18 @@ priv fn label_width(c: Canvas, text: str, style: u64) -> u64 {
     n
 }
 
-priv fn put_letter(mut pixels: [u32], stride: u64, x: u64, mid: u64, letter: Letter, ink: u32) {
+priv fn put_letter(mut pixels: [u32], stride: u64, x: u64, mid: u64, letter: Letter, ink: u32,
+    end: u64 = std.u64.MAX, fade: u64 = 0) {
     for dot in letter.dots {
         let px = x.to_i64() + dot.x.to_i64()
         let py = mid.to_i64() + dot.y.to_i64()
         if px < 0 || py < 0 || px >= stride.to_i64() || py >= (pixels.len/stride).to_i64() { continue }
+        if px.to_u64() >= end { continue }
+        let remaining = end-px.to_u64()
+        let alpha = if remaining < fade { (dot.alpha.to_u64()*remaining/fade).to_u32() }
+            else { dot.alpha.to_u32() }
         let at = py.to_u64() * stride + px.to_u64()
-        pixels[at] = composite(ink, pixels[at], dot.alpha.to_u32())
+        pixels[at] = composite(ink, pixels[at], alpha)
     }
 }
 
@@ -42,30 +47,41 @@ priv fn put_label(mut c: Canvas, x: u64, mid: u64, room: u64, text: str, style: 
     paint_label(mut c.pixels.view_of_mut(), c.width, c.letters, x, mid, room, text, style, ink, width > room)
 }
 
+// Apply the same secondary color to the directory in a tab and its
+// window title. A custom title starting with a program name stays intact.
+priv fn program_path(text: str) -> bool {
+    let .Ok(at) = try text.find(" ") else { return false }
+    let path = text[at+1..text.len()]
+    (shell_program(text[0..at]) || text[0..at] == "Neovim") && (path.starts_with("~") || path.starts_with("/"))
+}
+
 pub fn Client.interface_label(c: Client, mut pixels: [u32], stride: u64, x: u64, mid: u64, room: u64,
-    text: str, ink: u32, bold: bool) -> bool {
+    text: str, ink: u32, bold: bool, program: bool = false) -> bool {
     let canvas = c.state.graphics.canvas
     if stride == 0 || canvas.letters.is_empty() || std.text.char_count(text) != text.len() { return false }
     let style = if bold { 1u64 } else { 0u64 }
-    paint_label(mut pixels, stride, canvas.letters, x, mid, room, text, style, ink, label_width(canvas, text, style) > room)
+    paint_label(mut pixels, stride, canvas.letters, x, mid, room, text, style, ink,
+        label_width(canvas, text, style) > room, program && program_path(text))
     true
 }
 
 priv fn paint_label(mut pixels: [u32], stride: u64, letters: Vec<Letter>, x: u64, mid: u64,
-    room: u64, text: str, style: u64, ink: u32, ellipsis: bool) {
+    room: u64, text: str, style: u64, ink: u32, ellipsis: bool, path: bool = false) {
+    let color = ink
     let dot = letter_index('.', style)
     let pad = if ellipsis { letters[dot].advance * 3 } else { 0u64 }
     if pad > room { return }
     let pen = x
     for cp in text.chars() {
+        if path && cp == ' ' { color = RAIL_MUTED }
         let idx = letter_index(cp, style)
         if pen + letters[idx].advance + pad > x + room { break }
-        put_letter(mut pixels, stride, pen, mid, letters[idx], ink)
+        put_letter(mut pixels, stride, pen, mid, letters[idx], color)
         pen += letters[idx].advance
     }
     if ellipsis {
         for i in 0..3u64 {
-            put_letter(mut pixels, stride, pen, mid, letters[dot], ink)
+            put_letter(mut pixels, stride, pen, mid, letters[dot], color)
             pen += letters[dot].advance
         }
     }

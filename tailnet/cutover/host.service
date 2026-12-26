@@ -1,0 +1,45 @@
+[Unit]
+Description=Blood OS host WireGuard tunnel
+Wants=network-online.target
+After=network-online.target systemd-resolved.service tailscaled.service
+Requires=systemd-resolved.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=@USER@
+LoadCredential=identity:/etc/blood-rex-host/identity
+RuntimeDirectory=blood-tailnet
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecCondition=/usr/bin/test ! -e /sys/class/net/tailscale0
+ExecStartPre=+/usr/bin/nft -f /etc/blood-rex-host/input.nft
+# systemd can expose the credential via a 0440 ACL. btail requires all
+# group and other bits clear. Stage a private file only in the runtime dir.
+ExecStartPre=/usr/bin/install -m600 %d/identity /run/blood-tailnet/identity
+ExecStart=/usr/local/lib/blood-rex-host/btail up blood0 /run/blood-tailnet/identity blood-os --desktop /run/blood-tailnet
+ExecStartPost=+/usr/local/lib/blood-rex-host/blood-tailnet configure-dns
+ExecStartPost=/usr/bin/unlink /run/blood-tailnet/identity
+ExecStopPost=-+/usr/bin/nft delete table inet blood_rex
+Restart=always
+RestartSec=5s
+RestartPreventExitStatus=2 3
+TimeoutStartSec=45
+TimeoutStopSec=10
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

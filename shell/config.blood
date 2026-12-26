@@ -1,0 +1,74 @@
+namespace blood_shell
+
+priv fn alias_builtin(mut sh: Shell, args: Vec<str>) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    if args.len() == 1 && args[0] == "alias" {
+        for (name, value) in sh.aliases { std.sys.Stdio.write_out("$name=$value\n")? }
+        return 0
+    }
+    if args.len() != 2 { return error("alias NAME='command' or unalias NAME") }
+    let remove = args[0] == "unalias"
+    let split = if remove { args[1].len() } else { args[1].find("=") ?? return error("alias NAME='command'") }
+    let name = args[1][0..split]
+    if !valid_name(name) { return error("invalid alias name") }
+    if !remove && split+1 == args[1].len() { return error("empty alias") }
+    for i in 0..sh.aliases.len() {
+        let (key, _) = sh.aliases[i]
+        if key == name { let _ = sh.aliases.try_remove(i); break }
+    }
+    if !remove { sh.aliases.push((name.clone(), args[1][split+1..args[1].len()].clone())) }
+    0
+}
+
+// Expand once, only in literal command position. Never reinterpret arguments.
+priv fn expand_alias(aliases: Vec<(str, str)>, line: str) -> str {
+    if aliases.is_empty() { return line.clone() }
+    let result = ""
+    let at = 0u64
+    for word in words(line) {
+        if !word.command || word.operator_word { continue }
+        for (key, value) in aliases {
+            if line[word.start..word.end] == key {
+                result.push(line[at..word.start])
+                result.push(value)
+                at = word.end
+                break
+            }
+        }
+    }
+    result.push(line[at..line.len()])
+    move result
+}
+
+// The interactive startup program emits one alias or export directive per line.
+// Never execute its stdout as a shell script.
+priv fn load_config(mut sh: Shell) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let home = sh.env.get("HOME") ?? ""
+    let root = sh.env.get("XDG_CONFIG_HOME") ?? "$home/.config"
+    if !root.starts_with("/") || sh.env.get("BSH_CONFIG") == .Some("off") { return }
+    let file = "$root/bsh/config.blood"
+    if !(std.sys.Fs.exists(file) ?? false) { return }
+    let exe = std.sys.which("blood", .BinaryOnly) ?? return
+    let cmd = std.sys.command(exe)
+    cmd.args = ["run", file.clone()]
+    cmd.timeout_ns = 10_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? return std.sys.Stdio.eprintln("bsh: cannot run $file")
+    if !(out.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln("bsh: $file failed\n${out.stderr}")
+        return
+    }
+    for line in out.stdout.lines() {
+        let stages = parse(line, sh.env, sh.status) ?? continue
+        if stages.is_empty() { continue }
+        let args = stages[0].args
+        if stages.len() == 1 && args.len() == 2 {
+            if args[0] == "alias" { let _ = try alias_builtin(mut sh, args); continue }
+            if args[0] == "export" && (try args[1].find("=")) is .Ok(at) && valid_name(args[1][0..at]) {
+                let _ = try set_var(mut sh, args[1][0..at], args[1][at+1..args[1].len()])
+                continue
+            }
+        }
+        let _ = error("config expects alias or export")
+    }
+}

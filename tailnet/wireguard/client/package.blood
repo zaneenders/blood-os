@@ -1,0 +1,27 @@
+Package {
+    name: "blood_wireguard"
+    entry: "blood_wireguard.main"
+    deps: [
+        Dep {
+            name: "mesh"
+            source: .Git {
+                url: "https://github.com/zaneenders/blood-wireguard.git"
+                rev: "0996f6514500cad5be37f0af08c8bc42cdd71326"
+                path: "pkg/mesh"
+            }
+            allow_ffi: true
+            caps: [.Fs, .Clock, .Net, .Random, .Stdio, .Process]
+        }
+        Dep {
+            name: "tailnet"
+            source: .Git {
+                url: "https://github.com/zaneenders/blood-wireguard.git"
+                rev: "0996f6514500cad5be37f0af08c8bc42cdd71326"
+                path: "pkg/tailnet"
+            }
+            allow_ffi: true
+            caps: [.Fs, .Clock, .Net, .Random]
+        }
+    ]
+    ffi: Ffi {}
+}

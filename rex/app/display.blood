@@ -4,6 +4,7 @@ namespace blood_rex
 /// A renderer can draw glyphs into the supplied pixels. The host owns
 /// presentation, window decorations, pointer and display lifecycle.
 pub service Glyphs {
+    fn emoji(mut pixels: [u32], stride: u64, x: u64, y: u64, text: str) -> bool;
     fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32);
     fn symbol(mut pixels: [u32], stride: u64, ch: u64, x: u64, y: u64, width: u64, cp: u32, fg: u32);
 }
@@ -34,7 +35,7 @@ priv fn draw_background(mut c: Canvas, t: vt.Terminal, left: u64, start: u64, de
 
 priv fn draw_scalar(mut c: Canvas, x: u64, y: u64, cp: u32, fg: u32, flags: u32) needs { Glyphs } {
     if cp <= 32 || cp == vt.KITTY_PLACEHOLDER || cp == 0xfe0e || cp == 0xfe0f { return }
-    if cp == '⌘' || cp == '⚠' {
+    if cp == '⌘' || cp == '⚠' || cp == '🩸' {
         let width = if (flags & 4) != 0 { c.cw*2 } else { c.cw }
         Glyphs.symbol(mut c.pixels.view_of_mut(), c.width, c.ch, x, y, width, cp, fg)
     } else if cp >= 0x2581 && cp <= 0x2588 {
@@ -74,13 +75,21 @@ priv fn draw_text(mut c: Canvas, t: vt.Terminal, left: u64, start: u64, block_cu
             let x = (col - c.origin_x + left) * c.cw
             let y = (row - c.origin_y + start) * c.ch
             let width = if cell.width() is .Wide { c.cw * 2 } else { c.cw }
-            if cell.tag() is .Grapheme {
-                let cluster = t.grapheme_at(row, col)
+            let cp = cell.codepoint()
+            let candidate = cell.width() is .Wide && (cell.tag() is .Grapheme ||
+                (cp >= 0x1f000 && cp <= 0x1faff) || (cp >= 0x2300 && cp <= 0x2bff))
+            let cluster = if cell.tag() is .Grapheme { t.grapheme_at(row, col) } else { "" }
+            let painted = false
+            if candidate && cp != '🩸' {
+                if cp != 0 { std.text.push_char(mut cluster, std.text.Char(cp)) }
+                painted = Glyphs.emoji(mut c.pixels.view_of_mut(), c.width, x, y, cluster)
+            }
+            if !painted && cell.tag() is .Grapheme {
                 for scalar in cluster.chars() {
                     if scalar == vt.KITTY_PLACEHOLDER { break }
                     draw_scalar(mut c, x, y, scalar, fg, flags)
                 }
-            } else { draw_scalar(mut c, x, y, cell.codepoint(), fg, flags) }
+            } else if !painted { draw_scalar(mut c, x, y, cp, fg, flags) }
             if !(st.underline() is .None) {
                 let line = if st.underline_color() is .Default { fg } else { resolve_color(t, st.underline_color(), false) }
                 fill_rect(mut c, x, y + c.ch - 2, width, 1, line)
@@ -165,9 +174,23 @@ priv fn render_embedded(mut w: Workspace, mut out: std.bytes.Bytes) needs { Glyp
         display_preview(mut w.graphics.canvas, w.sidebar.preview, out.view_of(), w.sidebar.message,
             w.cols - sidebar_cols(w), content_rows(w))
     }
+    if directory_only(w) && !previewing(w) {
+        let width = content_cols(w)
+        let u = w.cell_width
+        let h = w.cell_height
+        let mid = w.rows/2
+        fill_rect(mut w.graphics.canvas, 0, 0, width*u, w.rows*h, RAIL_BG)
+        if width >= 24 && w.rows >= 7 {
+            let x = (width/2-10)*u
+            let title = if w.panes.empty && w.panes.undo_until != 0 { "Undo   Super+Shift+T" } else { "Rex" }
+            rail_line(mut w.graphics.canvas, x, (mid-2)*h, 20, title, "", RAIL_MUTED, false)
+            pill(mut w.graphics.canvas, x, mid*h, 20*u, 2*h, 0xffff8696)
+            rail_line(mut w.graphics.canvas, x+2*u, mid*h+h/2, 17, "+ New Session", "", RAIL_BG, true)
+        }
+    }
     if w.sidebar.open && w.cols >= 32 && content_rows(w) >= 6 {
         native_sidebar(mut w.graphics.canvas, w.sidebar, sidebar_cols(w), content_rows(w),
-            sidebar_first(w), sidebar_rows(w), sidebar_step(w))
+            sidebar_first(w), sidebar_rows(w, true), rail_layout(w))
     } else if w.sidebar.open && sidebar_cols(w) > 0 {
         out.clear()
         draw_sidebar(mut out, w, 0)

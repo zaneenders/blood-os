@@ -79,6 +79,9 @@ priv fn text_layers(mut w: Workspace, mut out: std.bytes.Bytes, layers: Vec<Pane
     for layer in layers {
         if layer.floating && layer.area.rows > 1 {
             text_heading(mut out, layer.area.x, layer.area.y, layer.area.cols, true, layer_title(w, layer))
+            if layer.area.cols >= 7 {
+                text_heading(mut out, layer.area.x+layer.area.cols-6, layer.area.y, 6, true, " -  x ")
+            }
         }
         for border in layer.borders {
             out.push_str("\x1b[0;36m")
@@ -103,6 +106,10 @@ priv fn text_layers(mut w: Workspace, mut out: std.bytes.Bytes, layers: Vec<Pane
             text_pane(mut out, mut w.views[i], r, w.console)
         }
     }
+    for chip in pane_chips(w) {
+        let r = chip.area
+        text_heading(mut out, r.x, r.y, r.cols, false, chip_title(w.views[chip.index]))
+    }
 }
 
 priv fn visible_cursor(layers: Vec<PaneLayer>, p: View) -> Option<(u64, u64)> {
@@ -125,7 +132,7 @@ priv fn visible_cursor(layers: Vec<PaneLayer>, p: View) -> Option<(u64, u64)> {
 }
 
 priv fn paint_panes(mut w: Workspace, mut out: std.bytes.Bytes, now: u64) -> bool {
-    let layers = pane_grid(w, selected_slot(w))
+    let layers = pane_grid(w, selected_slot(w), true)
     let draw = w.redraw || w.status_dirty || (!w.embedded && w.pointer.dirty)
     let deadline = 0u64
     for layer in layers {

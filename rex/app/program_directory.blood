@@ -4,12 +4,22 @@ namespace blood_rex
 // block ID with its own title and status, even while another session attaches.
 priv struct ProgramKey {
     priv block: str,
+    priv window: str = "",
+    priv title: str = "",
+    priv focused: bool = false,
+    priv slot: u64 = 0,
+    priv total: u64 = 0,
     priv split: bool,
 }
 
 @derive(Eq)
 priv struct ProgramRow {
     priv block: str,
+    priv window: str = "",
+    priv title: str = "",
+    priv focused: bool = false,
+    priv slot: u64 = 0,
+    priv total: u64 = 0,
     priv split: bool = false,
     priv caption: Caption,
     priv activity: Activity,
@@ -45,9 +55,13 @@ priv fn sync_programs(mut c: RexControl, mut w: Workspace, ready: bool, mut budg
             let activity = c.activity.blocks.get_cloned(id) ?? .None
             if activity == .Working { working = true }
             let updated = c.activity.updated.get_cloned(id) ?? 0
-            rows.push(ProgramRow { block: id.clone(), split: key.split, caption, activity, updated })
+            rows.push(ProgramRow { block: id.clone(), split: key.split, caption, activity, updated,
+                window: key.window.clone(), title: key.title.clone(), focused: key.focused, slot: key.slot, total: key.total })
         }
-        if w.sidebar.programs.get_view(sid) is .Some(previous) && previous == rows { continue }
+        if w.sidebar.programs.get_view(sid) is .Some(previous) {
+            if previous == rows { continue }
+            if rows.len() != previous.len() { tab_change(mut w, sid, rows) }
+        }
         w.sidebar.programs.insert(sid.clone(), move rows)
         dirty = true
     }
@@ -68,7 +82,7 @@ priv fn program_matches(panel: Sidebar, sessions: Vec<Session>, query: str) -> V
             if matches.contains(i) { continue }
             let .Some(rows) = panel.programs.get_cloned(sessions[i].id) else { continue }
             for row in rows {
-                if std.text.lower(row.caption.title).contains(needle) { matches.push(i); break }
+                if std.text.lower(row.caption.title).contains(needle) || std.text.lower(row.title).contains(needle) { matches.push(i); break }
             }
         }
     }
@@ -80,13 +94,47 @@ priv fn program_matches(panel: Sidebar, sessions: Vec<Session>, query: str) -> V
 priv fn toggle_programs(mut w: Workspace, id: str) {
     if id.is_empty() || w.sidebar.activity_view || !w.sidebar.query.trim().is_empty() { return }
     let first = sidebar_first(w)
+    let heading = for i in first..w.sidebar.entries.len() {
+        let e = w.sidebar.entries[i]
+        if e.kind is .Session && e.id == id && !e.continued { break i }
+    } else { w.sidebar.entries.len() }
+    let keep = w.sidebar.hover == .Some(heading) && (w.sidebar.part == .Header || w.sidebar.part == .Toggle)
+    start_disclosure(mut w, heading)
     if !w.sidebar.collapsed.remove(id) { let _ = w.sidebar.collapsed.insert(id.clone()) }
     w.sidebar.hover = .None
+    w.sidebar.hint_at = 0
     w.sidebar.first = first
     w.sidebar.scrolled = true
     let current = w.session_id.clone()
     build_directory(mut w.sidebar, current)
+    if keep && heading < w.sidebar.entries.len() && w.sidebar.entries[heading].id == id {
+        w.sidebar.hover = .Some(heading)
+        w.sidebar.hover_block = hover_id(w.sidebar.entries[heading])
+    }
     w.status_dirty = true
+}
+
+// Keep individual panes in the activity overview. Group matches by window in the tree.
+priv fn sidebar_windows(rows: Vec<ProgramRow>, active: str) -> Vec<ProgramRow> {
+    let tabs = Vec.new<ProgramRow>()
+    let positions = Map.new<str, u64>()
+    for row in rows {
+        if !row.window.is_empty() {
+            if positions.get_cloned(row.window) is .Some(i) {
+                let state = if priority(row.activity) > priority(tabs[i].activity) { row.activity } else { tabs[i].activity }
+                if row.block == active || (row.focused && tabs[i].block != active) { tabs[i] = row.clone() }
+                tabs[i].activity = state
+                continue
+            }
+            positions.insert(row.window.clone(), tabs.len())
+        }
+        tabs.push(row.clone())
+    }
+    for i in 0..tabs.len() {
+        let title = tabs[i].title.clone()
+        if !title.is_empty() { tabs[i].caption.title = title }
+    }
+    move tabs
 }
 
 priv fn expand_programs(mut panel: Sidebar) {
@@ -97,23 +145,38 @@ priv fn expand_programs(mut panel: Sidebar) {
         if !panel.activity_view && needle.is_empty() && panel.collapsed.contains(item.id) {
             let folded = item.clone()
             folded.folded = true
+            if panel.programs.get_view(item.id) is .Some(rows) { folded.empty = rows.is_empty() }
             panel.entries.push(move folded)
             continue
         }
         let rows = panel.programs.get_cloned(item.id) ?? []
+
         if rows.is_empty() {
             let placeholder = item.clone()
-            placeholder.caption.title = if panel.programs.contains(item.id) { "New Tab" } else { "Loading..." }
+            placeholder.empty = panel.programs.contains(item.id)
+            placeholder.caption.title = if placeholder.empty { "New Tab" } else { "Loading..." }
             panel.entries.push(move placeholder)
             continue
         }
         let all = needle.is_empty() || std.text.lower(item.label).contains(needle) || std.text.lower(item.id).contains(needle)
+        if !all {
+            let matches = Vec.new<ProgramRow>()
+            for row in rows {
+                if std.text.lower(row.caption.title).contains(needle) || std.text.lower(row.title).contains(needle) {
+                    matches.push(row.clone())
+                }
+            }
+            rows = move matches
+        }
+        if !panel.activity_view { rows = sidebar_windows(rows, panel.active_block) }
         let continued = false
         for row in rows {
-            if !all && !std.text.lower(row.caption.title).contains(needle) { continue }
             let entry = item.clone()
             entry.block = row.block.clone()
             entry.split = row.split
+            entry.window = row.window.clone()
+            entry.slot = row.slot
+            entry.total = row.total
             entry.caption = row.caption.clone()
             entry.activity = row.activity
             entry.updated = row.updated
@@ -171,9 +234,10 @@ priv fn toggle_activity_view(mut w: Workspace) -> bool {
     let first = sidebar_first(w)
     let current = w.session_id.clone()
     let overview = !w.sidebar.activity_view
-    if overview { w.sidebar.saved_first = first }
+    if overview { w.sidebar.saved_first = first; w.sidebar.saved_inset = rail_layout(w).inset }
     w.sidebar.activity_view = overview
     w.sidebar.first = if overview { 0 } else { w.sidebar.saved_first }
+    w.sidebar.inset = if overview { 0 } else { w.sidebar.saved_inset }
     w.sidebar.scrolled = !overview
     w.sidebar.hover = .None
     w.sidebar.action = .None

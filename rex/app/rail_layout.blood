@@ -1,0 +1,157 @@
+/// All heights are in surface pixels. A desktop entry may contain both a
+/// session heading and its first tab. Input and painting use the same split.
+namespace blood_rex
+
+@derive(Copy)
+priv struct RailLayout {
+    priv pitch: u64,
+    priv top: u64,
+    priv bottom: u64,
+    priv tree: bool,
+    priv inset: u64 = 0,
+}
+
+@derive(Copy)
+priv struct RailRow {
+    priv height: u64,
+    priv header: u64 = 0,
+    priv gap: u64 = 0,
+}
+
+// A 218-point sidebar uses 32-point rows, independent of the shell's
+// line spacing. Bound that ratio for unusually narrow or wide cell fonts.
+priv fn rail_pitch(width: u64, ch: u64) -> u64 {
+    std.num.clamp((width*32+109)/218, ch*3/2, ch*2)
+}
+
+pub fn Client.sidebar_pitch(c: Client) -> u64 {
+    rail_pitch(c.sidebar_width()*c.state.cell_width, c.state.cell_height)
+}
+
+priv fn rail_layout(w: Workspace) -> RailLayout {
+    let rows = content_rows(w)
+    let step = sidebar_step(w)
+    let ch = w.cell_height
+    let top = list_top(w.sidebar, rows, step)
+    let tree = desktop_list(w.sidebar, rows) && !w.sidebar.activity_view
+    let pitch = if tree { rail_pitch(sidebar_cols(w)*w.cell_width, ch) } else { step*ch }
+    let bottom = if rows >= 6 { rows-2 } else if rows >= 2 { rows-1 } else { 1u64 }
+    let layout = RailLayout { pitch, top: top*ch, bottom: bottom*ch, tree }
+    // An entry can be partly above the window. Clamp the visible offset
+    // when a resize or fold makes the list shorter than it was on scroll.
+    let p = w.sidebar
+    if tree && p.scrolled && p.inset != 0 && p.first < p.entries.len() {
+        let cut = std.num.min(p.inset, rail_row(p, layout, p.first).height-1)
+        let h = 0u64
+        for i in p.first..p.entries.len() {
+            h += rail_row(p, layout, i).height
+            if h >= layout.bottom+cut { break }
+        }
+        if h > layout.bottom { layout.inset = std.num.min(cut, h-layout.bottom) }
+    }
+    layout
+}
+
+priv fn machine_heading(item: DirectoryEntry) -> bool {
+    item.kind is .Heading && item.group.is_empty() && (item.label == "SESSIONS" || item.label == "Local")
+}
+
+priv fn rail_row(panel: Sidebar, layout: RailLayout, index: u64) -> RailRow {
+    let p = layout.pitch
+    if !layout.tree || index >= panel.entries.len() { return RailRow { height: p } }
+    let item = panel.entries[index]
+    if item.kind is .Session {
+        if item.continued { return RailRow { height: p } }
+        if !item.folded && !item.empty { return RailRow { height: 2*p, header: p } }
+    }
+    if item.kind is .Session || (item.kind is .Remote && !item.remote_session.is_empty() && item.block.is_empty()) {
+        // Collapsing removes the space between the caption and its first
+        // tab as well as the tabs. Keep the caption itself in place.
+        let header = if item.folded && !item.empty { (p*27+16)/32 } else { p }
+        return RailRow { height: header, header }
+    }
+    if item.kind is .NewRemote || item.kind is .NewLocal { return RailRow { height: p+p/8 } }
+    if machine_heading(item) || (item.kind is .Host && !panel.host_picker) {
+        let gap = if item.kind is .Host { (p*15+16)/32 } else { 0u64 }
+        let body = if item.folded || (machine_heading(item) && panel.home.hidden) { p } else { (p*13+8)/16 }
+        return RailRow { height: gap+body, gap }
+    }
+    RailRow { height: p }
+}
+
+// Clip the top entry for pointer targets and motion. Its clipped pixels
+// are removed after painting so text and icons can straddle the top edge.
+priv fn trim_rail_row(cell: RailRow, inset: u64) -> RailRow {
+    RailRow { height: cell.height-inset, header: std.num.max(cell.header, inset)-inset,
+        gap: std.num.max(cell.gap, inset)-inset }
+}
+
+priv fn rail_extent(panel: Sidebar, layout: RailLayout, first: u64) -> (u64, u64) {
+    let top = layout.inset
+    let total = 0u64
+    for i in 0..panel.entries.len() {
+        let h = rail_row(panel, layout, i).height
+        if i < first { top += h }
+        total += h
+    }
+    (top, total)
+}
+
+// Only the native session tree accepts continuous wheel and touchpad
+// input. Keep terminal mouse reports and menu navigation in whole steps.
+pub fn Client.sidebar_scroll_step(c: Client) -> u64 {
+    let w = c.state
+    if !w.sidebar.open || !docked(w) || actions_open(w) || pane_dialog(w) { return 0 }
+    let layout = rail_layout(w)
+    if layout.tree { layout.pitch } else { 0 }
+}
+
+priv fn pan_rail(mut w: Workspace, first: u64, down: bool, pixels: u64) -> bool {
+    let layout = rail_layout(w)
+    if !layout.tree { return false }
+    let (top, h) = rail_extent(w.sidebar, layout, first)
+    if h <= layout.bottom { return false }
+    let limit = h-layout.bottom
+    let next = if down { std.num.min(top+std.num.min(pixels, limit), limit) }
+        else { std.num.max(top, pixels)-pixels }
+    if next == top { return false }
+    for i in 0..w.sidebar.entries.len() {
+        let height = rail_row(w.sidebar, layout, i).height
+        if next < height {
+            w.sidebar.first = i
+            w.sidebar.inset = next
+            return true
+        }
+        next -= height
+    }
+    false
+}
+
+// A header may fit while the first tab underneath it does not. The same
+// limit clips drawing and hit testing above the fixed filter controls.
+priv fn visible_rail_row(panel: Sidebar, layout: RailLayout, index: u64, y: u64) -> RailRow {
+    let cell = rail_row(panel, layout, index)
+    if cell.header > 0 && y+cell.header >= layout.bottom { cell.height = cell.header }
+    cell
+}
+
+// Cell-only callers address the center. Graphical input carries its exact
+// sub-cell offset, including zero at a character boundary.
+priv fn rail_y(w: Workspace, row: u64, dy: u64) -> u64 {
+    let py = row*w.cell_height+(if dy == std.u64.MAX { w.cell_height/2 } else { dy })
+    let m = w.sidebar.motion
+    if !m.pixels.is_empty() && py < m.bottom {
+        if py >= m.position { return py-m.position+m.after }
+        // Disappearing children cannot receive clicks or close requests.
+        if py+m.scroll >= m.after { return m.bottom }
+        return py+m.scroll
+    }
+    py
+}
+
+priv fn rail_start(w: Workspace, layout: RailLayout, index: u64) -> u64 {
+    let y = layout.top
+    let first = sidebar_first(w)
+    for i in first..index { y += rail_row(w.sidebar, layout, i).height }
+    if index > first { y-layout.inset } else { y }
+}

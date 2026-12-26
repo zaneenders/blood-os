@@ -165,7 +165,8 @@ priv fn edit_layout(mut c: RexControl, w: Workspace, cmd: str, arg: str, cwd: st
     if cmd == "pane.zoom" { return layout_rpc(mut c, "session.zoom_block", "\"block_id\":$id")? }
     if cmd == "pane.rename" || cmd == "client.tab.rename" {
         let value = arg.trim()
-        if value.is_empty() || std.text.char_count(value) > 128 { fail pane_error("Enter a label of 1 to 128 characters") }
+        if cmd == "pane.rename" && value.is_empty() { fail pane_error("Enter a pane label") }
+        if std.text.char_count(value) > 128 { fail pane_error("Maximum 128 characters") }
         let label = quoted(value)
         if cmd == "pane.rename" { return layout_rpc(mut c, "session.set_block_label", "\"block_id\":$id,\"label\":$label")? }
         return layout_rpc(mut c, "session.set_window_label", "\"window_id\":$wid,\"label\":$label")?
@@ -230,9 +231,10 @@ priv fn empty_for_undo(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
     w.active = 0
     w.done = false
     w.panes.empty = true
-    w.sidebar = Sidebar { embedded: w.embedded }
-    let which = if w.panes.closed_session { "session" } else { "last pane" }
-    w.notice = "Closed $which. Super+Shift+T to undo or Esc to detach"
+    reset_sidebar(mut w, w.embedded)
+    let which = if w.panes.closed_session { "session" } else { "last tab" }
+    w.notice = if w.embedded { "Closed $which. Super+Shift+T to undo" }
+        else { "Closed $which. Super+Shift+T to undo or Esc to detach" }
     w.redraw = true
 }
 
@@ -254,8 +256,7 @@ priv fn undo_close(mut c: RexControl, mut w: Workspace, reply: std.json.Value)
         w.panes.empty = false
         w.panes.closed_session = false
         if w.panes.reopen_sidebar {
-            w.sidebar = local_sidebar(w.embedded)
-            w.sidebar.live_host = w.remote.host.clone()
+            reset_sidebar(mut w, true)
             w.sidebar.typing = docked(w)
             w.panes.reopen_sidebar = false
         }
@@ -296,7 +297,10 @@ priv fn service_panes(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexS
     needs { std.os.Libc, std.sys.Random } fails { RexError }
 {
     if !pane_pending(w) {
-        if w.panes.empty && now >= w.panes.undo_until { w.done = true }
+        if w.panes.empty && now >= w.panes.undo_until {
+            if !w.embedded { w.done = true }
+            else if w.panes.undo_until != 0 { w.panes.undo_until = 0; w.notice = ""; w.redraw = true }
+        }
         return false
     }
     let cmd = std.mem.take(mut w.panes.command)
@@ -357,6 +361,12 @@ priv fn service_panes(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexS
         _ => ?,
     }
     w.notice = ""
+    if cmd == "layer.minimize" && w.embedded {
+        w.panes.shrinking = active_block(w)
+        w.panes.shrink_start = now
+        w.panes.shrink_step = 0
+        w.views[w.active].chip_due = 0
+    }
     if cmd == "pane.size.take" || cmd == "pane.size.release" {
         w.views[w.active].follow_size = cmd == "pane.size.release"
         w.views[w.active].requested = ""
@@ -370,9 +380,39 @@ priv fn service_panes(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexS
             return false
         }
     }
-    if cmd == "client.undo_close" { undo_close(mut c, mut w, reply)? }
+    if cmd == "client.undo_close" {
+        let restored = text_field(reply, "session_id")
+        // Follow an automatic switch back. Background closes must not steal focus.
+        if w.embedded && !restored.is_empty() && restored == w.panes.undo_session {
+            let block = text_field(reply, "block_id")
+            if resume_terminal(mut c, mut w, mut streams, restored, block, cwd, w.sidebar.open)? {
+                w.notice = "Reopened"
+                return true
+            }
+            w.notice = "Reopened in another session"
+            return false
+        }
+        undo_close(mut c, mut w, reply)?
+    }
+    // The picker supplies a full destination ID. Follow the running terminal
+    // even when transferring the final tab empties the current session.
+    if cmd == "client.tab.transfer" && arg.starts_with("session:") {
+        w.sidebar.target = .Some(arg.clone())
+        w.sidebar.target_block = w.panes.target.clone()
+        w.sidebar.keep_open = w.sidebar.open
+    }
+    // Prefer the tab sliding into the vacated position, or the left
+    // neighbor at the end. Bind it by ID before re-reading server order.
+    let neighbor = ""
+    let slot = selected_slot(w)
+    let count = w.layout.windows.len()
+    if w.embedded && count > 1 && slot > 0 && slot <= count &&
+        (cmd == "client.tab.close" || (cmd == "pane.close" && !split_terminal(w.layout, active_block(w)))) {
+        let index = if slot == count { slot-2 } else { slot }
+        neighbor = w.layout.windows[index].id.clone()
+    }
     c.changed = true
-    refresh_rex(mut c, mut w, mut streams)?
+    refresh_rex(mut c, mut w, mut streams, neighbor)?
     if w.done {
         if closing { empty_for_undo(mut c, mut w, mut streams) }
         return false

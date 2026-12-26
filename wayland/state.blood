@@ -71,6 +71,7 @@ priv fn restack(mut parent: Surface, id: u32, reference: u32, above: bool) fails
 }
 
 priv struct Content {
+    priv damage: Option<Bounds> = .None,
     priv buffer: Buffer = Buffer {},
     priv pixels: Vec<u32> = [],
 }
@@ -120,7 +121,9 @@ priv fn apply_state(mut c: Peer, i: u64, move u: Update, mut sequence: u64) fail
     c.surfaces[i].view = view
     let sid = c.surfaces[i].id
     if content is .Some(snapshot) {
-        let Content { buffer, pixels } = move snapshot
+        let Content { buffer, pixels, damage } = move snapshot
+        c.surfaces[i].revision += 1
+        c.surfaces[i].last_damage = damage
         let first = c.surfaces[i].front.w == 0
         c.surfaces[i].pixels = move pixels
         c.surfaces[i].front = buffer
@@ -130,6 +133,7 @@ priv fn apply_state(mut c: Peer, i: u64, move u: Update, mut sequence: u64) fail
             c.surfaces[i].configured = false
             c.surfaces[i].acked = false
             c.surfaces[i].configures.clear()
+            c.surfaces[i].frame_modes.clear()
             c.surfaces[i].order = 0
         } else if first {
             sequence += 1

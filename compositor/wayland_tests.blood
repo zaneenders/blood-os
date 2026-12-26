@@ -1,5 +1,79 @@
 namespace desktop
 
+test "browser profiles adopt populated stores once and keep the choice across logins" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, wayland.Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "browser-upgrade")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let h = empty_way()
+        defer close_way(move h)
+        for n in [2u64, 5, 9] {
+            let c = "$dir/blood-os/chromium-$n"
+            let l = "$dir/Ladybird/Profiles/blood-os-$n"
+            std.sys.Fs.make_dir_all("$c/Default")?
+            std.sys.Fs.make_dir_all(l)?
+            std.sys.write_text("$c/Local State", "{}")?
+            std.sys.write_text("$c/Default/Preferences", "{}")?
+            std.sys.write_text("$l/Settings.json", "{}")?
+            std.sys.write_text("$l/Bookmarks.json", "{\"items\":[{\"url\":\"https://ladybird.org/\"}]}")?
+            if n != 9 {
+                std.sys.write_text("$c/Default/Bookmarks", "{\"url\":\"https://example.org\"}")?
+                let time = std.time.Timestamp { ns: n.to_i64()*1_000_000_000 }
+                std.sys.Fs.set_times("$c/Default/Preferences", .Omit, .At { value: time })?
+                std.sys.Fs.set_times("$c/Default/Bookmarks", .Omit, .At { value: time })?
+            }
+        }
+        let old = "$dir/Ladybird/Profiles/blood-os-2/Bookmarks.json"
+        let personal = "{\"items\":[{\"url\":\"https://example.org/\"}]}"
+        std.sys.write_text(old, personal)?
+        apply_browser_profiles(mut h, dir)
+        assert h.profile.is_empty() && !std.sys.Fs.exists("$dir/blood-os/ladybird-profile")?
+        assert h.chromium_dir == "$dir/blood-os/chromium-5"
+        h.profile = LADYBIRD_PROFILE
+        apply_browser_profiles(mut h, dir)
+        assert h.profile == "blood-os-2"
+        std.sys.write_text("$dir/Ladybird/Profiles/blood-os-9/Bookmarks.json", personal)?
+        std.sys.write_text("$dir/blood-os/chromium-9/Default/Bookmarks", personal)?
+        assert selected_profile(dir, "ladybird") == "2" && selected_profile(dir, "chromium") == "5"
+        assert std.sys.Fs.read_text(old)? == personal
+        std.sys.Fs.make_dir_all("$dir/chromium")?
+        std.sys.Fs.make_dir_all("$dir/Ladybird/Profiles/blood-os")?
+        std.sys.write_text("$dir/chromium/Local State", "{}")?
+        std.sys.write_text("$dir/Ladybird/Profiles/blood-os/Settings.json", "{}")?
+        assert discover_profile(dir, "chromium") == "default" && discover_profile(dir, "ladybird") == "default"
+    }
+}
+
+test "browser profiles default to shared stores and accept only existing numbered profiles" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, wayland.Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "browser-profiles")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let h = empty_way()
+        defer close_way(move h)
+        h.profile = LADYBIRD_PROFILE
+        apply_browser_profiles(mut h, dir)
+        assert h.chromium_dir.is_empty() && h.profile == LADYBIRD_PROFILE
+        std.sys.Fs.make_dir_all("$dir/Ladybird/Profiles/blood-os-1")?
+        std.sys.write_text("$dir/Ladybird/Profiles/blood-os-1/Settings.json", "{}")?
+        assert legacy_profile_exists(dir, "ladybird", "1")
+        std.sys.Fs.make_dir_all("$dir/blood-os/chromium-9")?
+        std.sys.write_text("$dir/blood-os/chromium-9/Local State", "{}")?
+        std.sys.write_text("$dir/blood-os/chromium-profile", "9\n")?
+        std.sys.write_text("$dir/blood-os/ladybird-profile", "1\n")?
+        apply_browser_profiles(mut h, dir)
+        assert h.chromium_dir == "$dir/blood-os/chromium-9" && h.profile == "blood-os-1"
+        h.profile = ""
+        apply_browser_profiles(mut h, dir)
+        assert h.profile.is_empty()
+        std.sys.write_text("$dir/blood-os/chromium-profile", "../9")?
+        std.sys.write_text("$dir/blood-os/ladybird-profile", "4")?
+        h.profile = LADYBIRD_PROFILE
+        apply_browser_profiles(mut h, dir)
+        assert h.chromium_dir.is_empty() && h.profile == LADYBIRD_PROFILE
+    }
+}
+
 test "a stale keyboard include directory from a previous login needs a fresh root" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
         let dir = std.test.TempDir.new_in("/tmp", "keymap")?
@@ -12,12 +86,11 @@ test "a stale keyboard include directory from a previous login needs a fresh roo
     }
 }
 
-test "Ladybird uses stable space profiles, automatic painting and readable high resolution controls" {
-    assert browser_profile(1) == "blood-os-1" && browser_profile(2) == "blood-os-2"
-    assert browser_args(browser_profile(2), false, "") == ["--profile", "blood-os-2"]
+test "Ladybird uses one desktop profile, automatic painting and readable high resolution controls" {
+    assert browser_args(LADYBIRD_PROFILE, false, "") == ["--profile", "blood-os"]
     assert browser_args("", false, "file:///test") == ["--temporary-profile", "file:///test"]
-    assert browser_args("blood-os-1", true, "https://example.org") ==
-        ["--profile", "blood-os-1", "--force-cpu-painting", "https://example.org"]
+    assert browser_args(LADYBIRD_PROFILE, true, "https://example.org") ==
+        ["--profile", "blood-os", "--force-cpu-painting", "https://example.org"]
     assert browser_scale(2560, 1600) == "1.75"
     assert browser_scale(1280, 800).is_empty() && browser_scale(1920, 1080).is_empty()
 }
@@ -179,6 +252,27 @@ test "an idle Wayland display leaves Alt+B with the shell" {
     assert owns_shortcut(w, 'b', terminal.MOD_SUPER)
 }
 
+test "Ladybird converts two-finger gestures to wheel steps without leaking across gestures" {
+    let w = sample()
+    show_way(mut w, true)
+    w.way.browser = true
+    for value in [4.5f64, 9.5, 10.0, -9.0, 0.0, -3.0, 11.0, -1.0] {
+        pointer_report(mut w, .Scroll { value, finger: true }, 0)
+    }
+    assert w.way.events.len() == 2
+    assert w.way.events[0] is .Scroll { source: 0, value: 3840, steps: 120, .. }
+    assert w.way.events[1] is .Scroll { source: 0, value: 3840, steps: 120, .. }
+    pointer_report(mut w, .Scroll { value: -23.0, finger: true }, 0)
+    assert w.way.events[2] is .Scroll { source: 0, value: -7680, steps: -240, .. }
+    pointer_report(mut w, .Wheel(30.0), 0)
+    assert w.way.events[3] is .Scroll { source: 0, value: 960, steps: 30, .. }
+    w.way.browser = false
+    pointer_report(mut w, .Scroll { value: 0.25, finger: true }, 0)
+    pointer_report(mut w, .Scroll { value: 0.0, finger: true }, 0)
+    assert w.way.events[4] is .Scroll { source: 1, value: 64, steps: 0, .. }
+    assert w.way.events[5] is .Scroll { source: 1, value: 0, steps: 0, .. }
+}
+
 test "Wayland shortcuts and browser events stay out of the embedded shell" {
     let w = sample()
     w.way.enabled = true
@@ -264,10 +358,10 @@ test "a newly created Rex shell inherits only its own desktop display settings" 
         let t = blood_rex.Transport.new(socket, home)
         defer blood_rex.Transport.close(move t)
         let w = sample()
-        t.wayland_display("$home/my-display", "$home/keys")
+        t.wayland_display("$home/my-display", "$home/keys", browser_scale(2560, 1600))
         t.attach(mut w.client, "wayland-env", .Create)?
         expect(mut w, mut t, "blood-os >")?
-        desktop_paste(mut w, "printenv WAYLAND_DISPLAY XDG_SESSION_TYPE XKB_CONFIG_ROOT > display-report")
+        desktop_paste(mut w, "printenv WAYLAND_DISPLAY XDG_SESSION_TYPE XKB_CONFIG_ROOT BLOOD_OS_BROWSER_SCALE > display-report")
         handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
         let until = std.perf.now_ns()+5_000_000_000
         while !std.sys.Fs.exists("$home/display-report")? {
@@ -276,7 +370,7 @@ test "a newly created Rex shell inherits only its own desktop display settings" 
             t.wait(w.client, -1, false)
         }
         expect(mut w, mut t, "blood-os >")?
-        assert std.sys.Fs.read_text("$home/display-report")? == "$home/my-display\nwayland\n$home/keys\n"
+        assert std.sys.Fs.read_text("$home/display-report")? == "$home/my-display\nwayland\n$home/keys\n1.75\n"
     }
 }
 

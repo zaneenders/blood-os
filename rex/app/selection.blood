@@ -7,6 +7,9 @@ priv struct SelectionDrag {
     priv active: bool = false,
     priv alternate: bool = false,
     priv moved: bool = false,
+    priv pending_click: bool = false,
+    priv dx: u64 = 0,
+    priv dy: u64 = 0,
     priv col: u64 = 0,
     priv row: u64 = 0,
 }
@@ -62,7 +65,8 @@ priv fn clear_selection(mut p: View) {
     }
 }
 
-priv fn selection_mouse(mut w: Workspace, i: u64, kind: u8, button: u8, col: u64, row: u64, mods: u8) -> bool {
+priv fn selection_mouse(mut w: Workspace, i: u64, kind: u8, button: u8,
+    col: u64, row: u64, mods: u8, dx: u64, dy: u64) -> bool {
     if (!w.rex && !w.embedded) || i != w.active || previewing(w) || sidebar_focused(w) { return false }
     let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
     if !wheel && button != 0 { return false }
@@ -74,10 +78,10 @@ priv fn selection_mouse(mut w: Workspace, i: u64, kind: u8, button: u8, col: u64
         clear_selection(mut w.views[i])
         let local = w.views[i].exit_code is .Some(_) || w.views[i].term.viewport_offset() != 0 ||
             w.views[i].term.modes().mouse_tracking is .None
-        if !local && (mods & terminal.MOD_SHIFT) == 0 { return false }
+        if !local && mods != 0 { return false }
         let anchor = vt.AbsPoint.new(selection_row(w.views[i].term, y), x)
         w.views[i].term.set_selection(vt.Selection { anchor, focus: anchor, kind: .Char })
-        w.views[i].selection = SelectionDrag { active: true, alternate, col, row }
+        w.views[i].selection = SelectionDrag { active: true, alternate, col, row, pending_click: !local, dx, dy }
         selection_changed(mut w.views[i])
         return true
     }
@@ -89,8 +93,11 @@ priv fn selection_mouse(mut w: Workspace, i: u64, kind: u8, button: u8, col: u64
     }
     let release = kind == terminal.MOUSE_RELEASE
     if wheel {
-        if alternate { return true }
-        scroll_view(mut w, i, .Delta(if kind == terminal.MOUSE_SCROLL_UP { 3 } else { -3 }))
+        // Keep the application's normal wheel path even during a drag.
+        w.views[i].selection.pending_click = false
+        let before = w.views[i].term.viewport_offset()
+        forward_mouse(mut w, i, kind, button, col, row, mods, dx, dy)
+        if w.views[i].term.viewport_offset() == before { return true }
     } else if !release && kind != terminal.MOUSE_DRAG { return true }
     let .Some(old) = w.views[i].term.selection() else { cancel_selection_drag(mut w.views[i]); return true }
     let focus = vt.AbsPoint.new(selection_row(w.views[i].term, y), x)
@@ -99,6 +106,11 @@ priv fn selection_mouse(mut w: Workspace, i: u64, kind: u8, button: u8, col: u64
         // A click can focus a pane or clear the highlight. Never replace the
         // clipboard just because output scrolled under a stationary pointer.
         cancel_selection_drag(mut w.views[i])
+        // Delay the press until release so selecting never clicks the application.
+        if drag.pending_click {
+            forward_mouse(mut w, i, terminal.MOUSE_PRESS, 0, drag.col, drag.row, 0, drag.dx, drag.dy)
+            forward_mouse(mut w, i, terminal.MOUSE_RELEASE, 0, col, row, mods, dx, dy)
+        }
         return true
     }
     if focus != old.focus {

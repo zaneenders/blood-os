@@ -1,5 +1,4 @@
-/// A host row and session row only browse the directory. Connecting is a
-/// separate decision. Never guess an input target from a label or tab index.
+/// Host headers browse. A desktop session click attaches by exact ID.
 namespace blood_rex
 
 /// A desktop can diagnose a transport transition without receiving host
@@ -47,7 +46,7 @@ priv fn notice_title(w: Workspace) -> str {
 }
 
 priv fn remote_blocked(w: Workspace) -> bool {
-    w.remote.offline || w.remote.paused || w.remote.returning || w.sidebar.connect
+    w.remote.offline || w.remote.paused || w.remote.returning || w.sidebar.connect || !w.sidebar.pending_host.is_empty()
 }
 
 // Only a successful directory response authorizes the displayed endpoint.
@@ -78,7 +77,11 @@ priv fn connect_preview(mut w: Workspace) {
 
 priv fn remote_key(mut w: Workspace, code: u32, mods: u8, kind: u8) -> bool {
     if !w.rex { return false }
-    if !w.remote.host.is_empty() && (code == 'l' || code == 'L') &&
+    if !w.sidebar.pending_host.is_empty() {
+        if code == terminal.KEY_ESCAPE { w.sidebar.pending_host = ""; w.sidebar.new_after_list = false }
+        return true
+    }
+    if !w.sidebar.connect && !w.remote.host.is_empty() && (code == 'l' || code == 'L') &&
         (((mods & terminal.MOD_SHIFT) != 0 && window_modifier(mods - terminal.MOD_SHIFT)) ||
         (mods == 0 && sidebar_focused(w) && !searching(w) && w.sidebar.rename.id.is_empty())) {
         if kind == terminal.KEY_PRESS { w.remote.returning = true }
@@ -154,8 +157,13 @@ priv fn activate_connection(mut c: RexControl, mut w: Workspace, mut streams: Ve
     let screen = Workspace { rex: true, remote: target.route.clone(), shell: w.shell.clone(), display_env: w.display_env.clone(),
         embedded: w.embedded, sidebar: Sidebar { open: target.open }, bar: w.bar, console: w.console,
         rows: w.rows, cols: w.cols, cell_width: w.cell_width, cell_height: w.cell_height }
-    begin_session(mut next, mut screen, target.request)?
-    if screen.views.is_empty() || active_block(screen).is_empty() { fail rex_error("Rex session has no active terminal.") }
+    let home = target.route.host.is_empty() && target.request.exact && target.request.selection.is_empty()
+    if home {
+        screen.welcome = true
+        add_view(mut screen, 1)
+        screen.session_label = "Rex"
+    } else { begin_session(mut next, mut screen, target.request)? }
+    if !home && (screen.views.is_empty() || active_block(screen).is_empty()) { fail rex_error("Rex session has no active terminal.") }
     if w.remote.offline && screen.session_id == w.session_id && target.route.address == w.remote.address {
         for old in w.views {
             if old.follow_size && block_index(screen, old.block_id) is .Some(i) {
@@ -172,27 +180,45 @@ priv fn activate_connection(mut c: RexControl, mut w: Workspace, mut streams: Ve
             screen.notice = "Pane removed. Enter to resume input"
         }
     }
-    sync_rex(mut next, mut screen, mut data, target.request.cwd)?
+    if !home { sync_rex(mut next, mut screen, mut data, target.request.cwd)? }
     if target.reuse { std.mem.swap(mut c.tunnel, mut next.tunnel) }
     std.mem.swap(mut c, mut next)
     std.mem.swap(mut streams, mut data)
     commit_session(mut w, mut screen)
-    let expanded = std.mem.take(mut w.sidebar.expanded)
-    w.sidebar = if target.open { local_sidebar(w.embedded) } else { Sidebar {} }
-    // While connected, saved addresses remain dormant. Re-read the
-    // visited host on return so its newly created sessions are visible.
-    if !w.remote.host.is_empty() {
-        for section in mut expanded {
-            if section.endpoints.contains(w.remote.address) {
-                section.sessions = .Null
-                section.failed = false
-                section.endpoint = 0
+    let panel = if target.open { local_sidebar(w.embedded) } else { Sidebar {} }
+    panel.live_host = w.remote.host.clone()
+    panel.muted = std.mem.take(mut w.sidebar.muted)
+    panel.marked = std.mem.take(mut w.sidebar.marked)
+    panel.expanded = std.mem.take(mut w.sidebar.expanded)
+    std.mem.swap(mut panel.home, mut w.sidebar.home)
+    panel.first = w.sidebar.first
+    panel.inset = w.sidebar.inset
+    panel.scrolled = w.sidebar.scrolled
+    if w.embedded {
+        if w.sidebar.live_host.is_empty() && w.sidebar.hosts.is_array() && w.sidebar.connect &&
+            (!w.sidebar.direct_session.is_empty() || w.sidebar.create_remote) {
+            snapshot_section(mut panel.home, w.sidebar)
+        }
+        if section_index(panel, w.sidebar.live_id) is .Some(old) {
+            snapshot_section(mut panel.expanded[old], w.sidebar)
+        }
+        panel.hosts = std.mem.replace(mut w.sidebar.hosts, .Null)
+        if w.remote.host.is_empty() {
+            panel.collapsed = panel.home.folded.clone()
+        } else if panel.hosts.is_array() {
+            let key = if w.sidebar.connect { w.sidebar.host_id.clone() } else { w.sidebar.live_id.clone() }
+            if section_index(panel, key) is .Some(i) && panel.expanded[i].endpoints.contains(w.remote.address) {
+                panel.live_id = key.clone()
+                panel.collapsed = panel.expanded[i].folded.clone()
+                if !target.reuse { panel.expanded[i].hidden = false }
             }
         }
+        if w.sidebar.new_tab_on_attach { let _ = panel.collapsed.remove(w.session_id) }
     }
-    w.sidebar.expanded = move expanded
-    w.sidebar.live_host = w.remote.host.clone()
+    let add_tab = w.sidebar.new_tab_on_attach
+    w.sidebar = move panel
     w.sidebar.typing = target.open && docked(w)
+    if add_tab { let _ = local_command(mut w, "client.tab.new", "") }
     w.redraw = true
     w.status_dirty = true
 }
@@ -209,7 +235,8 @@ priv fn switch_target(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexS
     defer close_control(move next)
     let create = id.is_empty()
     let name = if create { w.sidebar.query.trim() } else { id.clone() }
-    let request = RexOptions { selection: name, exact: !create, create, inside: opts.inside.clone() }
+    let request = RexOptions { selection: name, exact: !create, create, inside: opts.inside.clone(),
+        create_group: create && std.mem.replace(mut w.sidebar.create_group, false) }
     let block = std.mem.take(mut w.sidebar.target_block)
     let target = AttachTarget { route: w.remote.clone(), request, open: w.sidebar.keep_open, reuse: true,
         block, preview: !block.is_empty() }
@@ -221,17 +248,30 @@ priv fn switch_host(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStr
     needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } fails { RexError }
 {
     let back = w.remote.returning
-    let create = !back && w.sidebar.create_remote
+    let create = if back { w.sidebar.create_local } else { w.sidebar.create_remote }
     let route = RemoteState {}
     let id = w.remote.home_session.clone()
     let block = w.remote.home_block.clone()
     let images = w.remote.home_images.clone()
+    if create { id = ""; block = "" }
+    else if back && !w.sidebar.direct_session.is_empty() {
+        id = w.sidebar.direct_session.clone()
+        block = w.sidebar.target_block.clone()
+    }
     if !back {
         let panel = w.sidebar
         if panel.endpoint >= panel.endpoints.len() || panel.host.is_empty() { fail rex_error("Missing host.") }
         route = RemoteState { host: panel.host.clone(), address: panel.endpoints[panel.endpoint].clone(),
-            home_session: w.session_id.clone(), home_block: active_block(w), home_images: w.local_images.clone() }
-        if !create {
+            home_session: if directory_only(w) { "" } else { w.session_id.clone() }, home_block: active_block(w), home_images: w.local_images.clone() }
+        if !w.remote.host.is_empty() {
+            route.home_session = w.remote.home_session.clone()
+            route.home_block = w.remote.home_block.clone()
+            route.home_images = w.remote.home_images.clone()
+        }
+        if !create && !panel.direct_session.is_empty() {
+            id = panel.direct_session.clone()
+            block = panel.target_block.clone()
+        } else if !create {
             if !previewing(w) || !panel.preview.loaded || panel.preview.active >= panel.preview.blocks.len() {
                 fail rex_error("No live preview.")
             }
@@ -240,12 +280,12 @@ priv fn switch_host(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStr
         }
         images = .None
     }
-    if !create && (id.is_empty() || (!back && block.is_empty())) { fail rex_error("Missing Rex session or block.") }
+    if !create && !back && (id.is_empty() || (block.is_empty() && w.sidebar.direct_session.is_empty())) { fail rex_error("Missing Rex session or block.") }
     if !c.disconnected { drain_rex(mut c, mut w, streams.len())? }
     let next = if back { connect_app(opts.path)? } else { endpoint_control(route.address, opts.path)? }
     defer close_control(move next)
     let request = RexOptions { selection: id.clone(), exact: !create, create, inside: opts.inside.clone() }
-    let target = AttachTarget { route, request, block, preview: !back && !create, open: docked(w) && w.sidebar.open }
+    let target = AttachTarget { route, request, block, preview: !create && (!back || !w.sidebar.direct_session.is_empty()), open: docked(w) && w.sidebar.open }
     activate_connection(mut c, mut w, mut streams, mut next, target)?
     w.remote.event = if back { .Some(.Returned) } else { .Some(.Connected) }
     w.local_images = move images
@@ -322,9 +362,10 @@ priv fn lose_connection(mut c: RexControl, mut w: Workspace, mut streams: Vec<Re
 priv fn recover_connection(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream>, opts: RexOptions)
     needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { RexError }
 {
-    if c.session.is_empty() || c.session != w.session_id { fail rex_error("Missing original Rex session ID.") }
+    if (c.session.is_empty() && !w.welcome) || c.session != w.session_id { fail rex_error("Missing original Rex session ID.") }
     let route = w.remote.clone()
     route.offline = false
+    if w.welcome { route.paused = false }
     route.attempts = 0
     route.retry_at = 0
     // Reuse only the original transport. A reconnect token is scoped to
@@ -358,10 +399,26 @@ priv fn rex_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream
             RexError { .. } => {
                 w.remote.event = if w.remote.returning { .Some(.ReturnFailed) }
                     else if w.sidebar.create_remote { .Some(.CreateFailed) } else { .Some(.ConnectFailed) }
-                if w.remote.returning { failed_return(mut w) }
+                w.sidebar.new_tab_on_attach = false
+                if w.remote.returning {
+                    w.sidebar.direct_session = ""
+                    w.sidebar.target_block = ""
+                    failed_return(mut w)
+                }
+                else if !w.sidebar.direct_session.is_empty() || (w.sidebar.create_remote && w.sidebar.hosts.is_array()) {
+                    w.sidebar.direct_session = ""
+                    w.sidebar.host_id = ""
+                    w.sidebar.target_block = ""
+                    w.sidebar.host = ""
+                    w.sidebar.endpoints.clear()
+                    w.sidebar.message = "Cannot open remote terminal"
+                    focus_search(mut w)
+                    build_directory(mut w.sidebar, w.session_id)
+                }
                 else if w.sidebar.create_remote { w.sidebar.message = "Check host. R refresh" }
                 else { w.sidebar.message = "Connect failed. Esc back" }
                 w.sidebar.create_remote = false
+                w.sidebar.create_local = false
                 w.sidebar.connect = false
                 w.remote.returning = false
                 w.redraw = true

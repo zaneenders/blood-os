@@ -219,9 +219,42 @@ test "floating layers move, resize, minimize, restore, lower and raise through R
             let sized = pane_grid(w, 1)[1].area
             assert sized.cols == 35 && sized.rows == 13
             assert number_field(terminal_rpc(mut c, upper, "size", "{}")?, "rows") == 12
-            test_pane_command(mut c, mut w, mut streams, "layer.minimize", "")?
+            run_test_sleep(mut c, mut w, "1; echo FLOAT-$((40+2))")?
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, sized.x+sized.cols-5, sized.y, 0, 0, 0)
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
             assert active_block(w) == first && pane_grid(w, 1).len() == 1 && streams.len() == 2
-            test_pane_command(mut c, mut w, mut streams, "layer.restore", "")?
+            let start = std.perf.now_ns()
+            update_chip_titles(mut c, mut w, start)?
+            assert pane_chips(w).len() == 1 && pane_chips(w)[0].area.y == sized.y
+            assert chip_title(w.views[pane_chips(w)[0].index]) == "sleep"
+            w.panes.shrinking = ""
+            assert local_command(mut w, "client.tab.new", "")
+            sync_rex(mut c, mut w, mut streams, home)?
+            refresh_rex(mut c, mut w, mut streams)?
+            assert selected_slot(w) == 2 && pane_chips(w).is_empty()
+            choose(mut w, 1)
+            sync_rex(mut c, mut w, mut streams, home)?
+            let chip = pane_chips(w)[0].area
+            assert chip.y+1 == content_rows(w) && chip.x+chip.cols == content_cols(w)
+            while !foreground_shell(terminal_rpc(mut c, upper, "process", "{}")?) {
+                assert std.perf.now_ns() < start+5_000_000_000
+                let _ = std.sys.SleepSys.usleep(10000)
+            }
+            update_chip_titles(mut c, mut w, start+2_000_000_000)?
+            assert shell_program(chip_title(w.views[pane_chips(w)[0].index]))
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, chip.x+2, chip.y, 0, 0, 0)
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert pane_grid(w, 1)[1].area == sized && pane_chips(w).is_empty()
+            let index = w.active
+            loop {
+                let _ = pump_rex(mut streams[index], mut w.views[index], std.perf.now_ns(), .None)?
+                let seen = for line in 0..w.views[index].term.rows() {
+                    if w.views[index].term.row_text(line).contains("FLOAT-42") { break true }
+                } else { false }
+                if seen { break }
+                assert std.perf.now_ns() < start+5_000_000_000
+                let _ = std.sys.SleepSys.usleep(5000)
+            }
             assert active_block(w) == upper && pane_grid(w, 1).len() == 2
             test_pane_command(mut c, mut w, mut streams, "layer.new", "")?
             let third = active_block(w)
@@ -230,6 +263,14 @@ test "floating layers move, resize, minimize, restore, lower and raise through R
             assert pane_grid(w, 1)[1].panes[0].block == third
             test_pane_command(mut c, mut w, mut streams, "layer.raise", "")?
             assert pane_grid(w, 1)[2].panes[0].block == third
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, 1, 1, 0, 0, 0)
+            mouse_at(mut w, terminal.MOUSE_RELEASE, 0, 1, 1, 0, 0, 0)
+            assert active_block(w) == first && pane_grid(w, 1).len() == 3
+            let top = pane_grid(w, 1)[2].area
+            mouse_at(mut w, terminal.MOUSE_PRESS, 0, top.x+top.cols-2, top.y, 0, 0, 0)
+            assert w.panes.command == "layer.close" && w.panes.confirm.is_empty()
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert !w.layout.blocks.contains(third) && w.layout.blocks.contains(upper)
         } catch {
             RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
         }
@@ -282,6 +323,14 @@ test "private Rex nested split, pane focus, zoom, labels and close undo agree wi
             test_pane_command(mut c, mut w, mut streams, "pane.split.down", "")?
             let bottom = active_block(w)
             assert bottom != right && w.views.len() == 3 && last_tab(w) == 1
+            let before = pane_grid(w, 1)
+            test_pane_command(mut c, mut w, mut streams, "pane.move.left", "")?
+            let moved = pane_grid(w, 1)
+            assert pane_area(moved, bottom) == pane_area(before, left)
+            assert pane_area(moved, left) == pane_area(before, bottom)
+            assert pane_area(moved, right) == pane_area(before, right)
+            assert active_block(w) == bottom && observed_layout(mut observer)?.focused == bottom
+            test_pane_command(mut c, mut w, mut streams, "pane.swap", left)?
             test_pane_command(mut c, mut w, mut streams, "pane.next", "")?
             assert active_block(w) == left
             test_pane_command(mut c, mut w, mut streams, "pane.previous", "")?
@@ -329,10 +378,12 @@ test "closing the last pane waits on the same connection for undo without creati
             sync_rex(mut c, mut w, mut streams, home)?
             let id = active_block(w)
             assert local_command(mut w, "pane.close", "")
+            assert dialog_menu(w).confirm == "Close tab"
             handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
             assert !pane_pending(w) && active_block(w) == id && w.views[w.active].tx.is_empty()
             test_pane_command(mut c, mut w, mut streams, "pane.close", "")?
             assert w.panes.empty && !w.done && streams.is_empty()
+            assert dialog_menu(w).hint == "Detach"
             handle_paste(mut w, "NEVER_SEND")
             assert w.views[w.active].tx.is_empty()
             test_pane_command(mut c, mut w, mut streams, "client.undo_close", "")?

@@ -42,7 +42,7 @@ priv enum DesktopEvent {
     BrowserFailed,
     BrowserExit { pid: u32, status: std.sys.Exit, ms: u64 },
     Busy(WorkPeriod),
-    Slow { total: u64, spaces: u64, rex: u64, wayland_ms: u64, display: u64, skipped: u64 },
+    Slow { total: u64, spaces: u64, rex: u64, wayland_ms: u64, display: u64, skipped: u64, catalog: u64, services: u64 },
 }
 
 priv fn connection_description(event: blood_rex.ConnectionEvent) -> str {
@@ -85,8 +85,8 @@ priv fn describe_event(event: DesktopEvent) -> str {
             }
             "Ladybird exited pid=$pid $why runtime_ms=$ms"
         },
-        .Slow { total, spaces, rex, wayland_ms, display, skipped } =>
-            "Slow frame total_ms=$total spaces_ms=$spaces rex_ms=$rex wayland_ms=$wayland_ms display_ms=$display suppressed=$skipped",
+        .Slow { total, spaces, rex, wayland_ms, display, skipped, catalog, services } =>
+            "Slow frame total_ms=$total spaces_ms=$spaces rex_ms=$rex wayland_ms=$wayland_ms display_ms=$display catalog_ms=$catalog services_ms=$services suppressed=$skipped",
     }
 }
 
@@ -159,11 +159,13 @@ priv fn flush_desktop(mut w: Workspace, mut spaces: Vec<Space>) needs { DesktopJ
 
 // Times exclude waiting for input and the next frame. One slow frame is
 // reported immediately, with a count of suppressed frames in the next report.
-priv fn slow_frame(mut d: Diagnostics, start: u64, active: u64, rendered: u64, composed: u64, end: u64) -> Option<DesktopEvent> {
+priv fn slow_frame(mut d: Diagnostics, start: u64, active: u64, rendered: u64, composed: u64, end: u64,
+    extra: FrameServices = FrameServices {}) -> Option<DesktopEvent> {
     if !d.enabled || end-start < 50_000_000 { return .None }
     if end < d.next_slow { d.skipped += 1; return .None }
     d.next_slow = end + 30_000_000_000
     .Some(.Slow { total: (end-start)/1_000_000, spaces: (active-start)/1_000_000,
-        rex: (rendered-active)/1_000_000, wayland_ms: (composed-rendered)/1_000_000,
+        rex: (rendered-active)/1_000_000, wayland_ms: (composed-rendered-extra.catalog-extra.other)/1_000_000,
+        catalog: extra.catalog/1_000_000, services: extra.other/1_000_000,
         display: (end-composed)/1_000_000, skipped: std.mem.replace(mut d.skipped, 0) })
 }

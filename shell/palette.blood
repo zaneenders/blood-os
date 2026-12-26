@@ -1,0 +1,51 @@
+namespace blood_shell
+
+priv fn open_palette(mut e: Editor, sh: Shell) needs { std.sys.Fs, std.os.Libc } {
+    let names = bsh_tools.builtins()
+    for dir in (sh.env.get("PATH") ?? "/usr/bin:/bin").split(":") {
+        collect_files(mut names, if dir.is_empty() { "." } else { dir }, "", true, true, false, true)
+    }
+    names.sort()
+    names.dedup()
+    let choices = Vec.new<str>()
+    for name in names { choices.push(escape_suffix(name, 0)) }
+    for name in e.aliases { choices.push(name.clone()) }
+    for path in sh.visits { choices.push("cd ${escape_suffix(path, 0)}") }
+    e.palette = move choices
+    e.query.clear()
+    e.searching = true
+    search(mut e, sh.history, sh.history.len())
+}
+
+priv fn choices_row(e: Editor, history: Vec<str>, cols: u64) -> str {
+    if !e.searching { return menu_row(e.menu, cols, e.color) }
+    if e.hits.is_empty() { return "" }
+    let menu = Menu { selected: .Some(0) }
+    for offset in 0..e.hits.len() {
+        if offset >= 8 { break }
+        let i = e.hits[(e.selected+offset) % e.hits.len()]
+        if e.palette.is_empty() { menu.names.push(history[i].clone()) }
+        else { menu.names.push(e.palette[i].clone()) }
+    }
+    menu_row(menu, cols, e.color)
+}
+
+priv fn missing_command(e: Editor, env: std.sys.EnvMap) -> bool needs { std.os.Libc } {
+    if !e.color || e.searching || !e.menu.names.is_empty() { return false }
+    let text = e.line.text()
+    let tokens = words(text)
+    let first = tokens[0]
+    if !first.command || first.end == 0 { return false }
+    let name = text[0..first.end]
+    if name.starts_with(":") || name.starts_with("=") || name.contains("=") || name.contains("$$") ||
+        name.contains("'") || name.contains("\"") || name.contains("\\") || name.starts_with("~") ||
+        bsh_tools.builtins().contains(name) || e.aliases.contains(name) { return false }
+    let dirs: Vec<str> = if name.contains("/") { [""] } else { (env.get("PATH") ?? "/usr/bin:/bin").split(":") }
+    for dir in dirs {
+        let path = if dir.is_empty() { name.clone() } else { "$dir/$name" }
+        let stat = std.os.stat_bytes(path) ?? continue
+        let mode = std.sys.stat_mode(stat)
+        if (mode & 0o170000) == 0o100000 && (mode & 0o111) != 0 { return false }
+    }
+    true
+}

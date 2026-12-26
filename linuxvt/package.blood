@@ -4,8 +4,8 @@ Package {
     deps: [Dep { name: "vtinput", allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "drm*", "Fc*", "FT_*", "memcpy", "memset", "mmap", "munmap", "raise"
+            "drm*", "Fc*", "FT_*", "hb_*", "memcpy", "memset", "mmap", "munmap", "raise"
         ]
-        linux: Link { libs: ["drm", "fontconfig", "freetype"] }
+        linux: Link { libs: ["drm", "fontconfig", "freetype", "harfbuzz"] }
     }
 }

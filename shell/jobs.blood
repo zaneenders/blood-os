@@ -1,0 +1,206 @@
+namespace blood_shell
+
+// Linux signals and waitpid flags not exposed by the portable process layer.
+priv const SIGTTIN: i32 = 21
+priv const SIGTTOU: i32 = 22
+priv const WUNTRACED: i32 = 2
+priv const WCONTINUED: i32 = 8
+
+priv struct Jobs {
+    priv shell_group: i32 = 0,
+    priv next_id: u64 = 1,
+    priv active: Vec<Job> = [],
+}
+
+priv struct Member {
+    priv pid: i32,
+    priv stopped: bool = false,
+}
+
+priv struct Job {
+    priv id: u64 = 0,
+    priv group: i32 = 0,
+    priv line: str,
+    priv members: Vec<Member> = [],
+    priv status: u8 = 0,
+    priv stop_signal: u8 = 0,
+    priv mode: Option<std.sys.TtyMode> = .None,
+}
+
+priv fn init_jobs(mut sh: Shell) needs { Linux, std.sys.ProcSys } {
+    let group = Linux.group()
+    if group <= 0 || Linux.owner(0) != group { return }
+    // The shell must be able to reclaim the terminal while another process
+    // group owns it. Children reset these before the launch barrier.
+    for sig in [SIGTTIN, SIGTTOU] { let _ = std.sys.ProcSys.signal(sig, std.os.SIG_IGN) }
+    sh.jobs.shell_group = group
+}
+
+priv fn stopped(job: Job) -> bool {
+    let any = false
+    for member in job.members {
+        if member.pid == 0 { continue }
+        if !member.stopped { return false }
+        any = true
+    }
+    any
+}
+
+priv fn has_children(job: Job) -> bool {
+    for member in job.members { if member.pid > 0 { return true } }
+    false
+}
+
+// Wait for any stage in this group, retaining the final stage's exit status
+// even if earlier stages are still running or are stopped and resumed.
+priv fn update_job(mut job: Job, block: bool) needs { std.sys.ProcSys } {
+    let options = WUNTRACED | WCONTINUED | (if block { 0i32 } else { std.sys.WNOHANG })
+    let status = std.sys.SpawnStatus { value: 0 }
+    while has_children(job) && !(block && stopped(job)) {
+        let pid = try { std.sys.ProcSys.wait(-job.group, mut status, options)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                // No child remains in this group. Never signal a stale PGID.
+                job.members.clear()
+                job.status = 1
+                return
+            },
+        }
+        if pid == 0 { return }
+        for i in 0..job.members.len() {
+            if job.members[i].pid != pid { continue }
+            if status.value == 0xffff {
+                job.members[i].stopped = false
+            } else if (status.value & 255) == 127 {
+                job.members[i].stopped = true
+                job.stop_signal = ((status.value >> 8) & 255).to_u8()
+            } else {
+                job.members[i].pid = 0
+                if i + 1 == job.members.len() {
+                    job.status = match std.sys.wait_exit(status.value) {
+                        .Code { code } => code,
+                        .Signal { number } => 128u8 + number,
+                        .Unknown => 1u8,
+                    }
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn description(job: Job) -> str {
+    let state = if stopped(job) { "Stopped" } else if has_children(job) { "Running" } else { "Done" }
+    "[${job.id}] $state  ${terminal.sanitize_visible(job.line)}"
+}
+
+priv fn keep_job(mut jobs: Jobs, move job: Job) needs { std.sys.Stdio } {
+    if job.id == 0 {
+        job.id = jobs.next_id
+        jobs.next_id += 1
+    }
+    if jobs.shell_group > 0 { std.sys.Stdio.eprintln(description(job)) }
+    jobs.active.push(move job)
+}
+
+priv fn poll_jobs(mut sh: Shell) needs { std.sys.ProcSys, std.sys.Stdio } {
+    let i = sh.jobs.active.len()
+    while i > 0 {
+        i -= 1
+        let was_stopped = stopped(sh.jobs.active[i])
+        update_job(mut sh.jobs.active[i], false)
+        let done = !has_children(sh.jobs.active[i])
+        if sh.jobs.shell_group > 0 && (done || stopped(sh.jobs.active[i]) != was_stopped) {
+            std.sys.Stdio.eprintln(description(sh.jobs.active[i]))
+        }
+        if done { let _ = sh.jobs.active.try_remove(i) }
+    }
+}
+
+priv fn close_jobs(mut sh: Shell) needs { std.sys.ProcSys, std.sys.Stdio } {
+    if sh.jobs.shell_group == 0 { return }
+    poll_jobs(mut sh)
+    for job in sh.jobs.active {
+        let _ = std.sys.ProcSys.kill(-job.group, std.os.SIGHUP)
+        let _ = std.sys.ProcSys.kill(-job.group, std.os.SIGCONT)
+    }
+}
+
+priv fn resume_job(mut job: Job) -> bool needs { std.sys.ProcSys } {
+    if std.sys.ProcSys.kill(-job.group, std.os.SIGCONT) < 0 { return false }
+    for i in 0..job.members.len() { job.members[i].stopped = false }
+    true
+}
+
+priv fn foreground(mut jobs: Jobs, move job: Job, gate: i32) -> u8
+    needs { Linux, std.sys.ProcSys, std.sys.Stdio, std.os.Libc }
+{
+    let original = std.sys.TtyMode { words: [0u64; 9] }
+    if Linux.get_mode(0, mut original) < 0 || Linux.handoff(0, job.group) < 0 {
+        if gate >= 0 {
+            let _ = std.sys.ProcSys.kill(-job.group, std.sys.SIGKILL)
+            close_fd(gate)
+            update_job(mut job, true)
+        } else { keep_job(mut jobs, move job) }
+        return error("cannot hand terminal to job")
+    }
+    if gate >= 0 { close_fd(gate) }
+    else {
+        if job.mode is .Some(mode) { let _ = Linux.set_mode(0, std.os.TCSANOW, mode) }
+        if !resume_job(mut job) { update_job(mut job, false) }
+    }
+    update_job(mut job, true)
+    let _ = Linux.handoff(0, jobs.shell_group)
+    if stopped(job) {
+        let saved = std.sys.TtyMode { words: [0u64; 9] }
+        if Linux.get_mode(0, mut saved) == 0 { job.mode = .Some(saved) }
+    }
+    let _ = Linux.set_mode(0, std.os.TCSANOW, original)
+    if stopped(job) {
+        let result = 128u8 + job.stop_signal
+        std.sys.Stdio.eprintln("")
+        keep_job(mut jobs, move job)
+        return result
+    }
+    job.status
+}
+
+priv fn job_builtin(mut sh: Shell, args: Vec<str>) -> u8
+    needs { Linux, std.sys.ProcSys, std.sys.Stdio, std.os.Libc }
+{
+    poll_jobs(mut sh)
+    let cmd = args[0]
+    if cmd == "jobs" {
+        if args.len() != 1 { return error("jobs takes no arguments") }
+        for job in sh.jobs.active {
+            let _ = std.sys.Stdio.write_out("${description(job)}\n") ?? return 1
+        }
+        return 0
+    }
+    if sh.jobs.shell_group == 0 { return error("$cmd needs a controlling terminal") }
+    if args.len() > 2 { return error("$cmd [%job]") }
+    let id = 0u64
+    if args.len() == 2 {
+        let arg = args[1]
+        let start = if arg.starts_with("%") { 1u64 } else { 0u64 }
+        id = std.num.parse_u64(arg[start..arg.len()]) ?? 0u64
+        if id == 0 { return error("$cmd: invalid job number") }
+    }
+    let i = sh.jobs.active.len()
+    while i > 0 {
+        i -= 1
+        if id != 0 && sh.jobs.active[i].id != id { continue }
+        if cmd == "bg" {
+            if !stopped(sh.jobs.active[i]) {
+                if id == 0 { continue }
+                return error("bg: job already running")
+            }
+            if !resume_job(mut sh.jobs.active[i]) { return error("bg: cannot resume job") }
+            std.sys.Stdio.eprintln(description(sh.jobs.active[i]))
+            return 0
+        }
+        let job = sh.jobs.active.try_remove(i) ?? break
+        return foreground(mut sh.jobs, move job, -1)
+    }
+    error("$cmd: no such job")
+}

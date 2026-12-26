@@ -136,3 +136,10 @@ priv fn save_rename(mut c: RexControl, mut w: Workspace)
     if !w.sidebar.query.is_empty() { set_query(mut w, "") }
     directory_focus(mut w.sidebar, id)
 }
+
+priv fn rename_palette(mut w: Workspace, id: str, name: str) {
+    if id.is_empty() || !action_available(w) { return }
+    begin_menu(mut w, ActionMenu { kind: .Argument, title: "Rename Session", operation: "session.rename",
+        target: active_block(w), hint: name.clone(), context: ContextTarget { session: id.clone() },
+        items: [RexCommand { id: "session.rename", title: "Rename Session" }] })
+}

@@ -18,6 +18,8 @@ Provide `linuxvt.Native`, `std.Unsafe` and `std.os.Libc` around `linuxvt.Driver`
 
 ## Offscreen rendering
 
+The embedded Rex terminal uses HarfBuzz and FreeType to render wide emoji clusters in color. Install Noto Color Emoji where Fontconfig can find it and restart Blood OS. Run `fc-match "Noto Color Emoji"` to check which font is selected. The renderer caches up to 128 scaled images per font size and falls back to the regular terminal renderer for unsupported clusters.
+
 `Console.offscreen` loads the monospace face without opening a DRM device or taking a VT. Use `Console.glyph` to blend into a CPU buffer. The cache holds up to 95 printable ASCII masks for each of four styles and resets on close. `Typeface` uses the same FreeType layouts for proportional text. Its glyphs own their coverage bytes.
 
 Run `blood test --release linuxvt/input linuxvt` from the Blood OS root. The tests use FreeType, anonymous mapped memory and blocked signals. The integration suite runs a private console simulation. A real modeset and VT handoff still require a foreground Linux console.

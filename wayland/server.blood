@@ -13,6 +13,7 @@ pub struct Server {
     priv sharing: SelectionRead = SelectionRead {},
     priv trace: bool, priv ms: u32 = 0, priv next_frame: u64 = 0,
     priv visible: bool = true, priv location: Option<(i64, i64)> = .None,
+    priv local_tile: i32 = 0,
 }
 
 /// A bounded diagnostic for the compositor. Protocol error strings can
@@ -92,7 +93,7 @@ priv fn accept_clients(mut s: Server) needs { std.os.Libc } {
 
 priv fn destroy_op(obj: Object, op: u32) -> bool {
     match obj.kind {
-        .Region | .Buffer | .Shell | .Positioner | .Xdg | .Top | .Popup |
+        .ScaleManager | .FractionalScale | .DecorationManager | .Decoration | .Region | .Buffer | .Shell | .Positioner | .Xdg | .Top | .Popup |
             .Subcompositor | .Subsurface | .Fixes | .Viewporter | .Viewport | .SinglePixel => op == 0,
         .Keyboard | .Touch | .Output => op == 0 && obj.version >= 3,
         .Source => op == 1,
@@ -131,6 +132,7 @@ priv fn dispatch(mut c: Peer, req: Request, obj: Object, data: [u8], mut sequenc
             remove_object(mut c, id)?
         },
         .Viewporter | .Viewport => viewport_request(mut c, req, obj, data)?,
+        .ScaleManager => fractional_scale_request(mut c, req, data)?,
         .SinglePixel => single_pixel(mut c, req, data)?,
         .Compositor => compositor_request(mut c, req, obj, data)?,
         .Shm | .Pool => shm_request(mut c, req, obj, data)?,
@@ -143,6 +145,7 @@ priv fn dispatch(mut c: Peer, req: Request, obj: Object, data: [u8], mut sequenc
         .Positioner => positioner_request(mut c, req, obj, data)?,
         .Xdg => xdg_request(mut c, req, obj, data)?,
         .Top => top_request(mut c, req, obj, data)?,
+        .DecorationManager | .Decoration => decoration_request(mut c, req, obj, data)?,
         .Popup => popup_request(mut c, req, obj, data)?,
         .Subcompositor | .Subsurface => sub_request(mut c, req, obj, data, mut sequence)?,
         _ => fail bad("unexpected request"),
@@ -290,14 +293,15 @@ priv fn select_front(mut s: Server) {
     let order = 0u64
     for c in s.peers {
         for surf in c.surfaces {
-            if surf.kind == .Top && surf.role != 0 && !surf.pixels.is_empty() && surf.order > order { order = surf.order }
+            if surf.kind == .Top && !surf.minimized && surf.role != 0 && !surf.pixels.is_empty() && surf.order > order { order = surf.order }
         }
     }
     s.active = order
     let output = if s.visible { order } else { 0u64 }
+    let other = other_tile(s)
     let now = s.ms
     for c in mut s.peers {
-        update_focus(mut c, output, now)
+        update_focus(mut c, output, now, other)
         if output != 0 && s.location is .Some(point) {
             let (x, y) = point
             rehit(mut c, output, x, y, now)
@@ -305,21 +309,24 @@ priv fn select_front(mut s: Server) {
     }
 }
 
-priv fn update_focus(mut c: Peer, output: u64, now: u32) {
+priv fn update_focus(mut c: Peer, output: u64, now: u32, other: u64) {
     let target = 0u32
     let stack = layers(c, output)
     for layer in stack {
         let node = c.surfaces[layer.index]
         if node.kind == .Top || (node.kind == .Popup && node.grabbed) { target = node.id }
     }
+    if target == 0 && c.focus != 0 { dismiss_popups(mut c, 0); end_drag(mut c, true) }
+    let second = layers(c, other)
     let pointed = false
     for i in 0..c.surfaces.len() {
-        let visible = for layer in stack { if layer.index == i { break true } } else { false }
-        if visible && c.surfaces[i].id == c.pointer { pointed = true }
-        if c.surfaces[i].kind == .Top && c.surfaces[i].order != 0 && c.surfaces[i].activated != visible {
-            c.surfaces[i].activated = visible
+        let active = for layer in stack { if layer.index == i { break true } } else { false }
+        if active && c.surfaces[i].id == c.pointer { pointed = true }
+        if c.surfaces[i].kind == .Top && c.surfaces[i].order != 0 && c.surfaces[i].activated != active {
+            c.surfaces[i].activated = active
             try { configure(mut c, i)? } catch { Invalid { .. } => c.io.overflow = true, }
         }
+        let visible = active || (for layer in second { if layer.index == i { break true } } else { false })
         if c.surfaces[i].entered == visible { continue }
         c.surfaces[i].entered = visible
         let sid = c.surfaces[i].id
@@ -329,13 +336,13 @@ priv fn update_focus(mut c: Peer, output: u64, now: u32) {
         }
     }
     if c.pointer != 0 && !pointed { pointer(mut c, 0, 0, 0, 0, false, now) }
-    if target == 0 && c.focus != 0 { dismiss_popups(mut c, 0); end_drag(mut c, true) }
     focus(mut c, target)
 }
 
-pub fn Server.set_visible(mut s: Server, visible: bool) {
-    if s.visible == visible { return }
+pub fn Server.set_visible(mut s: Server, visible: bool, local_tile: i32 = 0) {
+    if s.visible == visible && s.local_tile == local_tile { return }
     s.visible = visible
+    s.local_tile = local_tile
     if !visible { s.location = .None }
     select_front(mut s)
 }

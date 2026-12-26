@@ -32,16 +32,16 @@ priv fn words(text: str) -> Vec<Word> {
             result.push(Word { start, end: text.len(), comment: true })
             break
         }
-        if first == '|' || first == '<' || first == '>' {
+        if first == '|' || first == '<' || first == '>' || first == '&' || first == ';' {
             i += 1
-            redirect = first != '|'
+            redirect = first == '<' || first == '>'
             if !redirect { command = true; program = .None }
             result.push(Word { start, end: i, operator_word: true })
             continue
         }
         while i < text.len() {
             let c = text.byte(i)
-            if word.quote == 0 && (c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>') { break }
+            if word.quote == 0 && (c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>' || c == '&' || c == ';') { break }
             i += 1
             if c == '\\' && word.quote != 39 {
                 if i == text.len() { word.dangling = true; break }
@@ -51,8 +51,13 @@ priv fn words(text: str) -> Vec<Word> {
             else if c == '$' && word.quote != 39 { word.variable = .Some(i) }
         }
         word.end = i
+        // A leading assignment belongs to the stage environment. The next
+        // literal word can still be an alias or a command completion.
+        let assignment = word.command && assignment_word(text[start..i])
+        if assignment { word.command = false }
         result.push(move word)
         if i == text.len() { break }
+        if assignment { continue }
         if redirect { redirect = false }
         else if command { program = .Some((start, i)); command = false }
         else { program = .None }
@@ -77,11 +82,11 @@ priv fn word_color(word: Word, raw: str) -> str {
 }
 
 // All offsets refer to plain text. Apply SGR only after fitting the viewport.
-priv fn paint(label: str, text: str, start: u64, end: u64, failed: bool) -> str {
+priv fn paint(prompt: bsh_tools.Prompt, text: str, start: u64, end: u64, invalid: bool = false) -> str {
+    let label = prompt.text
     let out: str = ""
     if start < label.len() {
-        let color = if failed { "\x1b[1;31m" } else { "\x1b[1;36m" }
-        out.push("$color${label[start..label.len()]}$RESET")
+        out.push(bsh_tools.styled(prompt, start))
     }
     let from = if start > label.len() { start - label.len() } else { 0u64 }
     if from >= end { return out }
@@ -91,7 +96,8 @@ priv fn paint(label: str, text: str, start: u64, end: u64, failed: bool) -> str 
         if word.end <= from { continue }
         if word.start > at { out.push(text[at..word.start]); at = word.start }
         let until = if word.end < end { word.end } else { end }
-        let color = word_color(word, text[word.start..word.end])
+        let color = if invalid && word.command && word.start == 0 { "\x1b[1;31m" }
+            else { word_color(word, text[word.start..word.end]) }
         out.push(color)
         out.push(text[at..until])
         if !color.is_empty() { out.push(RESET) }

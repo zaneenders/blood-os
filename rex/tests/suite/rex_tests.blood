@@ -20,16 +20,17 @@ test "new local Rex sessions, tabs and splits prefer the installed Blood Shell" 
                 let d = start(home, ["--new", "-s", "blood", home.clone()],
                     Options { socket: socket.clone(), term: "xterm-256color" })?
                 defer stop(move d)
-                d.expect("bsh>")?
+                // The path and prompt marker can be separated by SGR sequences.
+                d.expect("🩸")?
                 d.send("echo $$SHELL > first\r")?
                 wait_file("$home/first")?
-                d.expect("bsh>")?
+                d.expect("🩸")?
                 d.send(b"\x1b[116;9uecho \x24SHELL > tab\r")?
                 wait_file("$home/tab")?
-                d.expect("bsh>")?
+                d.expect("🩸")?
                 d.send(b"\x1b[101;9uecho \x24SHELL > split\r")?
                 wait_file("$home/split")?
-                d.expect("bsh>")?
+                d.expect("🩸")?
                 for file in ["first", "tab", "split"] {
                     assert std.sys.Fs.read_text("$home/$file")? == "$home/.local/bin/bsh\n"
                 }
@@ -193,7 +194,7 @@ priv fn exercise_rex(home: str, opts: Options)
         d.expect("WAIT_REX_MOUSE")?
         d.child.resize(pty.WinSize.new(31, 100))?
         d.expect("\x1b[31;1H")?
-        d.send(b"\x1b[<0;99;1M")?
+        d.send(b"\x1b[<0;99;1M\x1b[<0;99;1m")?
         d.expect("REX_MOUSE_OK")?
         d.send(b"\x1b[100;9u")?
         d.finish(.Exited(0))?
@@ -241,7 +242,7 @@ test "split, focus, window close, last pane undo and detach route a single read 
                 d.send(b"\x1b[119;10u")?
                 d.expect("Close tab and all its panes?")?
                 d.send(b"\r")?
-                d.expect("Last pane closed")?
+                d.expect("Last tab closed")?
                 d.send(b"\x1b[116;10u")?
                 d.expect("Reopened")?
                 d.send(b"printf 'undo-%s\\n' \x24v\r")?

@@ -1,0 +1,8 @@
+Workspace {
+    members: ["client"]
+    grants: [
+        Grant { via: ["tailnet", "tls"], caps: [.Fs] }
+        Grant { via: ["mesh", "tun"], allow_ffi: true }
+        Grant { via: ["mesh", "wgclient"], caps: [.Clock, .Net, .Process, .Random, .Stdio], allow_ffi: true }
+    ]
+}

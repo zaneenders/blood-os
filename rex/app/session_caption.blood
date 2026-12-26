@@ -6,6 +6,7 @@ namespace blood_rex
 priv struct Caption {
     priv title: str = "",
     priv codex: bool = false,
+    priv neovim: bool = false,
 }
 
 priv fn reports_codex(data: std.json.Value) -> bool {
@@ -15,6 +16,11 @@ priv fn reports_codex(data: std.json.Value) -> bool {
         if text_field(record, "effective_app") == "codex" || text_field(record, "app") == "codex" { return true }
     }
     false
+}
+
+priv fn needs_process(caption: Caption) -> bool {
+    !caption.codex && (caption.title == "Terminal" || shell_program(caption.title) ||
+        (caption.neovim && caption.title == "Neovim"))
 }
 
 priv fn shell_program(name: str) -> bool {
@@ -28,20 +34,22 @@ priv fn process_caption(data: std.json.Value) -> Caption {
     if process.is_null() { process = field(data, "child") }
     let name = text_field(process, "name")
     if name.is_empty() { return Caption { title: "Terminal" } }
-    let title = name.clone()
-    if shell_program(name) {
+    let neovim = name == "nvim" || name == "Neovim"
+    let title = if neovim { "Neovim" } else { name.clone() }
+    if shell_program(name) || neovim {
         let path = text_field(process, "cwd")
         let home = text_field(data, "home")
         if !home.is_empty() && path == home { path = "~" }
         else if !home.is_empty() && path.starts_with("$home/") { path = "~${path[home.len()..path.len()]}" }
-        if !path.is_empty() { title = "$name $path" }
+        if !path.is_empty() { title = "$title $path" }
     }
-    Caption { title: session_label(title, true), codex: name == "codex" }
+    Caption { title: session_label(title, true), codex: name == "codex", neovim }
 }
 
 priv fn terminal_caption(data: std.json.Value, reported: bool) -> Caption {
     let owner = text_field(field(data, "owner"), "name")
     let codex = owner == "codex" || reported
+    let neovim = !codex && (owner == "nvim" || owner == "Neovim")
     let title = text_field(data, "title").trim()
     // Codex rotates a braille spinner in OSC 0. The rail animates separately.
     if codex && title.len() >= 4 && title.byte(0) == 0xe2 && title.byte(1) >= 0xa0 &&
@@ -55,7 +63,8 @@ priv fn terminal_caption(data: std.json.Value, reported: bool) -> Caption {
         }
     }
     if title.is_empty() { title = if codex { "Codex" } else if owner.is_empty() { "Terminal" } else { owner.clone() } }
-    Caption { title: session_label(title, true), codex }
+    if neovim && title == "nvim" { title = "Neovim" }
+    Caption { title: session_label(title, true), codex, neovim }
 }
 
 pub fn Client.window_caption(c: Client) -> str {

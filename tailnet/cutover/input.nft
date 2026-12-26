@@ -1,0 +1,12 @@
+# Rex trusts source addresses only on decrypted traffic from blood0.
+table inet blood_rex {
+    chain rex_https {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "blood0" ip daddr 100.64.0.0/10 fib daddr type local tcp dport 443 redirect to :8443
+    }
+    chain input {
+        type filter hook input priority -100; policy accept;
+        iifname != "blood0" ip daddr 100.64.0.0/10 tcp dport 7297 drop
+        iifname != "blood0" ip saddr 100.64.0.0/10 tcp dport 7297 drop
+    }
+}

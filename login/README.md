@@ -10,7 +10,7 @@ First [try the native desktop](../GUIDE.md#set-up-and-install) from a text conso
 
 The installer’s username is preselected. Type your password and press **Enter** to open the Blood OS desktop. To use another account, click the name or press **Tab**, clear it with **Ctrl+U**, type the new name and press **Enter**. **Shift+Tab** also moves between fields. Editing the name erases the password. **Escape** clears the password or restores the original username while editing the name. Passwords clear after one minute of inactivity and on a console switch.
 
-The desktop opens a fresh Rex shell with the right sidebar visible. Type at the prompt or click a previous session to resume it. With no server, click **Rex** or press **Enter** for a local terminal. **Command+Space** switches between the desktop and Rex. **Ctrl+Alt+Esc** exits the desktop and logs out.
+Sign-in opens the desktop. Click **Rex** or press **Enter** to choose a session, or press **Command+N** to create one. With no server, click **Rex** or press **Enter** for a local terminal. **Command+Space** opens the launcher. **Ctrl+Alt+Esc** exits the desktop and logs out.
 
 Click **Sidebar** or press **Command+/** to show or hide sessions, hosts and blocks. Click **Search** to [search sessions](../GUIDE.md#run). Type to filter, then click a session or use the arrow keys and **Enter**.
 
@@ -54,6 +54,18 @@ Check that `--status` reports the graphical configuration, greeter files and tty
 
 The installer verifies tty2 first and leaves the current tty1 session running. It installs root-owned copies of the greeter, session launcher and font under `/usr/local/lib/blood-login`. The file `/etc/blood-login/account` contains the initially selected username. The tty1 override `80-blood-graphical.conf` runs the greeter when the service starts again. The existing `60-blood-login.conf` provides the text configuration. Both inherit the vendor getty unit’s VT settings.
 
+### Touch ID
+
+On Aurora with a working Apple fingerprint reader, build the greeter and installer above. Run `bin/blood-login --graphical --touch-id` as the regular desktop user, then check `bin/blood-login --status`. This stages the change for the next tty1 login. Keep tty2 available for recovery.
+
+The optional `/etc/pam.d/blood-touch-id` service accepts a fingerprint as an alternative to password authentication. It checks the shell, nologin and faillock restrictions and includes the usual `login` account and session rules. If you require additional authentication such as MFA in the `login` auth stack, leave this option disabled. The installer leaves the existing PAM files alone.
+
+1. At the greeter, select **Set up** (**Ctrl+E**) for the preselected account. Enter your password and press **Enter**. Setup requires a fresh password and returns to sign-in when finished.
+2. Rest the indicated index finger on the sensor. Lift and touch again at slightly different angles until the greeter confirms enrollment. Setup uses the right index finger first, then the left if the right is already enrolled. Press **Esc** to cancel. Existing fingerprints are shared with other fprintd applications.
+3. Select **Touch ID** (**Ctrl+T**) and touch the sensor. A scan lasts up to ten seconds. If the scan fails, enter your password. Aurora normally requires the password once after reboot and after a lockout.
+
+Run `bin/blood-login --no-touch-id` to remove the managed fingerprint policy. The controls disappear when the greeter restarts. This preserves enrolled prints. Reinstalling with plain `--graphical` keeps the current Touch ID setting.
+
 ### Check the display handoff
 
 The greeter starts as soon as tty1 and an active panel are available. On quiet boots, the kernel may defer connecting the framebuffer console until its first output. Blood requests that handoff and retries startup for up to six seconds. After authentication, Blood OS retries opening the display for up to two seconds. If only the GPU renderer fails, the desktop uses its CPU wallpaper. If the desktop cannot acquire the display, use text sign-in at the greeter or tty2.
@@ -67,7 +79,7 @@ journalctl -b _COMM=blood-os --grep='Blood OS:'
 
 ### Authentication and recovery
 
-The graphical greeter runs as a system process on tty1. It uses the existing `login` PAM service for authentication, account checks, credentials and session management. It handles one standard password prompt. Additional challenges, password changes, unsupported shells and graphics startup failures return to the standard login prompt. Graphical sessions support regular local Bash accounts on this system. The launcher runs with the signed-in account’s uid, gid and supplementary groups.
+The graphical greeter runs as a system process on tty1. Password sign-in uses the existing `login` PAM service for authentication, account checks, credentials and session management. It handles one standard password prompt. Additional challenges, password changes, unsupported shells and graphics startup failures return to the standard login prompt. Graphical sessions support regular local Bash accounts on this system. The launcher runs with the signed-in account’s uid, gid and supplementary groups.
 
 Press **Ctrl+Alt+Esc** at the sign-in screen for a text login. Press **Ctrl+Alt+F2** for the independent recovery console. The Apple function row may also require **Fn**. From tty2 or a remote terminal, run the following command to restore text sign-in for the next tty1 start.
 

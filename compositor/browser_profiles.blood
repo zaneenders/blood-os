@@ -1,0 +1,94 @@
+namespace desktop
+
+// Older releases named profiles after the display. A number here selects
+// one existing profile for the whole login. Never copy or merge live stores.
+priv fn legacy_profile_exists(dir: str, browser: str, id: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || id.len() != 1 || !"123456789".contains(id) { return false }
+    if browser == "chromium" {
+        return std.sys.Fs.exists("$dir/blood-os/chromium-$id/Local State") ?? false
+    }
+    if browser == "ladybird" {
+        return std.sys.Fs.exists("$dir/Ladybird/Profiles/blood-os-$id/Settings.json") ?? false
+    }
+    false
+}
+
+priv fn profile_modified(path: str) -> i64 needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return -1
+    if info.kind != .File || info.len == 0 { return -1 }
+    info.modified.ns
+}
+
+// Ladybird installs three bookmarks even in an untouched profile. Only
+// inspect the small starter file, and never record any bookmark contents.
+priv fn user_bookmarks(path: str, chromium: bool) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return false
+    if info.kind != .File || info.len == 0 { return false }
+    if info.len > 8192 { return true }
+    let data = std.sys.Fs.read_regular_bounded(path, 8192) ?? return false
+    let text = data.to_str() ?? return false
+    if chromium { return text.contains("\"url\"") }
+    let doc = std.json.Doc.parse(text) ?? return false
+    let items = doc.root().get("items") ?? return false
+    for i in 0..items.len() {
+        let item = items.at(i) ?? continue
+        let field = item.get("url") ?? return true
+        let url = field.as_str() ?? continue
+        if url != "https://ladybird.org/" && url != "https://github.com/LadybirdBrowser/ladybird" &&
+            url != "https://discord.com/invite/nvfjVJ4Svh" { return true }
+    }
+    false
+}
+
+priv fn discover_profile(dir: str, browser: str) -> str needs { std.sys.Fs } {
+    let chromium = browser == "chromium"
+    let shared = if chromium { "$dir/chromium/Local State" } else { "$dir/Ladybird/Profiles/blood-os/Settings.json" }
+    if profile_modified(shared) >= 0 { return "default" }
+    let best = "default"
+    let newest = -1i64
+    let bookmarked = false
+    for n in 1..10 {
+        if !legacy_profile_exists(dir, browser, "$n") { continue }
+        let root = if chromium { "$dir/blood-os/chromium-$n/Default" } else { "$dir/Ladybird/Profiles/blood-os-$n" }
+        let prefs = if chromium { "$root/Preferences" } else { "$root/Settings.json" }
+        let marks = if chromium { "$root/Bookmarks" } else { "$root/Bookmarks.json" }
+        let saved = user_bookmarks(marks, chromium)
+        let recent = profile_modified(prefs)
+        if saved { recent = std.num.max(recent, profile_modified(marks)) }
+        if recent < 0 || (bookmarked && !saved) { continue }
+        if (saved && !bookmarked) || recent > newest {
+            best = "$n"
+            newest = recent
+            bookmarked = saved
+        }
+    }
+    move best
+}
+
+priv fn selected_profile(dir: str, browser: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "default" }
+    let path = "$dir/blood-os/$browser-profile"
+    if std.sys.Fs.exists(path) ?? true {
+        let data = std.sys.Fs.read_regular_bounded(path, 32) ?? return "default"
+        let value = data.to_str() ?? return "default"
+        let id = value.trim()
+        if legacy_profile_exists(dir, browser, id) { return id.clone() }
+        return "default"
+    }
+    let id = discover_profile(dir, browser)
+    if id != "default" {
+        // Pin the decision once. If it cannot be saved, stay on the default.
+        std.sys.Fs.make_dir_all("$dir/blood-os") ?? return "default"
+        std.sys.Fs.write_atomic(path, "$id\n") ?? return "default"
+    }
+    move id
+}
+
+priv fn apply_browser_profiles(mut h: WayHost, dir: str) needs { std.sys.Fs } {
+    let chromium = selected_profile(dir, "chromium")
+    h.chromium_dir = if chromium == "default" { "" } else { "$dir/blood-os/chromium-$chromium" }
+    if !h.profile.is_empty() {
+        let ladybird = selected_profile(dir, "ladybird")
+        h.profile = if ladybird == "default" { LADYBIRD_PROFILE } else { "blood-os-$ladybird" }
+    }
+}

@@ -2,11 +2,16 @@ namespace desktop
 
 // The display owns this preference. Keep the system clock, login screen
 // and applications' environments independent of an individual desktop.
-priv fn zone_directory() -> str needs { std.sys.Env } {
+priv fn user_config_directory() -> str needs { std.sys.Env } {
     let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    if config.starts_with("/") { return "$config/blood-os" }
+    if config.starts_with("/") { return config }
     let home = std.sys.Env.var("HOME") ?? ""
-    if home.starts_with("/") { "$home/.config/blood-os" } else { "" }
+    if home.starts_with("/") { "$home/.config" } else { "" }
+}
+
+priv fn desktop_config_directory() -> str needs { std.sys.Env } {
+    let config = user_config_directory()
+    if config.is_empty() { "" } else { "$config/blood-os" }
 }
 
 priv fn load_zones(mut status: DesktopStatus, dir: str) needs { std.sys.Fs } {
@@ -39,7 +44,7 @@ priv fn save_zone(mut status: DesktopStatus, dir: str, name: str) -> bool needs 
 }
 
 priv fn update_zone(mut w: Workspace) needs { std.sys.Fs, std.sys.Env } {
-    if w.status.zones.is_empty() { load_zones(mut w.status, zone_directory()) }
+    if w.status.zones.is_empty() { load_zones(mut w.status, desktop_config_directory()) }
     let .Some(name) = std.mem.replace(mut w.status.requested_zone, .None) else { return }
-    if !save_zone(mut w.status, zone_directory(), name) { capture_notice(mut w, "Could not save time zone") }
+    if !save_zone(mut w.status, desktop_config_directory(), name) { capture_notice(mut w, "Could not save time zone") }
 }

@@ -25,7 +25,7 @@ test "group headings add sessions and retain complete names for rename and searc
     assert !actions_open(w) && !input_pending(w.views[w.active])
 }
 
-test "sidebar group and close controls are distinct and require explicit input" {
+test "sidebar session menu closes directly and the title command still confirms" {
     let w = pane_fixture()?
     w.session_id = "a"
     w.sidebar = local_sidebar(true)
@@ -37,13 +37,51 @@ test "sidebar group and close controls are distinct and require explicit input" 
     handle_key(mut w, terminal.KEY_END, 0, terminal.KEY_PRESS, .None)
     handle_key(mut w, terminal.KEY_PAGE_DOWN, 0, terminal.KEY_PRESS, .None)
     handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert w.panes.command == "session.close" && !pane_dialog(w) && !actions_open(w)
+    w.panes = PaneState {}
+    title_command(mut w, .CloseSession)
     assert pane_dialog(w) && dialog_menu(w).confirm == "Close all tabs for everyone" && !actions_open(w)
     assert !pane_pending(w)
     handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
     assert !actions_open(w) && w.sidebar.target is .None
-    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, right-3, 1)
-    assert w.actions.menu.kind == .Argument && w.actions.menu.items[0].id == "group.new"
-    handle_paste(mut w, "Work")
-    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
-    assert w.sidebar.query == "Work / Main" && w.sidebar.target == .Some("")
+    sidebar_mouse(mut w, terminal.MOUSE_MOVE, 0, right-12, 0)
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, right-12, 0)
+    assert !actions_open(w) && w.sidebar.create_group && w.sidebar.keep_open
+    assert w.sidebar.query.is_empty() && w.sidebar.target == .Some("")
+}
+
+test "generated group names avoid existing group prefixes" {
+    let sessions = std.json.Value.parse(r#"[{"session_id":"a","label":"quiet-meadow / Logs"}]"#)?
+    assert group_main_label("quiet-meadow", sessions) == "quiet-meadow-2 / Main"
+    assert group_main_label("blue-river", sessions) == "blue-river / Main"
+}
+
+test "collapsed two-tab session retains both windows and its close menu targets the whole session" {
+    let w = pane_fixture()?
+    w.session_id = "active"
+    w.sidebar = local_sidebar(true)
+    w.sidebar.programs.insert("active", [
+        ProgramRow { block: "first", caption: Caption { title: "One" }, activity: .Idle },
+        ProgramRow { block: "second", caption: Caption { title: "Two" }, activity: .Idle }])
+    let sessions = std.json.Value.parse(r#"[{"session_id":"prior","label":"Main"},{"session_id":"active","label":"Demo"}]"#)?
+    refresh_sessions(mut w.sidebar, "active", .Some(sessions), 1)
+    let count = w.sidebar.entries.len()
+    let col = w.cols-15
+    let row = 5u64
+    assert sidebar_hit(w, col, row) == .Some(2)
+    for folded in [true, false, true] {
+        sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, col, row)
+        assert w.sidebar.entries[2].folded == folded && w.layout.windows.len() == 2
+        assert w.sidebar.entries.len() == (if folded { count-1 } else { count })
+        assert !pane_pending(w) && !selecting_session(w.sidebar)
+    }
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 2, col, row)
+    let box = menu_geometry(w)
+    assert box.pixels && box.visible == 6 && box.height == 6*box.step+2*box.pad+3*box.gap
+    assert w.actions.menu.items[1].title == "Rename Session…"
+    assert !w.actions.menu.items[3].disabled && w.actions.menu.items[4].disabled
+    let bottom = popup_top(w.actions.menu, box, 5)+box.step/2
+    popup_mouse(mut w, box, box.x+20, bottom, true)
+    assert w.panes.command == "session.close" && w.panes.argument == close_scope(w, "session.close")
+    assert !pane_dialog(w) && !actions_open(w)
 }

@@ -1,0 +1,184 @@
+namespace blood_rex
+
+// Don't advertise a default that Rex configuration has unbound or replaced.
+priv fn tab_hint(w: Workspace, code: u32, mods: u8, command: str, label: str) -> str {
+    if !w.embedded { return "" }
+    if w.actions.keys.loaded {
+        let .Bound(i) = binding_hit(w, action_stroke(code, mods, .None, KeyOrigin {}), "") else { return "" }
+        if w.actions.keys.bindings[i].action != command { return "" }
+    }
+    label.clone()
+}
+
+priv fn tab_menu(mut w: Workspace, index: u64, col: u64, row: u64, close: bool) {
+    let e = w.sidebar.entries[index]
+    let target = ContextTarget { session: e.id.clone(), block: e.block.clone(), window: e.window.clone(),
+        label: e.caption.title.clone(), col, row }
+    if close {
+        w.sidebar.closing = move target
+        return
+    }
+    let menu = ActionMenu { kind: .Context, context: move target, target: active_block(w) }
+    let muted = w.sidebar.muted.contains(e.window)
+    let marked = w.sidebar.marked.contains(e.window)
+    menu.items.push(RexCommand { id: "tab.rename", title: "Rename Tab…" })
+    menu.items.push(RexCommand { id: "tab.mute", title: if muted { "Unmute Tab" } else { "Mute Tab" } })
+    menu.items.push(RexCommand { id: "tab.mark",
+        shortcut: tab_hint(w, 'u', terminal.MOD_ALT | terminal.MOD_SUPER, "client.tab.mark", "⌥⌘U"), title: if marked { "Mark as Read" } else { "Mark as Unread" } })
+    menu.items.push(RexCommand { id: "tab.up", title: "Move Tab Up",
+        shortcut: tab_hint(w, terminal.KEY_UP, terminal.MOD_CTRL | terminal.MOD_SHIFT, "client.tab.left", "⌃⇧▲"), disabled: e.slot <= 1 })
+    menu.items.push(RexCommand { id: "tab.down", title: "Move Tab Down",
+        shortcut: tab_hint(w, terminal.KEY_DOWN, terminal.MOD_CTRL | terminal.MOD_SHIFT, "client.tab.right", "⌃⇧▼"), disabled: e.slot >= e.total })
+    for session in local_sessions(w.sidebar.sessions, false) {
+        if session.id == e.id { continue }
+        let name = if session.suffix.is_empty() { session.label.clone() } else { "${session.label}  ${session.suffix}" }
+        menu.destinations.push(RexCommand { id: session.id.clone(), title: name })
+    }
+    if !menu.destinations.is_empty() {
+        menu.items.push(RexCommand { id: "tab.to", title: "Move to Session", shortcut: "›" })
+    }
+    menu.items.push(RexCommand { id: "tab.close", title: "Close Tab",
+        shortcut: tab_hint(w, 'w', terminal.MOD_ALT | terminal.MOD_SUPER, "client.tab.close", "⌥⌘W") })
+    begin_menu(mut w, move menu)
+}
+
+priv fn submit_tab_menu(mut w: Workspace, target: ContextTarget, op: str) {
+    let id = target.window
+    if id.is_empty() { return }
+    if op == "tab.mute" {
+        if !w.sidebar.muted.remove(id) { let _ = w.sidebar.muted.insert(id.clone()) }
+    } else if op == "tab.mark" {
+        if !w.sidebar.marked.remove(id) { let _ = w.sidebar.marked.insert(id.clone()) }
+    } else if op == "tab.rename" {
+        begin_menu(mut w, ActionMenu { kind: .Argument, context: target.clone(), target: active_block(w),
+            title: "Rename Tab", operation: "tab.rename", hint: target.label.clone(),
+            items: [RexCommand { id: "tab.rename", title: "Rename Tab" }] })
+    } else if op == "tab.to" {
+        let menu = ActionMenu { kind: .Targets, title: "Move to Session", operation: "tab.transfer",
+            context: target.clone(), target: active_block(w), hint: "Select destination" }
+        for session in local_sessions(w.sidebar.sessions, false) {
+            if session.id != target.session { choice(mut menu, session.id, session.label, session.suffix) }
+        }
+        if !menu.items.is_empty() { begin_menu(mut w, move menu) }
+    } else if op == "tab.transfer" && target.session == w.session_id && selected_window(w) == id {
+        queue_pane(mut w, "client.tab.transfer", target.value)
+    } else if op == "tab.close" && target.session == w.session_id && selected_window(w) == id {
+        title_command(mut w, .CloseTab)
+    } else {
+        w.sidebar.context = target.clone()
+        w.sidebar.context.operation = op.clone()
+    }
+    w.status_dirty = true
+}
+
+priv fn run_tab_action(mut c: RexControl, mut w: Workspace, task: ContextTarget)
+    needs { std.os.Libc, std.sys.Random } fails { RexError }
+{
+    if w.files.busy { fail pane_error("Finish the transfer first") }
+    let sid = quoted(task.session)
+    let params = "{\"session_id\":$sid}"
+    let op = task.operation
+    let layout = if op == "tab.confirm" || op == "tab.dismiss" {
+        rex_layout(field(rpc(mut c, "session.attach", params)?, "view"))
+    } else { rex_layout(rpc(mut c, "session.view", params)?) }
+    let slot = layout.slots.get_cloned(task.block) ?? 0
+    let n = layout.windows.len()
+    if slot == 0 || slot > n || layout.windows[slot-1].id != task.window {
+        fail pane_error("Tab changed. Choose again")
+    }
+    let args = "\"session_id\":$sid,\"window_id\":${quoted(task.window)}"
+    if op == "tab.close" {
+        let check = task.clone()
+        check.scope = layout_scope(task.session, layout, "")
+        confirm_context(mut w, check, "tab.confirm", "tab ${task.label}")
+        return
+    }
+    if op == "tab.confirm" || op == "tab.dismiss" {
+        if op == "tab.confirm" && (task.scope.is_empty() || task.scope != layout_scope(task.session, layout, "")) {
+            fail pane_error("Tab changed. Close cancelled")
+        }
+        let _ = rpc(mut c, "session.close_window", "{$args,\"undoable_for_secs\":30}")?
+        w.notice = "Closed. Super+Shift+T to undo for 30 seconds"
+    } else if op == "tab.rename" {
+        let _ = rpc(mut c, "session.set_window_label", "{$args,\"label\":${quoted(task.value)}}")?
+    } else if op == "tab.transfer" {
+        let _ = rpc(mut c, "session.transfer_window", "{$args,\"to_session_id\":${quoted(task.value)}}")?
+    } else if op == "tab.up" || op == "tab.down" {
+        let down = op == "tab.down"
+        if (down && slot == n) || (!down && slot == 1) { fail pane_error("Already at the edge") }
+        let before = if down { slot+1 } else { slot-2 }
+        let extra = if before == n { "" } else { ",\"before_window_id\":${quoted(layout.windows[before].id)}" }
+        let _ = rpc(mut c, "session.move_window", "{$args$extra}")?
+    }
+    if task.session == c.session || (op == "tab.transfer" && task.value == c.session) { c.changed = true }
+    c.sessions_changed = true
+    let _ = c.activity.stale.insert(task.session.clone())
+    c.activity.dirty = true
+    w.sidebar.discover = true
+}
+
+// Fall back to the searchable destination picker on small displays and long lists.
+priv fn destination_box(w: Workspace, parent: MenuGeometry) -> Option<MenuGeometry> {
+    let menu = w.actions.menu
+    let n = menu.destinations.len()
+    if menu.kind != .Context || n == 0 || n > w.rows || menu.selected >= menu.items.len() ||
+        menu.items[menu.selected].id != "tab.to" { return .None }
+    if parent.pixels {
+        let width = 24*w.cell_width
+        let x = if parent.x >= width { parent.x-width }
+            else if parent.x+parent.width+width <= w.cols*w.cell_width { parent.x+parent.width } else { return .None }
+        let height = n*parent.step+2*parent.pad
+        if height > w.rows*w.cell_height { return .None }
+        let y = std.num.min(popup_top(menu, parent, menu.selected)-parent.pad, w.rows*w.cell_height-height)
+        return .Some(MenuGeometry { x, y, width, height, step: parent.step, first: 0, visible: n,
+            pixels: true, pad: parent.pad })
+    }
+    let width = 26u64
+    let x = if parent.x >= width { parent.x-width }
+        else if parent.x+parent.width+width <= w.cols { parent.x+parent.width } else { return .None }
+    let step = if n*parent.step <= w.rows { parent.step } else { 1u64 }
+    let height = step*n
+    .Some(MenuGeometry { x, y: std.num.min(parent.y+parent.step*menu.selected, w.rows-height),
+        width, height, step, first: 0, visible: n })
+}
+
+priv fn pick_destination(mut w: Workspace, index: u64) {
+    let task = w.actions.menu.context.clone()
+    task.value = w.actions.menu.destinations[index].id.clone()
+    close_menu(mut w)
+    if tools_available(w) && !pane_pending(w) && !selecting_session(w.sidebar) {
+        submit_tab_menu(mut w, task, "tab.transfer")
+    }
+}
+
+priv fn destination_mouse(mut w: Workspace, parent: MenuGeometry, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    if w.actions.menu.destination is .None { return false }
+    let .Some(box) = destination_box(w, parent) else { return false }
+    if col < box.x || col >= box.x+box.width || row < box.y || row >= box.y+box.height { return false }
+    if row < box.y+box.pad || row+box.pad >= box.y+box.height { return true }
+    let index = (row-box.y-box.pad)/box.step
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        w.actions.mouse_down = true
+        pick_destination(mut w, index)
+    } else if kind == terminal.MOUSE_MOVE {
+        w.actions.menu.destination = .Some(index)
+        w.redraw = true
+    }
+    true
+}
+
+priv fn destination_key(mut w: Workspace, code: u32) -> bool {
+    if w.actions.menu.destinations.is_empty() { return false }
+    if destination_box(w, menu_geometry(w)) is .None { return false }
+    let .Some(i) = w.actions.menu.destination else {
+        if code != terminal.KEY_RIGHT { return false }
+        w.actions.menu.destination = .Some(0)
+        return true
+    }
+    if code == terminal.KEY_ENTER { pick_destination(mut w, i) }
+    else if code == terminal.KEY_UP { w.actions.menu.destination = .Some(if i == 0 { 0 } else { i-1 }) }
+    else if code == terminal.KEY_DOWN { w.actions.menu.destination = .Some(std.num.min(i+1, w.actions.menu.destinations.len()-1)) }
+    else if code == terminal.KEY_LEFT || code == terminal.KEY_ESCAPE { w.actions.menu.destination = .None }
+    else { return false }
+    true
+}

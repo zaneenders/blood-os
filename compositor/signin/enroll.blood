@@ -1,0 +1,97 @@
+namespace desktop
+
+priv fn enrollment_account(user: str) -> bool needs { AccountSys, std.mem.Arena, Login, std.Unsafe } {
+    let name = std.ffi.CStr.from_str(user) ?? return false
+    lookup_user(user, name) is .Some(_)
+}
+
+/// Only claim an unused index finger on a single reader. Never delete or
+/// replace a print, or guess when the device list is ambiguous.
+priv fn free_index(output: str, user: str) -> str {
+    if !output.starts_with("found 1 devices\n") { return "" }
+    if output.contains("\nUser $user has no fingers enrolled for ") { return "right-index-finger" }
+    if !output.contains("\nFingerprints for user $user on ") || !output.contains(" - #") { return "" }
+    if !output.contains("right-index-finger") { return "right-index-finger" }
+    if !output.contains("left-index-finger") { return "left-index-finger" }
+    ""
+}
+
+priv fn enroll_progress(output: str, hand: str) -> str {
+    let count = 0u64
+    let retry = false
+    for line in output.split("\n") {
+        if line == "Enroll result: enroll-stage-passed" { count += 1; retry = false }
+        else if line.starts_with("Enroll result: enroll-") { retry = true }
+    }
+    if retry { return "Lift and center your finger again" }
+    if count == 0 { return "Touch the sensor with your $hand index finger" }
+    if count == 1 { return "$hand index finger   ·   1 scan accepted" }
+    "$hand index finger   ·   $count scans accepted"
+}
+
+priv fn cancel_enroll() -> bool needs { Login, std.os.Libc, PrivateInput } {
+    if !foreground_vt(1) { return true }
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    let n = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) ?? return true
+    if n == 0 { return false }
+    let keys = [0u8; 128]
+    defer PrivateInput.erase(mut keys)
+    let size = std.os.Libc.read(0, mut keys) ?? return true
+    if size <= 0 { return true }
+    for code in keys[0..size.to_u64()] { if code == 1 { return true } }
+    false
+}
+
+priv fn enroll(mut s: SignIn, mut frame: Canvas, wall: Canvas, mut font: linuxvt.Typeface, clock: str) -> str
+    needs { std.sys.Process, Display, Login, std.os.Libc, PrivateInput, linuxvt.Fonts, std.Unsafe }
+{
+    if cancel_enroll() { return "Setup canceled" }
+    let list = std.sys.command("/usr/bin/fprintd-list")
+    list.args = [s.user.clone()]
+    list.env = .Some(["PATH=/usr/bin", "LC_ALL=C"])
+    list.timeout_ns = 5_000_000_000
+    let result = std.sys.Process.run_status(list) ?? return "Cannot read Touch ID status"
+    if !(result.status is .Code { code: 0 }) { return "Cannot read Touch ID status" }
+    let finger = free_index(result.stdout, s.user)
+    if finger.is_empty() { return "No available index finger or reader" }
+    let hand = if finger == "right-index-finger" { "right" } else { "left" }
+    let cmd = std.sys.command("/usr/bin/stdbuf")
+    cmd.args = ["-oL", "/usr/bin/fprintd-enroll", "-f", finger, s.user.clone()]
+    cmd.env = .Some(["PATH=/usr/bin", "LC_ALL=C"])
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null,
+        own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) ?? return "Cannot start Touch ID setup"
+    defer std.sys.IoChild.abort(move child)
+    s.setup = true
+    s.busy = true
+    let output = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + 120_000_000_000
+    let idle = std.perf.now_ns() + 15_000_000_000
+    loop {
+        if cancel_enroll() || Display.poll() != 0 { return "Setup canceled" }
+        let now = std.perf.now_ns()
+        if now >= deadline || now >= idle { return "Setup timed out" }
+        let text = output.to_str() ?? return "Setup failed"
+        let progress = enroll_progress(text, hand)
+        if s.progress != progress {
+            s.progress = progress
+            paint(mut frame, wall, mut font, s, clock)
+            Display.present(frame.pixels.view_of(), frame.width.to_u32())
+        }
+        let n = try { child.read_stdout_within(mut output, 100_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => return "Setup failed",
+        }
+        if n == 0 {
+            if (child.try_wait() ?? return "Setup failed") is .Some(status) {
+                if status is .Code { code: 0 } && text.contains("Enroll result: enroll-completed\n") {
+                    return "Fingerprint added. Try Touch ID."
+                }
+                return "Couldn’t add fingerprint. Try again."
+            }
+        } else {
+            if output.len() > 32768 { return "Setup failed" }
+            idle = now + 15_000_000_000
+        }
+    }
+}

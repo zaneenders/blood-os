@@ -46,6 +46,8 @@ priv fn client_commands(embedded: bool = true) -> Vec<RexCommand> {
 priv fn desktop_bindings() -> Vec<(str, str)> {
     [("cmd+k", "session.switch"), ("alt+cmd+n", "session.new.on_host"),
         ("alt+cmd+f", "client.sidebar.filter.focus"), ("alt+cmd+w", "client.tab.close"),
+        ("alt+cmd+u", "client.tab.mark"), ("ctrl+shift+up", "client.tab.left"),
+        ("ctrl+shift+down", "client.tab.right"),
         ("cmd+.", "client.sidebar.activity.toggle"), ("cmd+d", "pane.split.right"),
         ("shift+cmd+d", "pane.split.down"), ("shift+cmd+enter", "pane.zoom"),
         ("ctrl+tab", "client.tab.next"), ("ctrl+shift+tab", "client.tab.previous"),

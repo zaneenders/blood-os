@@ -54,23 +54,35 @@ priv fn mouse_input(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, 
     mouse_at(mut w, kind, button, col, row, mods, dx, dy)
 }
 
-priv fn mouse_at(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mods: u8, dx: u64, dy: u64) {
+priv fn mouse_at(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mods: u8, dx: u64, dy: u64,
+    scroll_pixels: u64 = 0) {
     if !w.sidebar.closing.block.is_empty() {
         if kind == terminal.MOUSE_RELEASE && button == 0 {
-            release_sidebar_close(mut w, col, row)
+            release_sidebar_close(mut w, col, row, dy)
             return
         }
         if kind == terminal.MOUSE_DRAG { return }
         w.sidebar.closing = ContextTarget {}
     }
-    if remote_blocked(w) || action_mouse(mut w, kind, button, col, row) { return }
+    if remote_blocked(w) || action_mouse(mut w, kind, button, col, row, dx, dy) { return }
+    if directory_only(w) && !pane_pending(w) {
+        if remote_click(mut w, kind, button, col, row) { return }
+        if w.sidebar.open { sidebar_mouse(mut w, kind, button, col, row, dy, scroll_pixels) }
+        let width = content_cols(w)
+        if kind == terminal.MOUSE_PRESS && button == 0 && width >= 24 && w.rows >= 7 &&
+            col >= width/2-10 && col < width/2+10 && row >= w.rows/2 && row < w.rows/2+2 {
+            if !w.sidebar.host.is_empty() { new_remote_session(mut w) }
+            else { new_sidebar_session(mut w, true) }
+        }
+        return
+    }
     if pane_pending(w) || w.panes.empty || !w.panes.confirm.is_empty() { return }
     if drag_pane(mut w, kind, button, col, row) || remote_click(mut w, kind, button, col, row) { return }
     if docked(w) {
         let inside = w.sidebar.open && col >= content_cols(w)
         let release = kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE
         if w.sidebar.open && (inside || kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE) {
-            sidebar_mouse(mut w, kind, button, col, row)
+            sidebar_mouse(mut w, kind, button, col, row, dy, scroll_pixels)
         }
         if inside && !release { return }
         if sidebar_focused(w) && !release {
@@ -79,7 +91,7 @@ priv fn mouse_at(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mod
             if w.sidebar.host.is_empty() && !selecting_session(w.sidebar) && kind == terminal.MOUSE_PRESS &&
                 button == 0 && pane_mode(w) {
                 pane_mouse(mut w, kind, button, col, row, mods, dx, dy)
-            } else if kind != terminal.MOUSE_MOVE { sidebar_mouse(mut w, kind, button, col, row) }
+            } else if kind != terminal.MOUSE_MOVE { sidebar_mouse(mut w, kind, button, col, row, dy, scroll_pixels) }
             return
         }
         terminal_mouse(mut w, kind, button, col, row, mods, dx, dy)
@@ -94,7 +106,7 @@ priv fn mouse_at(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, mod
         }
         if tab_at(w, col) is .Some(slot) { browse_slot(mut w, slot); return }
     }
-    if w.sidebar.open { sidebar_mouse(mut w, kind, button, col, row); return }
+    if w.sidebar.open { sidebar_mouse(mut w, kind, button, col, row, dy, scroll_pixels); return }
     terminal_mouse(mut w, kind, button, col, row, mods, dx, dy)
 }
 
@@ -111,7 +123,15 @@ priv fn view_mouse(mut w: Workspace, i: u64, kind: u8, button: u8,
     let cols = w.views[i].term.cols()
     if w.rex && kind == terminal.MOUSE_PRESS && button == 0 && mods == terminal.MOD_CTRL &&
         col < cols && row < rows && copy_terminal_link(mut w, i, col, row) { return }
-    if selection_mouse(mut w, i, kind, button, col, row, mods) { return }
+    if selection_mouse(mut w, i, kind, button, col, row, mods, dx, dy) { return }
+    forward_mouse(mut w, i, kind, button, col, row, mods, dx, dy)
+}
+
+priv fn forward_mouse(mut w: Workspace, i: u64, kind: u8, button: u8,
+    col: u64, row: u64, mods: u8, dx: u64, dy: u64)
+{
+    let rows = w.views[i].term.rows()
+    let cols = w.views[i].term.cols()
     let b = button.to_u64()
     if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_DRAG {
         if b >= 6 || w.views[i].pressed[b] is .None { return }

@@ -1,0 +1,215 @@
+/// Disclosure animation for the docked tree. Keep the header stationary,
+/// move the next sibling and dissolve the children over the same interval.
+namespace blood_rex
+
+pub const SIDEBAR_TICKS: u64 = 20
+
+priv struct RailMotion {
+    priv index: u64 = 0,
+    priv id: str = "",
+    priv tab: bool = false,
+    priv first: u64 = 0,
+    priv inset: u64 = 0,
+    priv width: u64 = 0,
+    priv top: u64 = 0,
+    priv bottom: u64 = 0,
+    priv before: u64 = 0,
+    priv after: u64 = 0,
+    priv position: u64 = 0,
+    priv scroll: u64 = 0,
+    priv start: Option<u64> = .None,
+    priv step: u64 = 0,
+    priv pixels: Vec<u32> = [],
+}
+
+/// Previews can wait for the inserted tabs to reach their final positions.
+pub fn Client.sidebar_animating(c: Client) -> bool { !c.state.sidebar.motion.pixels.is_empty() }
+
+// Return the first pixel below the heading and the start of its next
+// sibling. The first live tab shares a directory entry with its heading.
+priv fn rail_span(w: Workspace, layout: RailLayout, index: u64) -> (u64, u64) {
+    let panel = w.sidebar
+    let item = panel.entries[index]
+    let machine = machine_heading(item) || item.kind is .Host
+    let y = rail_start(w, layout, index)
+    let row = rail_row(panel, layout, index)
+    if layout.inset > 0 && index == sidebar_first(w) { row = trim_rail_row(row, layout.inset) }
+    let top = y+(if machine { row.height } else { row.header })
+    let end = y+row.height
+    for j in index+1..panel.entries.len() {
+        if end >= layout.bottom { break }
+        let child = panel.entries[j]
+        if machine {
+            if child.kind is .Host || child.kind is .AddHost || machine_heading(child) { break }
+        } else if item.kind is .Session {
+            if !child.continued || child.id != item.id { break }
+        } else if child.block.is_empty() || child.remote_session != item.remote_session ||
+            child.parent_host != item.parent_host { break }
+        end += rail_row(panel, layout, j).height
+    }
+    (top, std.num.min(end, layout.bottom))
+}
+
+// Copy just the visible part of the rail below the disclosure, once per
+// click. Normal terminal paints and idle frames need no extra pixel buffer.
+priv fn start_disclosure(mut w: Workspace, index: u64, tab: Option<(u64,bool)> = .None) {
+    let layout = rail_layout(w)
+    let first = sidebar_first(w)
+    let c = w.graphics.canvas
+    if !layout.tree || !w.sidebar.open || w.sidebar.host_picker || index < first ||
+        index >= w.sidebar.entries.len() || index >= first+sidebar_rows(w, true) ||
+        c.width != w.cols*w.cell_width || c.height != w.rows*w.cell_height { return }
+    let (top, end) = rail_span(w, layout, index)
+    let target = end
+    if tab is .Some((offset, adding)) {
+        if index == first && layout.inset > 0 { return }
+        top += offset*layout.pitch
+        end = if adding { top } else { top+layout.pitch }
+        target = if adding { top+layout.pitch } else { top }
+        if end > layout.bottom || target > layout.bottom { return }
+    }
+    if top >= layout.bottom { return }
+    let width = sidebar_cols(w)*c.cw-std.num.max(1u64, c.cw/8)
+    let pixels = Vec.filled<u32>((layout.bottom-top)*width, RAIL_BG)
+    for y in top..layout.bottom {
+        pixels.items.copy_from_slice((y-top)*width, c.pixels.view_of(), (y+1)*c.width-width, width)
+    }
+    w.sidebar.motion = RailMotion { index, id: w.sidebar.entries[index].id.clone(), first, inset: layout.inset,
+        width, top, bottom: layout.bottom, before: end, after: target, position: end, tab: tab.is_some(), pixels: move pixels }
+}
+
+// Watch real window IDs, ignoring title, status, pane-focus and split
+// updates. Animate a single insertion or removal only when its neighbours
+// keep their order and the affected session is already on screen.
+priv fn tab_change(mut w: Workspace, id: str, rows: Vec<ProgramRow>) {
+    if !w.sidebar.motion.pixels.is_empty() || w.sidebar.activity_view || !w.sidebar.query.is_empty() ||
+        w.sidebar.collapsed.contains(id) || rows.is_empty() || w.graphics.canvas.pixels.is_empty() { return }
+    let first = sidebar_first(w)
+    let entries = w.sidebar.entries
+    let index = for i in first..std.num.min(entries.len(), first+sidebar_rows(w)) {
+        if entries[i].kind is .Session && entries[i].id == id && !entries[i].continued { break i }
+    } else { return }
+    if entries[index].window.is_empty() { return }
+    let count = 1u64
+    while index+count < entries.len() && entries[index+count].continued { count += 1 }
+    let tabs = sidebar_windows(rows, w.sidebar.active_block)
+    let adding = tabs.len() == count+1
+    if !adding && count != tabs.len()+1 { return }
+    let common = std.num.min(count, tabs.len())
+    let at = 0u64
+    while at < common && tabs[at].window == entries[index+at].window { at += 1 }
+    for i in at..common {
+        let old = if adding { i } else { i+1 }
+        let next = if adding { i+1 } else { i }
+        if entries[index+old].window != tabs[next].window { return }
+    }
+    start_disclosure(mut w, index, .Some((at, adding)))
+}
+
+// A short ease-out, sampled at display ticks. Use the presentation clock so
+// the same frames can be stepped deterministically by the desktop driver.
+priv fn disclosure_progress(step: u64) -> u64 {
+    let curve = [0u64, 22, 53, 86, 117, 146, 169, 188, 203, 215, 224, 231, 237, 242, 246, 249, 251, 252, 253, 254, 255]
+    curve[std.num.min(step, SIDEBAR_TICKS)]
+}
+
+// The tab takes a moment to begin fading and disappears before the last
+// few pixels of the list settle. Do not use its opacity to position rows.
+priv fn child_opacity(step: u64) -> u32 {
+    let alpha = [255u32, 249, 229, 202, 169, 129, 89, 54, 27, 11, 5, 1, 0]
+    alpha[std.num.min(step, 12u64)]
+}
+
+priv fn advance_disclosure(mut w: Workspace, now: u64) {
+    if w.sidebar.motion.pixels.is_empty() { return }
+    let m = w.sidebar.motion
+    let start = m.start ?? now
+    let step = (std.num.max(now, start)-start)/16_000_000
+    let i = m.index
+    let layout = rail_layout(w)
+    if step >= SIDEBAR_TICKS || !layout.tree || !w.sidebar.open || w.sidebar.host_picker || !w.sidebar.query.is_empty() ||
+        layout.bottom != m.bottom || m.width+std.num.max(1u64, w.cell_width/8) != sidebar_cols(w)*w.cell_width ||
+        i >= w.sidebar.entries.len() || w.sidebar.entries[i].id != m.id || sidebar_first(w) > m.first {
+        w.sidebar.motion = RailMotion {}
+        w.status_dirty = true
+        return
+    }
+    let (_, after) = if m.tab { (m.top, m.after) } else { rail_span(w, layout, i) }
+    let progress = disclosure_progress(step)
+    let pos = (m.before*(255-progress)+after*progress+127)/255
+    if m.step != step || m.after != after { w.status_dirty = true }
+    // At the end of a long list, closing a group can bring earlier rows
+    // back into view. Slide the header down from its old screen position.
+    let shift = 0u64
+    if after <= m.before {
+        let offset = m.inset
+        for j in sidebar_first(w)..m.first { offset += rail_row(w.sidebar, layout, j).height }
+        shift = std.num.min(after, std.num.max(offset, layout.inset)-layout.inset)
+    }
+    w.sidebar.motion.scroll = (shift*(255-progress)+127)/255
+    w.sidebar.motion.start = .Some(start)
+    w.sidebar.motion.step = step
+    w.sidebar.motion.position = pos
+    w.sidebar.motion.after = after
+}
+
+priv fn draw_disclosure(mut c: Canvas, m: RailMotion, pitch: u64) {
+    if m.pixels.is_empty() || (m.before == m.after && m.scroll == 0) { return }
+    let x = c.width-m.width
+    let alpha = child_opacity(m.step)
+    if m.after > m.before {
+        // Reveal the new children behind the outgoing rows, including those
+        // which will end up below the visible list.
+        for y in m.top..m.after {
+            let at = y*c.width+x
+            for col in 0..m.width {
+                c.pixels[at+col] = composite(c.pixels[at+col], RAIL_BG, 255-alpha)
+            }
+        }
+        for y in m.position..m.bottom {
+            let src = (m.before-m.top+y-m.position)*m.width
+            let dst = y*c.width+x
+            if y >= m.after {
+                c.pixels.items.copy_from_slice(dst, m.pixels.view_of(), src, m.width)
+            } else {
+                for col in 0..m.width {
+                    let pixel = m.pixels[src+col]
+                    if pixel != RAIL_BG { c.pixels[dst+col] = pixel }
+                }
+            }
+        }
+        return
+    }
+    // Move the new rows down to their interpolated positions before
+    // compositing the fading old tabs. Copy bottom-up to avoid aliasing.
+    let dy = m.position-m.after
+    let row = Vec.filled<u32>(m.width, RAIL_BG)
+    if m.scroll != 0 {
+        for y in m.scroll..m.after {
+            row.items.copy_from_slice(0, c.pixels.view_of(), y*c.width+x, m.width)
+            c.pixels.items.copy_from_slice((y-m.scroll)*c.width+x, row.view_of(), 0, m.width)
+        }
+        fill_rect(mut c, x, m.after-m.scroll, m.width, m.scroll, RAIL_BG)
+    }
+    if dy != 0 {
+        for i in 0..m.bottom-m.position {
+            let to = (m.bottom-1-i)*c.width+x
+            row.items.copy_from_slice(0, c.pixels.view_of(), to-dy*c.width, m.width)
+            c.pixels.items.copy_from_slice(to, row.view_of(), 0, m.width)
+        }
+        fill_rect(mut c, x, m.after, m.width, dy, RAIL_BG)
+    }
+    if alpha == 0 { return }
+    let lift = pitch*(255-alpha.to_u64())/765
+    let from = std.num.max(m.top, m.after-m.scroll)
+    for y in std.num.min(from+lift, m.before)..m.before {
+        let src = (y-m.top)*m.width
+        let dst = (y-lift)*c.width+x
+        for col in 0..m.width {
+            let pixel = m.pixels[src+col]
+            if pixel != RAIL_BG {
+                c.pixels[dst+col] = composite(pixel, c.pixels[dst+col], alpha)
+            }
+        }
+    }
+}

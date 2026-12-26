@@ -6,10 +6,16 @@ namespace blood_rex
 priv enum MenuKind { Closed, Commands, Argument, Input, Pick, Dialog, Targets, Details, Context }
 
 priv struct ActionMenu {
+    priv destinations: Vec<RexCommand> = [],
+    priv unlit: bool = false,
+    priv dx: u64 = 0,
+    priv dy: u64 = 0,
+    priv destination: Option<u64> = .None,
     priv context: ContextTarget = ContextTarget {},
     priv kind: MenuKind = .Closed,
     priv title: str = "",
     priv hint: str = "",
+    priv hint_key: str = "Esc",
     priv source: str = "",
     priv confirm: str = "",
     priv query: str = "",
@@ -71,7 +77,12 @@ priv fn menu_filter(mut menu: ActionMenu) {
     for group in buckets { for i in group { menu.matches.push(i) } }
 }
 
+priv fn centered_prompt(menu: ActionMenu) -> bool {
+    menu.operation == "tab.rename" || menu.operation == "session.rename" || menu.operation == "host.connect"
+}
+
 priv fn close_menu(mut w: Workspace) {
+    if centered_prompt(w.actions.menu) { focus_terminal(mut w) }
     w.actions.menu = ActionMenu {}
     w.redraw = true
 }
@@ -79,6 +90,7 @@ priv fn close_menu(mut w: Workspace) {
 priv fn begin_menu(mut w: Workspace, move menu: ActionMenu) {
     w.actions.prefix.clear()
     if !w.actions.waiting { release_mouse(mut w.views[w.active]) }
+    menu.unlit = w.embedded && sidebar_popup(menu)
     menu.window = selected_window(w)
     menu.cursor = menu.query.len()
     menu_filter(mut menu)
@@ -105,6 +117,10 @@ priv fn show_commands(mut w: Workspace, local_files: bool) -> bool {
     let menu = ActionMenu { kind: .Commands, title: "Command Palette", hint: "Search commands",
         target: w.views[w.active].block_id.clone() }
     palette_commands(mut menu.items, w.embedded, local_files && local_hosts(w))
+    for i in 0..menu.items.len() {
+        let id = menu.items[i].id
+        if id.starts_with("pane.move.") { menu.items[i].disabled = pane_neighbor(w, id).is_empty() }
+    }
     let creator = w.views[w.active].creator
     if local_files {
         file_commands(mut menu.items, creator == "com.superlogical.terminal")
@@ -147,8 +163,22 @@ priv fn command_prompt(mut w: Workspace, item: RexCommand, previous: str) -> boo
     let hint = if previous.is_empty() { item.prompt.clone() } else { "New absolute path on this computer" }
     let menu = ActionMenu { kind: .Argument, title: item.title.clone(), hint, items: [item.clone()],
         first_arg: previous.clone(), target: w.views[w.active].block_id.clone() }
-    if item.id == "session.rename" { menu.query = w.session_label.clone() }
-    if item.id == "client.tab.rename" { menu.query = window_label(w, selected_slot(w)) }
+    if item.kind == .File && item.id == "host.connect" { menu.operation = "host.connect"; menu.confirm = "Enter a host URL to save and connect" }
+    if item.kind == .Local && item.id == "session.rename" {
+        if w.embedded {
+            menu.operation = "session.rename"
+            menu.context.session = w.session_id.clone()
+            menu.hint = w.session_label.clone()
+        } else { menu.query = w.session_label.clone() }
+    }
+    if item.kind == .Local && item.id == "client.tab.rename" {
+        let label = window_label(w, selected_slot(w))
+        if w.embedded {
+            menu.title = "Rename Tab"
+            menu.operation = "tab.rename"
+            menu.hint = if label.is_empty() { pane_name(w.views[w.active]) } else { label.clone() }
+        } else { menu.query = label.clone() }
+    }
     if item.id == "pane.rename" { menu.query = w.views[w.active].block_label.clone() }
     if server_path_prompt(w, menu) { menu.confirm = "Tab to browse" }
     menu.select_all = !menu.query.is_empty()
@@ -308,6 +338,13 @@ priv fn submit_menu(mut w: Workspace, confirm: bool) {
     let menu = w.actions.menu
     if menu.kind == .Targets {
         if menu.selected >= menu.matches.len() { return }
+        if menu.operation == "tab.transfer" {
+            let task = menu.context.clone()
+            task.value = menu.items[menu.matches[menu.selected]].id.clone()
+            close_menu(mut w)
+            submit_tab_menu(mut w, task, "tab.transfer")
+            return
+        }
         if menu.operation == "host.remove" { confirm_host_removal(mut w); return }
         let id = menu.items[menu.matches[menu.selected]].id.clone()
         if menu.path_command is .Some(_) { fill_path(mut w, id); return }
@@ -318,13 +355,37 @@ priv fn submit_menu(mut w: Workspace, confirm: bool) {
     }
     if menu.kind == .Argument {
         let request = menu.items[0]
-        if request.kind == .Local && (request.id == "group.new" || request.id == "group.add") {
+        if menu.operation == "host.connect" {
+            let address = menu.query.trim().clone()
+            if !address.is_empty() { connect_prompt(mut w, address) }
+            return
+        }
+        if menu.operation == "session.rename" {
+            let name = menu.query.trim().clone()
+            if name.is_empty() { return }
+            if std.text.char_count(name) > 128 { w.actions.menu.error = "Maximum 128 characters"; return }
+            let id = menu.context.session.clone()
+            close_menu(mut w)
+            w.sidebar.rename = Rename { id, name, submit: true, return_to_shell: true }
+            return
+        }
+        if request.id == "tab.rename" {
+            let name = menu.query.trim()
+            if std.text.char_count(name) > 128 { w.actions.menu.error = "Maximum 128 characters"; return }
+            let task = menu.context.clone()
+            task.value = name.clone()
+            task.operation = "tab.rename"
+            close_menu(mut w)
+            w.sidebar.context = move task
+            return
+        }
+        if request.kind == .Local && request.id == "group.add" {
             let name = menu.query.trim()
             if name.is_empty() || name.contains(" / ") || append_query("", name) != name {
                 w.actions.menu.error = "Enter one name, up to 128 characters"
                 return
             }
-            let label = if request.id == "group.new" { "$name / Main" } else { "${request.detail} / $name" }
+            let label = "${request.detail} / $name"
             if std.text.char_count(label) > 128 { w.actions.menu.error = "Full name exceeds 128 characters"; return }
             for session in local_sessions(w.sidebar.sessions) {
                 if session.label == label { w.actions.menu.error = "Session already exists"; return }
@@ -340,7 +401,7 @@ priv fn submit_menu(mut w: Workspace, confirm: bool) {
             w.actions.menu.error = "Maximum 64 bytes"
             return
         }
-        if menu.query.trim().is_empty() && menu.items[0].id != "client.label" { w.actions.menu.error = "Value required"; return }
+        if menu.query.trim().is_empty() && menu.operation != "tab.rename" && menu.items[0].id != "client.label" { w.actions.menu.error = "Value required"; return }
         if menu.items[0].id.ends_with(".rename") && menu.items[0].kind == .Local && std.text.char_count(menu.query.trim()) > 128 {
             w.actions.menu.error = "Maximum 128 characters"
             return
@@ -353,6 +414,7 @@ priv fn submit_menu(mut w: Workspace, confirm: bool) {
     }
     if menu.selected >= menu.matches.len() { return }
     let item = menu.items[menu.matches[menu.selected]].clone()
+    if item.disabled { return }
     if !same_close_target(w, item) { close_menu(mut w); action_notice(mut w, "Close target changed"); return }
     if !item.prompt.is_empty() { let _ = command_prompt(mut w, item, ""); return }
     run_palette_item(mut w, item, "", "")
@@ -369,11 +431,18 @@ priv fn menu_step(mut menu: ActionMenu, up: bool, amount: u64) {
         else { return }
     }
     menu.selected = next
+    menu.unlit = false
 }
 
 priv fn menu_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
     w.redraw = true
-    if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS { cancel_menu(mut w); return }
+    if kind == terminal.KEY_PRESS && destination_key(mut w, code) { return }
+    if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS {
+        if centered_prompt(w.actions.menu) && w.actions.menu.host.op == .Idle && !w.actions.menu.query.is_empty() {
+            clear_prompt(mut w.actions.menu)
+        } else { cancel_menu(mut w) }
+        return
+    }
     if w.actions.menu.host.op != .Idle { return }
     if kind == terminal.KEY_PRESS && code == terminal.KEY_TAB && mods == 0 && server_path_prompt(w, w.actions.menu) {
         w.actions.menu.complete_path = true
@@ -397,3 +466,10 @@ priv fn menu_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Optio
     if w.actions.menu.kind != .Context { edit_menu(mut w.actions.menu, code, mods, shifted) }
 }
 
+
+priv fn clear_prompt(mut menu: ActionMenu) {
+    menu.query = ""
+    menu.cursor = 0
+    menu.select_all = false
+    menu.error = ""
+}

@@ -103,7 +103,9 @@ priv fn float_press(mut w: Workspace, layer: PaneLayer, col: u64, row: u64) -> b
     }
     if !layer_has(layer, active_block(w)) { return true }
     if !resize && r.cols >= 7 && col + 6 >= r.x + r.cols {
-        queue_pane(mut w, if col + 3 >= r.x + r.cols { "pane.zoom" } else { "layer.minimize" }, "")
+        if col + 3 >= r.x + r.cols {
+            let _ = local_command(mut w, "layer.close", "close")
+        } else { queue_pane(mut w, "layer.minimize", "") }
     } else { w.panes.drag = .Some(.Float { id: layer.id.clone(), x: col, y: row, bounds: r, resize }) }
     true
 }
@@ -122,6 +124,16 @@ priv fn pane_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, m
     let layers = pane_grid(w, selected_slot(w))
     let press = kind == terminal.MOUSE_PRESS
     let left = press && button == 0
+    if press || kind == terminal.MOUSE_MOVE {
+        for chip in pane_chips(w) {
+            if !covers(chip.area, col, row) { continue }
+            if left {
+                focus_terminal(mut w)
+                queue_pane(mut w, "layer.restore", chip.layer)
+            }
+            return
+        }
+    }
     // Capture is tied to the terminal that got the press. Never release a
     // button in another shell, even if it currently covers the pointer.
     if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_DRAG {
@@ -153,6 +165,7 @@ priv fn pane_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, m
                 if sidebar_focused(w) { focus_terminal(mut w); return }
             }
             if heading {
+                if press && button == 2 && w.embedded { pane_menu(mut w, col, row); return }
                 if left && col + 4 >= r.x + r.cols { queue_pane(mut w, "pane.zoom", "") }
                 return
             }
@@ -161,4 +174,24 @@ priv fn pane_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64, m
         }
         return
     }
+}
+
+// True means a divider that moves vertically.
+pub fn Client.resize_axis(c: Client, x: u64, y: u64) -> Option<bool> {
+    let w = c.state
+    if w.views.is_empty() || !w.rex || actions_open(w) || pane_dialog(w) { return .None }
+    if w.panes.drag is .Some(.Split(border)) { return .Some(border.vertical) }
+    if !pane_mode(w) { return .None }
+    let col = x/w.cell_width
+    let row = y/w.cell_height
+    let layers = pane_grid(w, selected_slot(w))
+    for n in 0..layers.len() {
+        let layer = layers[layers.len()-1-n]
+        if !covers(layer.area, col, row) { continue }
+        for border in layer.borders {
+            if covers(border.area, col, row) { return .Some(border.vertical) }
+        }
+        break
+    }
+    .None
 }

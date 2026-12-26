@@ -118,10 +118,13 @@ priv fn nested_loop(mut w: Workspace, mut transport: blood_rex.Transport, mut ho
     prepare_way(mut wl, mut w, mut transport, opts)?
     let clips = start_clipboard(mut w, mut transport)
     defer close_clipboard(move clips)
+    let indexes = Vec.new_linear<IndexJob>()
+    defer close_indexes(move indexes)
     let radios = Vec.new_linear<RadioJob>()
     defer close_radios(move radios)
+    w.status.prefs = read_preferences(desktop_config_directory())
     let wall = canvas(w)
-    wallpaper(mut wall)
+    software_wallpaper(mut wall)
     let frame = canvas(w)
     let out = std.bytes.Bytes.new()
     let input: [u8; 8192] = [0u8; 8192]
@@ -133,6 +136,9 @@ priv fn nested_loop(mut w: Workspace, mut transport: blood_rex.Transport, mut ho
             desktop_turn(mut w, mut transport, host.now(), spaces.is_empty())
         }
         way_turn(mut wl, mut w, host.now())
+        refresh_catalog(mut w, mut transport, wl, spaces, mut indexes, host.now())
+        preference_turn(mut w, mut wall)
+        update_occupancy(mut w, w.space, transport.active() || w.way.front != 0)
         clipboard_turn(mut clips, mut w, mut wl, host.now())
         radio_turn(mut radios, mut w, host.now())
         flush_desktop(mut w, mut spaces)
@@ -148,7 +154,12 @@ priv fn nested_loop(mut w: Workspace, mut transport: blood_rex.Transport, mut ho
             w.redraw = false
         }
         host.sync_input_deadline(edge.stream.deadline)
-        wait_way(wl, transport, w, -1, edge.stream.deadline, clips)
+        let due = edge.stream.deadline
+        if !indexes.is_empty() {
+            let index_due = host.now()+10_000_000
+            if due == 0 || index_due < due { due = index_due }
+        }
+        wait_way(wl, transport, w, -1, due, clips)
         let n = host.read(host.now(), mut input)
         if n < 0 { return }
         if n > 0 || edge.stream.deadline != 0 {

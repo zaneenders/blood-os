@@ -70,11 +70,12 @@ priv fn float_heading(mut c: Canvas, area: CellRect, title: str) needs { Glyphs 
     let edge = std.num.max(1u64, c.cw/8)
     fill_rect(mut c, right - 5*c.cw, y + c.ch/2, c.cw, edge, RAIL_MUTED)
     let side = std.num.min(c.cw*2, c.ch)
-    rail_stroke(mut c, right - 2*c.cw, y + (c.ch - side)/2, side, [5,19, 19,5, 19,15, 19,5, 9,5], RAIL_MUTED)
+    rail_stroke(mut c, right - 2*c.cw, y + (c.ch - side)/2, side, [5,19, 19,5], RAIL_TEXT)
+    rail_stroke(mut c, right - 2*c.cw, y + (c.ch - side)/2, side, [5,5, 19,19], RAIL_TEXT)
 }
 
 priv fn native_layers(mut w: Workspace) needs { Glyphs } {
-    let layers = pane_grid(w, selected_slot(w))
+    let layers = pane_grid(w, selected_slot(w), true)
     let show_cursor = !sidebar_focused(w) && !actions_open(w) && !pane_dialog(w)
     for layer in layers {
         if layer.floating && layer.area.rows > 1 {
@@ -114,6 +115,16 @@ priv fn native_layers(mut w: Workspace) needs { Glyphs } {
             fill_rect(mut w.graphics.canvas, x, y + height - edge, width, edge, 0xff655578)
             let grip = std.num.min(w.cell_width, w.cell_height)
             rail_stroke(mut w.graphics.canvas, x + width - grip, y + height - grip, grip, [4,21,21,4], RAIL_ACTIVE)
+        }
+    }
+    for chip in pane_chips(w) {
+        let title = chip_title(w.views[chip.index])
+        let r = chip.area
+        let x = (r.x + w.graphics.canvas.left)*w.cell_width
+        let y = (r.y + w.graphics.canvas.top)*w.cell_height
+        pill(mut w.graphics.canvas, x, y, r.cols*w.cell_width, w.cell_height, 0xff514566)
+        if r.cols > 2 {
+            rail_line(mut w.graphics.canvas, x+w.cell_width, y, r.cols-2, title, "", RAIL_TEXT, true)
         }
     }
     if w.panes.guide is .Some(r) {

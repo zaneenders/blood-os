@@ -77,7 +77,7 @@ test "the Codex badge stays in place while only the trailing dots change and sto
             entry.activity = if phase == 0 { .Idle } else { .Working }
             let c = Canvas { width: 300, height: 60, cw: 10, ch: 20,
                 pixels: Vec.filled<u32>(300*60, RAIL_BG) }
-            session_group(mut c, Sidebar { phase }, entry, 0, 0, 30, 3, true, false)
+            session_group(mut c, Sidebar { phase }, entry, 0, 0, 30, RailRow { height: 60, header: 20 }, 40, true, false)
             assert c.pixels.contains(0xfff8f8f9)
             assert !frames.contains(c.pixels)
             frames.push(move c.pixels)
@@ -102,27 +102,33 @@ test "rename keeps duplicate session IDs stable, handles Unicode and never types
     assert c.actions_open()
     c.key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, .None)
     c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
-    assert c.state.sidebar.rename.id == "a" && c.state.sidebar.target is .None
+    assert c.state.actions.menu.context.session == "a" && c.state.sidebar.target is .None
+    let box = menu_geometry(c.state)
+    assert menu_line(c.state.actions.menu, box, 2).text == "Type a new session name"
     c.paste("café図\nhidden")
     c.key(terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS, .None)
-    assert c.state.sidebar.rename.name == "café"
+    assert c.state.actions.menu.query == "café"
     c.key(terminal.KEY_LEFT, 0, terminal.KEY_PRESS, .None)
     c.paste("图")
-    assert c.state.sidebar.rename.name == "caf图é"
+    assert c.state.actions.menu.query == "caf图é"
     c.key(terminal.KEY_DELETE, 0, terminal.KEY_PRESS, .None)
-    assert c.state.sidebar.rename.name == "caf图"
+    assert c.state.actions.menu.query == "caf图"
     c.state.sidebar.sessions = std.json.Value.parse(r#"[{"session_id":"b","label":"work"},{"session_id":"a","label":"work"}]"#)?
     build_directory(mut c.state.sidebar, "b")
-    assert c.state.sidebar.rename.id == "a" && c.state.sidebar.selected == 2
+    assert c.state.actions.menu.context.session == "a"
+    assert menu_line(c.state.actions.menu, box, 2).text == "Rename to caf图"
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+    assert c.renaming() && c.state.actions.menu.query.is_empty()
     c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
     assert !c.search_focused() && c.take_input().is_empty()
     c.mouse(terminal.MOUSE_PRESS, 2, 980, 120, 0)
     c.key(terminal.KEY_DOWN, 0, terminal.KEY_PRESS, .None)
     c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
-    assert c.state.sidebar.rename.id == "a"
+    assert c.state.actions.menu.context.session == "a"
     c.key(' ', 0, terminal.KEY_PRESS, .None)
     c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
-    assert !c.state.sidebar.rename.submit && !c.state.sidebar.rename.error.is_empty()
+    assert !c.state.sidebar.rename.submit && c.renaming()
+    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
     c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
     c.search_sessions()
     c.paste("wor")
@@ -133,7 +139,7 @@ test "rename keeps duplicate session IDs stable, handles Unicode and never types
     assert c.search_focused() && c.search_query() == "wor"
     c.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
     c.key('r', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
-    assert c.state.sidebar.rename.id == "b" && c.state.sidebar.rename.name == "work"
+    assert c.state.actions.menu.context.session == "b" && c.state.actions.menu.hint == "work"
     c.key('z', terminal.MOD_SHIFT, terminal.KEY_PRESS, .Some('Z'))
     c.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
     assert c.state.sidebar.rename.name == "Z" && c.state.sidebar.rename.submit

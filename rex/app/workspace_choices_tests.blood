@@ -65,6 +65,21 @@ test "window, pane and session pickers keep stable targets through filtering and
             assert w.actions.menu.items.len() == 1 && w.actions.menu.items[0].id == other.session
             handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
             assert !actions_open(w) && !pane_pending(w)
+            // Move the only tab in To back into From. The client should
+            // follow the original block even though To is now empty.
+            let opts = RexOptions { path: socket.clone(), cwd: home.clone() }
+            let from = c.session.clone()
+            w.sidebar.target = .Some(other.session.clone())
+            switch_session(mut c, mut w, mut streams, opts)?
+            let moved = active_block(w)
+            let jobs = Vec.new_linear<DirectoryJob>()
+            defer stop_directory(move jobs)
+            assert local_command(mut w, "client.tab.transfer", "")
+            assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
+            assert w.actions.menu.items[0].id == from
+            submit_menu(mut w, false)
+            let _ = rex_connected_turn(mut c, mut w, mut streams, mut jobs, opts, std.perf.now_ns())?
+            assert !w.done && c.session == from && active_block(w) == moved
         } catch {
             RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
         }

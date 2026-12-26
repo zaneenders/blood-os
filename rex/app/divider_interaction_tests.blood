@@ -1,0 +1,52 @@
+namespace blood_rex
+
+test "divider pointer drag previews both panes before committing their sizes to Rex" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys,
+        std.os.Libc, std.sys.Random.Live, std.Unsafe, pty.PtySys, std.sys.SystemStdio } {
+        let temp = std.test.TempDir.new_in("/tmp", "rex-divider")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let path = "$home/rex.sock"
+        let server = test_server(home, path)?
+        defer stop_test_server(move server)
+        let c = connect_app(path)?
+        defer close_control(move c)
+        let streams = Vec.new_linear<RexStream>()
+        defer close_streams(move streams)
+        let app = Client { state: embedded_grid(101, 35, 12, 23) }
+        let opts = RexOptions { path: path.clone(), selection: "Drag", create: true, cwd: home.clone() }
+        try {
+            begin_session(mut c, mut app.state, opts)?
+            sync_rex(mut c, mut app.state, mut streams, home)?
+            let left = active_block(app.state)
+            test_pane_command(mut c, mut app.state, mut streams, "pane.split.right", "")?
+            let right = active_block(app.state)
+            assert left != right && last_tab(app.state) == 1
+            let observer = connect_control(path)?
+            defer close_control(move observer)
+            let other = Workspace {}
+            let _ = attach_rex(mut observer, mut other, RexOptions { exact: true, selection: c.session.clone() })?
+            app.mouse(terminal.MOUSE_PRESS, 0, 100, 80, 0)
+            app.mouse(terminal.MOUSE_RELEASE, 0, 100, 80, 0)
+            sync_rex(mut c, mut app.state, mut streams, home)?
+            assert observed_layout(mut observer)?.focused == left
+            assert app.resize_axis(50*12, 80) == .Some(false)
+            app.mouse(terminal.MOUSE_PRESS, 0, 50*12, 80, 0)
+            for x in [55u64, 63u64, 60u64] {
+                app.mouse(terminal.MOUSE_DRAG, 0, x*12, 80, 0)
+                let preview = pane_grid(app.state, 1, true)
+                assert preview[0].panes[0].area.cols == x
+                assert preview[0].panes[1].area.cols == 100-x
+                assert number_field(terminal_rpc(mut observer, left, "size", "{}")?, "columns") == 50
+            }
+            app.mouse(terminal.MOUSE_RELEASE, 0, 60*12, 80, 0)
+            let _ = service_panes(mut c, mut app.state, mut streams, home, std.perf.now_ns())?
+            sync_rex(mut c, mut app.state, mut streams, home)?
+            assert number_field(terminal_rpc(mut observer, left, "size", "{}")?, "columns") == 60
+            assert number_field(terminal_rpc(mut observer, right, "size", "{}")?, "columns") == 40
+            assert observed_layout(mut observer)?.focused == left
+        } catch {
+            RexError { message, .. } => { std.sys.Stdio.eprintln(message); assert false },
+        }
+    }
+}

@@ -1,0 +1,38 @@
+namespace desktop
+
+test "Touch ID only starts for the configured user, wipes passwords and keeps setup separate" {
+    provide { PrivateInput } {
+        let s = sign_in(480, 360, "alex")
+        let field = [0u8; 512]
+        form_key(mut s, mut field, 't', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+        assert !s.busy
+        s.touch = true
+        append_scalar(mut s, mut field, 'a')
+        click_control(mut s, mut field, .Setup)
+        assert s.setup && !s.scanning && !s.busy && field == [0u8; 512]
+        form_key(mut s, mut field, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+        assert !s.busy
+        form_key(mut s, mut field, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert !s.setup
+        append_scalar(mut s, mut field, 'b')
+        click_control(mut s, mut field, .Touch)
+        assert s.busy && s.scanning && !s.setup && field == [0u8; 512]
+        clear_entry(mut s, mut field)
+        s.user = "someone"
+        form_key(mut s, mut field, 'e', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+        assert !s.setup && !touch_controls(s)
+    }
+}
+
+test "Touch ID enrollment preserves occupied slots and rejects unknown device output" {
+    let empty = "found 1 devices\nUser alex has no fingers enrolled for Apple."
+    let right = "found 1 devices\nFingerprints for user alex on Apple (press):\n - #0: right-index-finger\n"
+    assert free_index(empty, "alex") == "right-index-finger"
+    assert free_index(right, "alex") == "left-index-finger"
+    assert free_index("$right - #1: left-index-finger\n", "alex") == ""
+    assert free_index(empty, "jane") == ""
+    assert free_index("Permission denied", "alex") == ""
+    let scan = "Enroll result: enroll-stage-passed\n"
+    assert enroll_progress("$scan$scan", "left").contains("2 scans")
+    assert enroll_progress("${scan}Enroll result: enroll-retry-scan\n", "left").contains("Lift")
+}

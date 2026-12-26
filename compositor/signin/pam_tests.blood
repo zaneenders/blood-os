@@ -1,5 +1,25 @@
 namespace desktop
 
+test "Aurora password notices survive the PAM conversation without granting access" {
+    provide { Login, Pam, std.Unsafe } {
+        let t = Transaction { data: Login.alloc(1, std.mem.size_of<Challenge>()) }
+        defer end_transaction(mut t)
+        let info = Login.alloc(1, std.mem.size_of<Message>())
+        let list = Login.alloc(1, 8)
+        let out = Login.alloc(1, 8)
+        defer Login.free(info)
+        defer Login.free(list)
+        defer Login.free(out)
+        std.ffi.MutPtr.from_raw<u64>(list).write(info)
+        std.ffi.MutPtr.from_raw<Message>(info).write(Message { style: 3,
+            text: c"Your password is required to enable Touch ID.".as_ptr() })
+        assert login_message(1, list, out, t.data) == 0
+        Login.free(std.ffi.Ptr.from_raw<u64>(out).read())
+        assert std.ffi.Ptr.from_raw<Challenge>(t.data).read().password_required == 1
+        assert !t.authenticated && !t.answered
+    }
+}
+
 priv extern service TestPam {
     fn start(service: std.ffi.CStr, name: std.ffi.CStr, conv: Conversation, config: std.ffi.CStr,
         mut handle: u64) -> i32 = "pam_start_confdir";

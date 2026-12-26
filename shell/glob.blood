@@ -1,0 +1,117 @@
+namespace blood_shell
+
+// Locations of unquoted metacharacters in the expanded argument. Literal
+// characters from variables, command output and quotes have no special meaning.
+priv struct Pattern { priv op: u8, priv index: u64, priv wild: Vec<u64> }
+
+priv const META: u32 = 0x110000
+
+priv fn match_class(pattern: Vec<u32>, start: u64, c: u32) -> (bool, u64) {
+    let i = start+1
+    let negated = i < pattern.len() && pattern[i] == META + '!'
+    if negated { i += 1 }
+    let first = i
+    let matched = false
+    while i < pattern.len() {
+        if i > first && pattern[i] == META + ']' { return (matched != negated, i+1) }
+        let lo = pattern[i] % META
+        i += 1
+        if i+1 < pattern.len() && pattern[i] == META + '-' && pattern[i+1] != META + ']' {
+            if c >= lo && c <= pattern[i+1] % META { matched = true }
+            i += 2
+        } else if c == lo { matched = true }
+    }
+    (c == '[', start+1)
+}
+
+// Keep one retry position for the last star instead of recursively trying
+// all partitions of the filename. A question mark consumes one Unicode scalar.
+priv fn glob_matches(pattern: Vec<u32>, name: str) -> bool {
+    if name.starts_with(".") && pattern[0] != '.' { return false }
+    let chars = Vec.new<u32>()
+    for c in name.chars() { chars.push(c + 0u32) }
+    let p = 0u64
+    let i = 0u64
+    let retry = 0u64
+    let next = 0u64
+    while i < chars.len() {
+        if p < pattern.len() {
+            let token = pattern[p]
+            if token == META + '*' { p += 1; retry = p; next = i; continue }
+            if token == META + '[' {
+                let (ok, end) = match_class(pattern, p, chars[i])
+                if ok { p = end; i += 1; continue }
+            } else if token == META + '?' || token % META == chars[i] { p += 1; i += 1; continue }
+        }
+        if retry == 0 { return false }
+        next += 1
+        i = next
+        p = retry
+    }
+    while p < pattern.len() && pattern[p] == META + '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn glob_paths(word: str, wild: Vec<u64>) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { Syntax } {
+    let paths: Vec<str> = [""]
+    let offset = 0u64
+    let mark = 0u64
+    for part in word.split("/") {
+        let more = offset+part.len() < word.len()
+        let suffix = if more { "/" } else { "" }
+        let pattern = Vec.new<u32>()
+        let active = false
+        for c in part.chars() {
+            if mark < wild.len() && offset == wild[mark] {
+                pattern.push(META + c)
+                if c == '*' || c == '?' || c == '[' { active = true }
+                mark += 1
+            } else { pattern.push(c + 0u32) }
+            offset += if c < 128 { 1u64 } else if c < 2048 { 2u64 } else if c < 65536 { 3u64 } else { 4u64 }
+        }
+        offset += 1
+        let found = Vec.new<str>()
+        for prefix in paths {
+            if !active {
+                let path = "$prefix$part$suffix"
+                if std.sys.Fs.exists(path) ?? false { found.push(move path) }
+                continue
+            }
+            let entries = std.os.list_dir(if prefix.is_empty() { "." } else { prefix }) ?? continue
+            for entry in entries {
+                if !glob_matches(pattern, entry.name) { continue }
+                let path = "$prefix${entry.name}$suffix"
+                if more && !(std.sys.Fs.exists(path) ?? false) { continue }
+                if found.len() >= 65536 { fail Syntax { reason: "too many wildcard matches" } }
+                found.push(move path)
+            }
+        }
+        paths = move found
+        if paths.is_empty() { return [word.clone()] }
+    }
+    paths.sort()
+    paths
+}
+
+priv fn expand_patterns(mut stage: Stage) needs { std.sys.Fs, std.os.Libc } fails { Syntax } {
+    if stage.patterns.is_empty() { return }
+    let args = Vec.new<str>()
+    let at = 0u64
+    for pattern in stage.patterns {
+        if pattern.op != 0 {
+            let path = if pattern.op == '<' { stage.input ?? "" }
+                else if pattern.op == '>' { stage.output ?? "" } else { stage.stderr ?? "" }
+            let matches = glob_paths(path, pattern.wild)?
+            if matches.len() != 1 { fail Syntax { reason: "ambiguous redirect" } }
+            if pattern.op == '<' { stage.input = .Some(matches[0].clone()) }
+            else if pattern.op == '>' { stage.output = .Some(matches[0].clone()) }
+            else { stage.stderr = .Some(matches[0].clone()) }
+        } else {
+            while at < pattern.index { args.push(stage.args[at].clone()); at += 1 }
+            for path in glob_paths(stage.args[at], pattern.wild)? { args.push(path.clone()) }
+            at += 1
+        }
+    }
+    while at < stage.args.len() { args.push(stage.args[at].clone()); at += 1 }
+    stage.args = move args
+}

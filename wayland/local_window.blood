@@ -89,13 +89,14 @@ pub fn Server.hide_local(mut s: Server) needs { std.os.Libc } {
 
 // Compare the final pixels, including overlays and the sidebar. A contiguous
 // band keeps both the shared-memory write and the damage request bounded.
-priv fn changed_rows(s: Server, pixels: [u32], width: u64, height: u64) -> (u64, u64) needs { Linux } {
+priv fn changed_rows(s: Server, pixels: [u32], width: u64, height: u64, band: Option<(u64,u64)>) -> (u64, u64) needs { Linux } {
     for c in s.peers {
         if !c.local_window || c.surfaces.is_empty() { continue }
         let old = c.surfaces[0].pixels.view_of()
         if old.len != pixels.len { break }
         let first = 0u64
         let end = height
+        if band is .Some((a,b)) && a < b && b <= height { first = a; end = b }
         while first < end {
             let at = first*width
             if Linux.compare(old[at..at+width], pixels[at..at+width], width*4) != 0 { break }
@@ -111,7 +112,8 @@ priv fn changed_rows(s: Server, pixels: [u32], width: u64, height: u64) -> (u64,
     (0, height)
 }
 
-pub fn Server.present_local(mut s: Server, title: str, app: str, width: u32, height: u32, pixels: [u32]) -> bool
+pub fn Server.present_local(mut s: Server, title: str, app: str, width: u32, height: u32, pixels: [u32],
+    band: Option<(u64,u64)> = .None) -> bool
     needs { Linux, std.os.Libc }
 {
     if width == 0 || height == 0 || width.to_u64()*height.to_u64() != pixels.len || pixels.len > PIXEL_LIMIT { return false }
@@ -133,7 +135,7 @@ pub fn Server.present_local(mut s: Server, title: str, app: str, width: u32, hei
             s.window.height = height
         } else if !s.window.released { fail bad("window buffer still in use") }
         let (first, end) = if resize { (0u64, height.to_u64()) }
-            else { changed_rows(s, pixels, width.to_u64(), height.to_u64()) }
+            else { changed_rows(s, pixels, width.to_u64(), height.to_u64(), band) }
         s.window.first = first*width.to_u64()
         s.window.end = end*width.to_u64()
         if first == end { return true }

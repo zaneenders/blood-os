@@ -40,6 +40,9 @@ test "the public socket supports discovery, xdg configure, shm, presentation and
         event(mut socket, 3, 0, [7])
         event(mut socket, 5, 2, [8,7])
         event(mut socket, 8, 1, [9])
+        fake_bind(mut socket, 11, "zxdg_decoration_manager_v1", 1, 14)
+        event(mut socket, 14, 1, [15,9])
+        event(mut socket, 14, 0, [])
         event(mut socket, 7, 6, [])
         event(mut socket, 1, 0, [10])
         send_pending(mut socket, p, -1)?
@@ -50,6 +53,8 @@ test "the public socket supports discovery, xdg configure, shm, presentation and
         assert event_at(socket.rx.view_of(), 10, 0)?.is_some()
         let .Some(off) = event_at(socket.rx.view_of(), 8, 0)? else { fail bad("missing configure") }
         let token = std.bytes.load_u32_le(socket.rx.view_of(), off)
+        let .Some(mode) = event_at(socket.rx.view_of(), 15, 0)? else { fail bad("missing frame mode") }
+        assert mode < off && std.bytes.load_u32_le(socket.rx.view_of(), mode) == 2
         socket.rx.clear()
         event(mut socket, 8, 4, [token])
         // Four bytes of leading padding and four bytes between scan lines.
@@ -83,6 +88,32 @@ test "the public socket supports discovery, xdg configure, shm, presentation and
         assert receive(mut socket, p)?
         let .Some(when) = event_at(socket.rx.view_of(), 12, 0)? else { fail bad("missing frame callback") }
         assert std.bytes.load_u32_le(socket.rx.view_of(), when) == 30
+        let target = s.generation()
+        assert s.window_frame() == (true, false) && s.peers[0].surfaces[0].maximized
+        s.window_action(target, .Fullscreen)
+        assert s.window_frame() == (true, true)
+        s.window_action(target, .Fullscreen)
+        assert s.window_frame() == (true, false) && s.peers[0].surfaces[0].maximized
+        s.window_action(target, .ToggleSize)
+        assert !s.peers[0].surfaces[0].maximized
+        s.window_action(target, .Minimize)
+        assert !s.ready() && s.external_window() == target
+        s.cycle()
+        assert s.ready() && s.generation() != target
+        socket.rx.clear()
+        s.window_action(target, .Close)
+        let _ = s.turn(31_000_000)
+        while receive(mut socket, p)? {}
+        assert event_at(socket.rx.view_of(), 9, 1)?.is_none()
+        socket.rx.clear()
+        s.window_action(s.generation(), .Close)
+        let _ = s.turn(32_000_000)
+        assert receive(mut socket, p)?
+        assert event_at(socket.rx.view_of(), 9, 1)?.is_some()
+        event(mut socket, 9, 13, [])
+        send_pending(mut socket, p, -1)?
+        let _ = s.turn(33_000_000)
+        assert !s.ready() && s.show_external()
         let broken = Stream { fd: std.os.into_raw(std.os.unix_connect(path)?) }
         defer close_stream(move broken)
         event(mut broken, 99999, 0, [])
@@ -200,6 +231,49 @@ test "cycling static windows updates pixels, focus, output and frame visibility"
         assert frame_visible(s.peers[0], 6) && s.peers[0].focus == 3
         s.cycle()
         assert s.title() == "second"
+    }
+}
+
+test "tiled windows share output and frame callbacks while focus stays exclusive" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let tmp = std.test.TempDir.new_in("/tmp", "wl-tiles")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = Server.open("${tmp.path()}/display", 4, 2, false)?
+        defer Server.close(move s)
+        for side in [-1i32, 1i32] {
+            let c = peer(-1, 4, 2, 1)
+            test_surface(mut c, 3)?
+            c.surfaces[0].kind = .Top
+            c.surfaces[0].xdg = 4
+            c.surfaces[0].role = 5
+            if side < 0 { test_request(mut c, 3, 3, [6], mut s.sequence)? }
+            sample(mut c, 3, 0xff112233, mut s.sequence)?
+            s.peers.push(move c)
+            select_front(mut s)
+            let order = s.generation()
+            assert s.tile(order, side, 2)
+        }
+        assert s.peers[0].focus == 0 && !s.peers[0].surfaces[0].activated
+        assert s.peers[1].focus == 3 && s.peers[1].surfaces[0].activated
+        assert frame_visible(s.peers[0], 6) && s.peers[1].surfaces[0].entered
+        let fds = std.os.poll_batch(-1, 0)
+        s.next_frame = 123
+        assert s.watch(mut fds.items) == (3u64,123u64)
+        let right = s.generation()
+        s.window_action(right, .Fullscreen)
+        assert !frame_visible(s.peers[0], 6) && s.watch(mut fds.items) == (3u64,0u64)
+        s.window_action(right, .Fullscreen)
+        assert frame_visible(s.peers[0], 6)
+        s.set_visible(false)
+        assert !frame_visible(s.peers[0], 6) && !s.peers[1].surfaces[0].entered
+        s.set_visible(true)
+        s.cycle()
+        assert s.peers[0].focus == 3 && s.peers[1].focus == 0 && s.peers[1].surfaces[0].entered
+        assert s.present_local("Rex", "blood.rex", 2, 2, [0xff112233u32; 4])
+        s.set_visible(true, 1)
+        assert s.local_active() && frame_visible(s.peers[0], 6) && !s.peers[1].surfaces[0].entered
+        s.set_visible(true, 0)
+        assert !frame_visible(s.peers[0], 6)
     }
 }
 

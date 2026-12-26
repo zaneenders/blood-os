@@ -5,9 +5,9 @@ namespace blood_rex
 priv fn picker_title(cmd: str) -> str {
     if cmd == "pane.select" { return "Go to Pane" }
     if cmd == "client.tab.select" { return "Go to Window" }
-    if cmd == "pane.move" { return "Move Pane Beside" }
+    if cmd == "pane.move" { return "Move Current Pane to the Right of…" }
     if cmd == "pane.swap" { return "Swap Panes With" }
-    if cmd == "client.tab.transfer" { return "Transfer Window to Session" }
+    if cmd == "client.tab.transfer" { return "Move Entire Tab and All Panes to Session" }
     if cmd == "pane.restore" { return "Restore Detached Pane" }
     if cmd == "layer.restore" { return "Restore Minimized Layer" }
     ""
@@ -84,7 +84,8 @@ priv fn show_targets(mut c: RexControl, mut w: Workspace, cmd: str)
             let .Some(i) = block_index(w, id) else { continue }
             let slot = w.views[i].slot
             let label = window_label(w, slot)
-            let detail = if label.is_empty() { "Window $slot" } else { "$slot  $label" }
+            let detail = if label.is_empty() { "Tab $slot" } else { "Tab $slot  $label" }
+            if slot == selected_slot(w) { detail.push(" (current)") }
             choice(mut menu, id, pane_name(w.views[i]), detail)
         }
     }

@@ -1,0 +1,133 @@
+namespace desktop
+
+test "launcher index refresh preserves the query and ignores invalid replies" {
+    let w = sample()
+    w.status.catalog.home = "/home/test"
+    launch_search(mut w, "stardust", false)
+    let index = SearchIndex {
+        apps: [DesktopApp { name: "Stardust", argv: ["/bin/echo", "with spaces"] }],
+        files: ["/home/test/stardust notes"],
+        sessions: [blood_rex.Session { id: "42", label: "Stardust server", suffix: "" }],
+    }
+    apply_index(mut w, std.json.encode(index), 7)
+    assert w.status.catalog.next_index == 10_000_000_007
+    assert w.launcher.query == "stardust" && w.launcher.items.len() == 3
+    assert w.status.catalog.apps[0].argv[1] == "with spaces"
+    apply_index(mut w, "{", 9)
+    assert w.status.catalog.next_index == 10_000_000_007 && w.launcher.items.len() == 3
+    close_launcher(mut w)
+    toggle_launcher(mut w)
+    assert w.status.catalog.apps.len() == 1 && w.status.catalog.sessions.len() == 1
+}
+
+test "application directories honor hidden overrides, Exec arguments and action sections" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new_in("/tmp", "desktop-entry")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let user = "$home/user"
+        let system = "$home/system"
+        for dir in [user.clone(), system.clone()] { std.sys.Fs.make_dir_all("$dir/applications")? }
+        let text = "[Desktop Entry]\nType=Application\nName=Space Viewer\nIcon=stars\nExec=/bin/echo \"a b\" %c %i %% %U\n[Desktop Action Other]\nExec=/bin/false\n"
+        std.sys.write_text("$system/applications/test.desktop", text)?
+        std.sys.write_text("$system/applications/overridden.desktop", text)?
+        std.sys.write_text("$user/applications/overridden.desktop", "[Desktop Entry]\nHidden=true\n")?
+        let apps = discover_apps([user, system])
+        assert apps.len() == 1 && apps[0].name == "Space Viewer"
+        assert apps[0].argv == ["/bin/echo", "a b", "Space Viewer", "--icon", "stars", "%"]
+        assert desktop_args("bad \"unterminated", DesktopApp {}, "").is_empty()
+        assert desktop_args("/bin/echo $(id) ; |", DesktopApp {}, "") == ["/bin/echo", "$(id)", ";", "|"]
+        assert desktop_entry("[Desktop Entry]\nType=Application\nName=Hide\nExec=/bin/echo\nNoDisplay=true", "").is_none()
+    }
+}
+
+test "launcher finds visible files, windows, sessions and apps and dispatches their exact targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new_in("/tmp", "desktop-search")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        std.sys.Fs.make_dir_all("$home/Documents/Project")?
+        std.sys.write_text("$home/Documents/Project/rocket notes.txt", "notes")?
+        std.sys.write_text("$home/.rocket", "hidden")?
+        let w = sample()
+        w.way.enabled = true
+        w.status.catalog.home = home.clone()
+        w.status.catalog.files = home_files(home)
+        w.status.catalog.apps = [DesktopApp { name: "Viewer", argv: ["/bin/echo", "one two"] }]
+        w.status.catalog.sessions = [blood_rex.Session { id: "1234", label: "Nebula", suffix: "" }]
+        w.status.catalog.windows = [LaunchItem { action: .Focus(1,7,false), name: "Constellation", terms: "stars" }]
+        launch_search(mut w, "rocket", false)
+        assert w.launcher.items.len() == 1
+        launch_selected(mut w)
+        assert w.way.pending is .Some(file) && file.argv == ["xdg-open", "$home/Documents/Project/rocket notes.txt"]
+        launch_search(mut w, "viewer", false)
+        launch_selected(mut w)
+        assert w.way.pending is .Some(app) && app.argv == ["/bin/echo", "one two"]
+        launch_search(mut w, "constellation", false)
+        launch_selected(mut w)
+        assert w.way.focus_order == 7
+        launch_search(mut w, "nebula", false)
+        launch_selected(mut w)
+        assert !w.way.shown && w.target is .Some(req) && req.name == "1234" && req.mode == .Open
+    }
+}
+
+test "desktop preferences cycle in place and survive a reload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new_in("/tmp", "desktop-settings")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let w = sample()
+        for query in ["accent", "wallpaper", "display scale", "launcher shortcut", "default browser", "open files"] {
+            launch_search(mut w, query, true)
+            assert w.launcher.items.len() == 1
+            launch_selected(mut w)
+            assert w.launcher.settings && w.status.save_prefs
+        }
+        let p = w.status.prefs
+        assert p.accent == 1 && p.wallpaper == 1 && p.scale == 125 && p.alt_space && p.chromium && p.files
+        assert save_preferences(tmp.path(), p) && read_preferences(tmp.path()) == p
+        assert desktop_shortcut(w, ' ', terminal.MOD_ALT)
+    }
+}
+
+test "Rex snaps to each edge, resizes its PTY and leaves pane shortcuts alone" {
+    let w = sample()
+    let mods = terminal.MOD_SUPER | terminal.MOD_CTRL
+    assert !tile_shortcut(w, terminal.KEY_LEFT, terminal.MOD_SUPER | terminal.MOD_ALT)
+    handle_key(mut w, terminal.KEY_LEFT, mods, terminal.KEY_PRESS, .None)
+    assert w.frame.x == 0 && w.frame.w == w.width/2 && w.client.cols() == 62
+    handle_key(mut w, terminal.KEY_RIGHT, mods | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
+    assert w.frame.w == 680 && w.client.cols() == 66
+    handle_key(mut w, terminal.KEY_RIGHT, mods, terminal.KEY_PRESS, .None)
+    assert w.frame.x == w.width/2 && w.frame.x+w.frame.w == w.width
+    toggle_size(mut w)
+    assert w.maximized && w.tiles.local == 0
+    let narrow = layout(400, 285, 10, 19, false)
+    snap_window(mut narrow, true, false)
+    assert narrow.tiles.local == 0
+}
+
+test "terminal desktop entries run argv in a private Rex session" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc,
+        std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.Unsafe, linuxvt.Native, pty.PtySys } {
+        provide { linuxvt.Driver } {
+            let tmp = std.test.TempDir.new_in("/tmp", "desktop-terminal")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let home = tmp.path()
+            let socket = "$home/server.sock"
+            let server = private_server(home, socket)?
+            defer stop_server(move server)
+            let t = blood_rex.Transport.new(socket, home)
+            defer blood_rex.Transport.close(move t)
+            let w = sample()
+            let entry = "[Desktop Entry]\nType=Application\nName=Test terminal\nTerminal=true\nExec=/usr/bin/touch \"hello world\"\nPath=$home\n"
+            let app = desktop_entry(entry, "$home/view.desktop") ?? fail std.sys.io(.Invalid, "entry")
+            w.status.catalog.apps.push(move app)
+            launch_search(mut w, "Test terminal", false)
+            launch_selected(mut w)
+            assert w.target is .Some(req) && req.mode == .Create
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            wait_path("$home/hello world")?
+        }
+    }
+}

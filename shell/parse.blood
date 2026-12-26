@@ -5,6 +5,12 @@ priv struct Stage {
     priv input: Option<str> = .None,
     priv output: Option<str> = .None,
     priv append: bool = false,
+    priv stderr: Option<str> = .None,
+    priv append_stderr: bool = false,
+    priv merge_stderr: bool = false,
+    priv merge_before_output: bool = false,
+    priv env: Option<std.sys.EnvMap> = .None,
+    priv patterns: Vec<Pattern> = [],
 }
 
 priv struct Syntax { priv reason: str }
@@ -18,25 +24,48 @@ priv fn valid_name(s: str) -> bool {
     !s.is_empty()
 }
 
-priv fn word_done(mut stage: Stage, mut op: u8, move word: str) fails { Syntax } {
+priv fn assignment_word(raw: str) -> bool {
+    let eq = raw.find("=") ?? return false
+    valid_name(raw[0..eq])
+}
+
+priv fn word_done(mut stage: Stage, mut op: u8, move word: str, move wild: Vec<u64>, assignment: bool, env: std.sys.EnvMap) fails { Syntax } {
+    if assignment && op == 0 && stage.args.is_empty() {
+        let eq = word.find("=") ?? fail Syntax { reason: "missing assignment" }
+        let old = std.mem.replace(mut stage.env, .None)
+        let local = old ?? (std.sys.EnvMap.from_entries_in(env.case_mode(), env.entries_bytes()) ?? fail Syntax { reason: "invalid environment" })
+        stage.env = .Some(std.sys.EnvMap.set(move local, word[0..eq], word[eq+1..word.len()]) ?? fail Syntax { reason: "invalid environment assignment" })
+        return
+    }
+    if !wild.is_empty() { stage.patterns.push(Pattern { op, index: stage.args.len(), wild: move wild }) }
     if op == '<' {
         if stage.input.is_some() || word.is_empty() { fail Syntax { reason: "invalid input redirect" } }
         stage.input = .Some(move word)
     } else if op == '>' {
         if stage.output.is_some() || word.is_empty() { fail Syntax { reason: "invalid output redirect" } }
         stage.output = .Some(move word)
+    } else if op == '2' {
+        if stage.stderr.is_some() || stage.merge_stderr || word.is_empty() { fail Syntax { reason: "invalid stderr redirect" } }
+        stage.stderr = .Some(move word)
     } else { stage.args.push(move word) }
     op = 0
 }
 
 /// Read ASCII syntax bytewise. Expansion contributes data only, never operators.
 priv fn parse(line: str, env: std.sys.EnvMap, status: u8) -> Vec<Stage> fails { Syntax } {
+    parse_words(line, env, status, [])?
+}
+
+priv fn parse_words(line: str, env: std.sys.EnvMap, status: u8, captures: Vec<str>, syntax_only: bool = false) -> Vec<Stage> fails { Syntax } {
     let stages = Vec.new<Stage>()
     let stage = Stage {}
     let op = 0u8
     let quote = 0u8
     let word = std.bytes.Bytes.new()
     let started = false
+    let start = 0u64
+    let wild = Vec.new<u64>()
+    let capture = 0u64
     let i = 0u64
     while i <= line.len() {
         let end = i == line.len()
@@ -46,7 +75,10 @@ priv fn parse(line: str, env: std.sys.EnvMap, status: u8) -> Vec<Stage> fails { 
         if end && quote != 0 { fail Syntax { reason: "unclosed quote" } }
         if quote == 0 && (end || c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>') {
             if started {
-                word_done(mut stage, mut op, word.to_str() ?? fail Syntax { reason: "invalid UTF-8" })?
+                let raw = line[start..i-1]
+                let assignment = assignment_word(raw)
+                word_done(mut stage, mut op, word.to_str() ?? fail Syntax { reason: "invalid UTF-8" }, move wild, assignment, env)?
+                wild = []
                 word.clear()
                 started = false
             }
@@ -58,7 +90,8 @@ priv fn parse(line: str, env: std.sys.EnvMap, status: u8) -> Vec<Stage> fails { 
                 continue
             }
             if stage.args.is_empty() {
-                if end && stages.is_empty() && stage.input.is_none() && stage.output.is_none() { break }
+                if end && stages.is_empty() && stage.input.is_none() && stage.output.is_none() &&
+                    stage.stderr.is_none() && !stage.merge_stderr && stage.env.is_none() { break }
                 fail Syntax { reason: "expected a command" }
             }
             stages.push(move stage)
@@ -66,7 +99,28 @@ priv fn parse(line: str, env: std.sys.EnvMap, status: u8) -> Vec<Stage> fails { 
             continue
         }
         if quote == 0 && c == '#' && !started { i = line.len(); continue }
-        if c == '\n' || c == '\r' { fail Syntax { reason: "one command per line" } }
+        if !started { start = i-1 }
+        if !started && (c == '2' || c == '1') && i < line.len() && line.byte(i) == '>' {
+            if op != 0 { fail Syntax { reason: "missing redirect target" } }
+            i += 1
+            if c == '2' {
+                if stage.merge_stderr || stage.stderr.is_some() { fail Syntax { reason: "duplicate stderr redirect" } }
+                if line[i..line.len()].starts_with("&1") {
+                    i += 2
+                    if i < line.len() && !word_break(line.byte(i)) { fail Syntax { reason: "invalid descriptor" } }
+                    stage.merge_stderr = true
+                    stage.merge_before_output = stage.output.is_none()
+                    continue
+                }
+                op = '2'
+                if i < line.len() && line.byte(i) == '>' { stage.append_stderr = true; i += 1 }
+            } else {
+                op = '>'
+                if i < line.len() && line.byte(i) == '>' { stage.append = true; i += 1 }
+            }
+            continue
+        }
+        if (quote == 0 && c == '\n') || c == '\r' { fail Syntax { reason: "unexpected line break" } }
         if quote == 0 && (c == ';' || c == '&' || c == '\x60' || c == '(' || c == ')') {
             fail Syntax { reason: "unsupported operator (use bash -c for Bash syntax)" }
         }
@@ -75,23 +129,35 @@ priv fn parse(line: str, env: std.sys.EnvMap, status: u8) -> Vec<Stage> fails { 
         if c == '\\' && quote != 39 {
             if i == line.len() || line.byte(i) == 0 { fail Syntax { reason: "invalid escape" } }
             let next = line.byte(i)
+            if next == '\n' { i += 1; continue }
             if quote == 0 || next == '"' || next == '\\' || next == '$' {
                 i = i + 1
                 word.push_byte(next)
             } else { word.push_byte(c) }
         } else if c == '$' && quote != 39 {
-            if i < line.len() && line.byte(i) == '?' {
+            if i < line.len() && line.byte(i) == '(' {
+                if capture >= captures.len() { fail Syntax { reason: "command substitution requires execution" } }
+                word.push_str(captures[capture])
+                capture += 1
+                i = substitution_end(line, i+1, 0)? + 1
+            } else if i < line.len() && line.byte(i) == '?' {
                 word.push_u64(status.to_u64())
                 i = i + 1
             } else {
                 let start = i
                 while i < line.len() && name_byte(line.byte(i), i == start) { i = i + 1 }
                 if i == start { word.push_byte(c) }
+                else if syntax_only { word.push_byte('_') }
                 else { word.push_str(env.get(line[start..i]) ?? "") }
             }
         } else if c == '~' && !started && (i == line.len() || line.byte(i) == '/' || line.byte(i) == ' ') {
             word.push_str(env.get("HOME") ?? "~")
-        } else { word.push_byte(c) }
+        } else {
+            if quote == 0 && (c == '*' || c == '?' || c == '[' || (!wild.is_empty() && (c == ']' || c == '-' || c == '!'))) {
+                wild.push(word.len())
+            }
+            word.push_byte(c)
+        }
         started = true
     }
     stages

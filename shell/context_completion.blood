@@ -1,0 +1,128 @@
+namespace blood_shell
+
+// Dynamic completion never executes the line being edited, a command from
+// the project PATH or a project-supplied completion script.
+priv fn completion_output(exe: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    cmd.args = move args
+    cmd.timeout_ns = 250_000_000
+    let out = std.sys.Process.run_status(cmd) ?? return ""
+    if !(out.status is .Code { code: 0 }) { return "" }
+    move out.stdout
+}
+
+priv fn rex_labels(raw: str, hosts: bool) -> Vec<str> {
+    let names = Vec.new<str>()
+    let rows = std.json.Cursor.new(raw).field(if hosts { "hosts" } else { "sessions" }) ?? return []
+    loop {
+        let next = rows.next_elem() ?? break
+        let .Some(entry) = next else { break }
+        let item = if hosts { entry.field("host") ?? continue } else { entry }
+        let label = item.field("label") ?? continue
+        let name = label.as_str() ?? continue
+        if !name.is_empty() && !terminal.has_term_hazard(name) { names.push(move name) }
+    }
+    move names
+}
+
+priv fn rex_names(hosts: bool, env: std.sys.EnvMap) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    let home = env.get("HOME") ?? ""
+    for exe in ["$home/.local/bin/rex", "/usr/local/bin/rex", "/usr/bin/rex"] {
+        if !exe.starts_with("/") || !(std.sys.Fs.exists(exe) ?? false) { continue }
+        let action = if hosts { "hosts" } else { "ls" }
+        return rex_labels(completion_output(exe, ["--autostart=false", action, "--json"]), hosts)
+    }
+    []
+}
+
+// Read only literal workspace members and entry declarations. Never compile
+// a project or follow a manifest symlink just because the user pressed Tab.
+priv fn manifest_text(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? return ""
+    data.to_str() ?? ""
+}
+
+priv fn manifest_members(source: str) -> Vec<str> {
+    let start = source.find("members:") ?? return []
+    let open = source.find_from("[", start) ?? return []
+    let end = source.find_from("]", open) ?? return []
+    let names = Vec.new<str>()
+    for row in source[open+1..end].lines() {
+        let comment = row.find("//") ?? row.len()
+        let parts = row[0..comment].clone().split("\"")
+        let i = 1u64
+        while i + 1 < parts.len() {
+            let name = parts[i]
+            if !name.is_empty() && !name.starts_with("/") && !name.split("/").contains("..") &&
+                !terminal.has_term_hazard(name) { names.push(name.clone()) }
+            if names.len() >= 256 { return move names }
+            i += 2
+        }
+    }
+    move names
+}
+
+priv fn blood_targets(build: bool) -> Vec<str> needs { std.sys.Fs } {
+    let workspace = manifest_text("workspace.blood")
+    let members = if workspace.is_empty() { Vec.new<str>() } else { manifest_members(workspace) }
+    if !build { return move members }
+    if members.is_empty() { members.push(".") }
+    let targets = Vec.new<str>()
+    for member in members {
+        let source = manifest_text("$member/package.blood")
+        let at = source.find("entry:") ?? continue
+        let parts = source[at..source.len()].clone().split("\"")
+        if parts.len() >= 3 { targets.push(parts[1].clone()) }
+    }
+    move targets
+}
+
+priv fn git_flags(sub: str) -> Vec<str> {
+    match sub {
+        "status" => ["--branch", "--porcelain", "--short", "--show-stash", "--untracked-files"],
+        "commit" => ["--all", "--amend", "--message", "--no-edit", "--signoff", "--verbose"],
+        "log" => ["--all", "--author", "--decorate", "--graph", "--oneline", "--stat"],
+        "diff" => ["--cached", "--check", "--name-only", "--staged", "--stat", "--word-diff"],
+        "add" => ["--all", "--dry-run", "--force", "--patch", "--update"],
+        "switch" => ["--create", "--detach", "--track"],
+        "push" => ["--dry-run", "--force-with-lease", "--set-upstream", "--tags"],
+        "pull" => ["--ff-only", "--no-rebase", "--rebase"],
+        _ => ["--help", "--version"],
+    }
+}
+
+priv fn context_candidates(text: str, tokens: Vec<Word>, prefix: str, env: std.sys.EnvMap) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let args = Vec.new<str>()
+    for i in 0..tokens.len()-1 {
+        let token = tokens[i]
+        if token.operator_word || token.command { args.clear() }
+        if token.operator_word || (args.is_empty() && !token.command) { continue }
+        args.push(text[token.start..token.end].clone())
+    }
+    if args.is_empty() || args.contains("--") { return [] }
+    let last = args[args.len()-1]
+    let sub = if args.len() > 1 { args[1].clone() } else { "" }
+    if args[0] == "rex" {
+        if last == "-S" || last == "--server" || last == "--host" { return rex_names(true, env) }
+        if last == "-s" || last == "--session" || (sub == "session" && (last == "inspect" || last == "kill")) {
+            if !args.contains("-S") && !args.contains("--server") { return rex_names(false, env) }
+        }
+    }
+    if args[0] == "git" {
+        if prefix.starts_with("-") { return git_flags(sub) }
+        if args.len() == 2 && (sub == "switch" || sub == "checkout" || sub == "merge" ||
+            sub == "rebase" || sub == "diff" || sub == "log") {
+            let raw = completion_output("/usr/bin/git", ["--no-optional-locks", "-c", "core.fsmonitor=false",
+                "for-each-ref", "--format=%(refname:strip=2)", "--count=2048", "refs/heads"])
+            return raw.lines()
+        }
+    }
+    if args[0] == "blood" && (sub == "test" || sub == "check" || sub == "build") {
+        if prefix.starts_with("-") { return ["--release", "--dev", "--json", "--help"] }
+        if last == "-o" || last == "-k" || last == "--timeout" { return [] }
+        return blood_targets(sub == "build")
+    }
+    []
+}

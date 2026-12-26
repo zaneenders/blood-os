@@ -1,0 +1,56 @@
+namespace blood_tailnet
+
+priv const ME: str = "local\t100.64.0.1\tlocal.test.ts.net\there\t1\t42\towner\t999\n"
+priv const OTHER: str = "peer\t100.64.0.2\tpeer.test.ts.net\tclient\t2\t42\towner\t888\n"
+priv const QUERY: str = "/localapi/v0/whois?proto=tcp&addr=100.64.0.2%3A1234"
+
+test "offline Rex startup can identify only itself and never a peer" {
+    let cfg = Config { dir: "", local: "100.64.0.1", account: LocalOwner { id: "here", user: 42 }, startup: "$ME$OTHER" }
+    let path = "/localapi/v0/status?peers=false"
+    assert !startup_status(cfg, path, 1).is_empty()
+    assert startup_status(cfg, path, 999).is_empty()
+    assert startup_status(cfg, QUERY, 1).is_empty()
+    assert startup_status(cfg, "/localapi/v0/status", 1).is_empty()
+    cfg.account.user = 43
+    assert startup_status(cfg, path, 1).is_empty()
+}
+
+test "Rex validates both owners, expiry, address uniqueness and stable ID" {
+    let rows = "$ME$OTHER"
+    let allow = LocalOwner { id: "here", user: 42 }
+    assert local_owner(rows, "100.64.0.1", 1).is_some()
+    let extra = rows.replace("client", "new-device")
+    assert !lookup(extra, allow, "100.64.0.1", QUERY, 1).is_empty()
+    assert local_owner("", "100.64.0.1", 1).is_none()
+    assert local_owner(rows, "100.64.0.1", 999).is_none()
+    let status = lookup(rows, allow, "100.64.0.1", "/localapi/v0/status?peers=false", 1)
+    assert std.json.Value.parse(status)?.get("TUN")?.as_bool() == .Some(true)
+    let response = std.json.Value.parse(lookup(rows, allow, "100.64.0.1", QUERY, 1))?
+    assert text(response.get("Node")?, "StableID") == "client"
+    for bad in ["", ME, OTHER, "$rows$OTHER", rows.replace("client","here"), rows.replace("client",""), rows.replace("owner\t888","other\t888"), rows.replace("here","changed"),
+        rows.replace("42","43"), rows.replace("888","1"), rows.replace("999","0"), rows.replace("2\t42","2\t43")] {
+        assert lookup(bad, allow, "100.64.0.1", QUERY, 1).is_empty()
+    }
+    for path in ["/localapi/v0/prefs", "$QUERY&addr=100.64.0.1", QUERY.replace("1234","99999")] {
+        assert lookup(rows, allow, "100.64.0.1", path, 1).is_empty()
+    }
+    let clients = r#"{"clients":[{"info":{"platform":"macos","kind":"app"},"principal":{"kind":"tailscale","path":["tailnet"],"remote_addr":"100.64.0.2:55"},"connection_state":"connected"}]}"#
+    assert connected_mac(clients, rows, 1) == "client"
+    let https = clients.replace("tailnet", "tailnet-serve").replace("100.64.0.2:55", "100.64.0.2")
+    assert connected_mac(https, rows, 1) == "client"
+    assert connected_mac(https, rows, 888).is_empty()
+    assert connected_mac(https.replace("tailnet-serve", "unknown"), rows, 1).is_empty()
+    assert connected_mac(https.replace("100.64.0.2", "100.64.0.3"), rows, 1).is_empty()
+    assert connected_mac(clients, rows, 888).is_empty()
+    assert connected_mac(clients.replace("connected","closed"), rows, 1).is_empty()
+}
+
+test "Rex dials only mapped tailnet IPv4 peers and Rex ports" {
+    let rows = "local\t100.64.0.1\there\nonline\t100.64.0.2\tother\n"
+    assert mapped(rows,"100.64.0.1","100.64.0.2:443")
+    assert mapped(rows,"100.64.0.1","100.64.0.2:7297")
+    for bad in ["100.64.0.1:443","100.64.0.3:443","100.64.0.2:22","localhost:443","127.0.0.1:443"] {
+        assert !mapped(rows,"100.64.0.1",bad)
+    }
+    assert !mapped("$rows$rows","100.64.0.1","100.64.0.2:443")
+}

@@ -47,6 +47,7 @@ priv fn window_rect(c: Peer, s: Surface) -> Rect {
 }
 
 priv fn window_origin(c: Peer, s: Surface, r: Rect) -> (i64, i64) {
+    if s.tile != 0 && !s.fullscreen { return (if s.tile < 0 { 0i64 } else { s.split.to_i64() }, 0) }
     if s.maximized || s.fullscreen { return (s.x, s.y) }
     (s.x + (c.width.to_i64()-r.w)/2, s.y + (c.height.to_i64()-r.h)/2)
 }
@@ -128,11 +129,11 @@ priv fn pixel_at(s: Surface, column: u64, row: u64) -> u64 {
     }
 }
 
-priv fn blit(mut pixels: Vec<u32>, w: u64, h: u64, s: Surface, layer: Layer) {
-    let x0 = std.num.max(0i64, layer.x)
+priv fn blit(mut pixels: Vec<u32>, w: u64, h: u64, s: Surface, layer: Layer, left: i64 = 0, right: i64 = 2147483647) {
+    let x0 = std.num.max(left, layer.x)
     let y0 = std.num.max(0i64, layer.y)
     let (width, height) = logical_size(s)
-    let x1 = std.num.min(w.to_i64(), layer.x + width.to_i64())
+    let x1 = std.num.min(std.num.min(w.to_i64(), right), layer.x + width.to_i64())
     let y1 = std.num.min(h.to_i64(), layer.y + height.to_i64())
     if x1 <= x0 || y1 <= y0 { return }
     let solid = s.front.w == 1 && s.front.h == 1
@@ -147,6 +148,45 @@ priv fn blit(mut pixels: Vec<u32>, w: u64, h: u64, s: Surface, layer: Layer) {
             pixels[dst+j] = if s.front.opaque { color | 0xff000000 } else { over(color, pixels[dst+j]) }
         }
     }
+}
+
+// A single opaque window covering the output needs neither a background
+// clear nor alpha blending. Retain only the immediately preceding revision.
+pub fn Server.paint_cached(s: Server, mut pixels: Vec<u32>, mut stamp: (u64,u64)) -> Option<(u64,u64)> {
+    let previous = stamp
+    stamp = (0,0)
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    for c in s.peers {
+        let stack = layers(c, s.active)
+        if stack.is_empty() { continue }
+        let layer = stack[0]
+        let win = c.surfaces[layer.index]
+        if stack.len() != 1 || layer.x != 0 || layer.y != 0 || win.kind != .Top ||
+            !win.front.opaque || win.transform != 0 || win.view.w != 0 || win.view.dw != 0 ||
+            win.front.w != w*win.scale || win.front.h != h*win.scale { break }
+        stamp = (win.order, win.revision)
+        let (order, revision) = previous
+        let damage = Option<Bounds>.None
+        if order == win.order && pixels.len() == w*h {
+            if revision == win.revision { return .Some((0,0)) }
+            if revision+1 == win.revision { damage = win.last_damage }
+        }
+        if pixels.len() != w*h { pixels = Vec.filled<u32>(w*h, 0) }
+        let r = damage ?? Bounds { right: win.front.w.to_i64(), bottom: win.front.h.to_i64() }
+        let k = win.scale
+        let first = r.top.to_u64()/k
+        let end = (r.bottom.to_u64()+k-1)/k
+        let left = r.left.to_u64()/k
+        let right = (r.right.to_u64()+k-1)/k
+        for y in first..end {
+            let src = y*k*win.front.w
+            for x in left..right { pixels[y*w+x] = win.pixels[src+x*k] | 0xff000000 }
+        }
+        return if damage.is_some() { .Some((first,end)) } else { .None }
+    }
+    s.paint(mut pixels)
+    .None
 }
 
 pub fn Server.paint(s: Server, mut pixels: Vec<u32>) {
@@ -192,7 +232,7 @@ priv fn rehit(mut c: Peer, order: u64, x: i64, y: i64, ms: u32) {
     }
 }
 
-priv fn mouse_event(mut c: Peer, order: u64, x: i64, y: i64, button: u32, down: bool, ms: u32) {
+priv fn mouse_event(mut c: Peer, order: u64, x: i64, y: i64, button: u32, down: bool, ms: u32, other: u64 = 0) {
     if c.focus == 0 { return }
     let (id, dx, dy) = hit(c, order, x, y)
     if c.drag.device != 0 {
@@ -218,7 +258,7 @@ priv fn mouse_event(mut c: Peer, order: u64, x: i64, y: i64, button: u32, down: 
         if down {
             let keep = inside_popup(c, id)
             if dismiss_popups(mut c, keep) {
-                update_focus(mut c, order, ms)
+                update_focus(mut c, order, ms, other)
                 if keep == 0 { return }
             }
             if id == 0 || (c.buttons & mask) != 0 { return }
@@ -240,8 +280,9 @@ pub fn Server.mouse(mut s: Server, x: i64, y: i64, button: u32, down: bool) {
     let px = std.num.clamp(x,-1i64,8192i64)
     let py = std.num.clamp(y,-1i64,8192i64)
     s.location = .Some((px, py))
+    let other = if button != 0 && down { other_tile(s) } else { 0u64 }
     for c in mut s.peers {
-        mouse_event(mut c, s.active, px, py, button, down, s.ms)
+        mouse_event(mut c, s.active, px, py, button, down, s.ms, other)
     }
 }
 
@@ -249,7 +290,8 @@ pub fn Server.cycle(mut s: Server) {
     let oldest = 0u64
     for c in s.peers {
         for surf in c.surfaces {
-            if surf.kind == .Top && surf.role != 0 && !surf.pixels.is_empty() && (oldest == 0 || surf.order < oldest) { oldest = surf.order }
+            if surf.kind == .Top && surf.order != s.active && surf.role != 0 && !surf.pixels.is_empty() &&
+                (oldest == 0 || surf.order < oldest) { oldest = surf.order }
         }
     }
     raise_window(mut s, oldest)
@@ -260,7 +302,10 @@ priv fn raise_window(mut s: Server, oldest: u64) {
     s.sequence += 1
     for i in 0..s.peers.len() {
         for j in 0..s.peers[i].surfaces.len() {
-            if s.peers[i].surfaces[j].order == oldest { s.peers[i].surfaces[j].order = s.sequence }
+            if s.peers[i].surfaces[j].order == oldest {
+                s.peers[i].surfaces[j].minimized = false
+                s.peers[i].surfaces[j].order = s.sequence
+            }
         }
     }
     select_front(mut s)

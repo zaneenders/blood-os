@@ -63,6 +63,7 @@ priv fn battery_items(b: Battery) -> Vec<LaunchItem> {
 
 priv fn confirm_action(op: RadioOp) -> str {
     match op {
+        .RemoteOn => "Accept terms and enable HTTPS", .RemoteOff => "Turn off Remote Access",
         .WifiOff => "Turn off Wi-Fi", .BlueOff => "Turn off Bluetooth", .TailStop => "Disconnect tailnet",
         .Pair => "Pair device", .Join => "Join network", .Disconnect => "Disconnect", _ => "Confirm",
     }
@@ -80,6 +81,13 @@ priv fn control_items(w: Workspace) -> Vec<LaunchItem> {
             LaunchItem { action: .Cancel, name: "Cancel" }]
     }
     if panel.confirm != .Idle {
+        if panel.confirm == .RemoteOn {
+            return [LaunchItem { action: .Cancel, name: "Cancel", detail: "Esc" },
+                LaunchItem { action: .Info, name: "Let’s Encrypt subscriber agreement" },
+                LaunchItem { action: .Info, name: "https://letsencrypt.org/repository/" },
+                LaunchItem { action: .Info, name: "The hostname will be publicly logged." },
+                LaunchItem { action: .Confirm, name: confirm_action(.RemoteOn) }]
+        }
         return [LaunchItem { action: .Confirm, name: confirm_action(panel.confirm), detail: "Enter" },
             LaunchItem { action: .Cancel, name: "Cancel", detail: "Esc" }]
     }
@@ -188,10 +196,12 @@ priv fn control_select(mut w: Workspace) {
         return
     }
     if w.status.radios.busy != .Idle { return }
-    if op == .WifiOff || op == .BlueOff || op == .Disconnect || op == .Pair || op == .Join || op == .TailStop {
+    if op == .WifiOff || op == .BlueOff || op == .Disconnect || op == .Pair || op == .Join || op == .TailStop || op == .RemoteOn || op == .RemoteOff {
         w.launcher.confirm = op
         w.launcher.target = item.terms.clone()
         w.launcher.subject = if op == .WifiOff { "This disconnects your network." }
+            else if op == .RemoteOn { item.terms.clone() }
+            else if op == .RemoteOff { "Ends all Blood Rex sessions. VPN stays on." }
             else if op == .TailStop { "Remote sessions may lose connection." }
             else if op == .BlueOff { "This disconnects all devices." } else { item.name.clone() }
         if op == .Join {

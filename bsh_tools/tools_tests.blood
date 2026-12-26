@@ -1,0 +1,24 @@
+namespace bsh_tools
+
+test "compact prompt shows branch changes, errors, elapsed seconds and home boundary" {
+    assert home_path("/home/me/dev", "/home/me") == "~/dev"
+    assert home_path("/home/me2", "/home/me") == "/home/me2"
+    let git = git_label("# branch.head main\n1 M. file\n? new")
+    assert prompt("~", "", git, 3, 1).text == "~  · main +2  3s  [1] 🩸 "
+    assert prompt("~", "", "", 0, 0).text == "~ 🩸 "
+    assert git_label("# branch.oid abcdef1234\n# branch.head (detached)") == "abcdef1"
+}
+
+test "prompt colors leave the terminal background unchanged" {
+    let line = styled(prompt("~/Developer/blood", "studio", "dev", 3, 1), 0)
+    assert line.contains("38;2;")
+    assert !line.contains("48;2;")
+    assert line.ends_with("\x1b[0m 🩸 ")
+}
+
+test "suggestions use recent prefixes and fuzzy search accepts gaps" {
+    let h: Vec<str> = ["git add", "git status"]
+    assert suggestion(h, "git s") == "tatus"
+    assert suggestion(h, "") == ""
+    assert matches(h, "GST", 2, 5) == [1u64]
+}

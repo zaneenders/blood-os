@@ -49,12 +49,12 @@ test "desktop title buttons split, zoom and open the palette without sending act
             handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
             desktop_paste(mut w, "group")
             handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
-            assert w.client.actions_open()
-            desktop_paste(mut w, "Build")
-            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert !w.client.actions_open()
             desktop_turn(mut w, mut t, std.perf.now_ns())
             expect(mut w, mut t, "blood-os >")?
-            assert w.client.label() == "Build / Main" && w.client.sidebar_open()
+            let main = w.client.label().clone()
+            assert main.ends_with(" / Main") && main.len() > 7 && w.client.sidebar_open()
+            let group = main[0..main.len()-7].clone()
             let area = client_bounds(w)
             let x = area.x+(w.client.cols()-6)*u
             let ch = w.cell_height
@@ -64,7 +64,7 @@ test "desktop title buttons split, zoom and open the palette without sending act
             handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
             desktop_turn(mut w, mut t, std.perf.now_ns())
             expect(mut w, mut t, "blood-os >")?
-            assert w.client.label() == "Build / Tests" && t.sessions()?.len() == 3
+            assert w.client.label() == "$group / Tests" && t.sessions()?.len() == 3
             // The toolbar plus opens the block picker. The plus on a
             // session header creates a terminal in that specific session.
             let add = rail_button(w, .Add)
@@ -74,11 +74,28 @@ test "desktop title buttons split, zoom and open the palette without sending act
             handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
             expect(mut w, mut t, "blood-os >")?
             assert w.client.tab(2) == .Some((true, false))
+            let now = std.perf.now_ns()
+            desktop_turn(mut w, mut t, now)
+            let _ = render_client(mut w.client, now+blood_rex.SIDEBAR_TICKS*16_000_000)
+            assert !w.client.sidebar_animating()
+            // Two tabs under Tests, after the group's Main session.
+            click_at(mut w, x+3*u, preview_header(w)+4*w.client.sidebar_pitch())
+            assert w.client.input_prompt() == .None && !w.client.actions_open()
             desktop_turn(mut w, mut t, std.perf.now_ns())
-            click_at(mut w, x+3*u, area.y+11*ch)
-            assert w.client.input_prompt() == .Pane && !w.client.actions_open()
-            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert w.client.tab(2) is .None && w.client.tab(1) == .Some((true, false))
             assert !w.client.actions_open() && t.sessions()?.len() == 3
+            let floating = pane_button(w, 2)
+            assert !w.client.can_float_pane() && !w.client.floating_pane_active()
+            click_at(mut w, floating.x+floating.w/2, y)
+            assert !w.client.pane_modal() && w.drag is .None
+            let split = pane_button(w, 0)
+            click_at(mut w, split.x+split.w/2, y)
+            expect(mut w, mut t, "blood-os >")?
+            assert w.client.can_float_pane()
+            click_at(mut w, floating.x+floating.w/2, y)
+            assert w.client.pane_modal()
+            expect(mut w, mut t, "blood-os >")?
+            assert w.client.floating_pane_active() && !w.client.can_float_pane()
             w.frame.w = 70*u
             assert !show_pane_tools(w)
         }

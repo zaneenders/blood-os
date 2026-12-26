@@ -101,7 +101,7 @@ priv fn show_logs() -> u8
 {
     let uid = std.os.current_euid() ?? return 1
     let status = DesktopStatus {}
-    load_zones(mut status, zone_directory())
+    load_zones(mut status, desktop_config_directory())
     let history = History {}
     let complete = true
     for group in [LogGroup.Desktop, LogGroup.Crashes, LogGroup.Marks] {

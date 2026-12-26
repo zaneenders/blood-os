@@ -1,1 +1,1 @@
-Package { name: "blood_tailnet", entry: "blood_tailnet.main", src: "." }
+Package { name: "blood_tailnet", entry: "blood_tailnet.main", src: ".", ffi: Ffi {} }

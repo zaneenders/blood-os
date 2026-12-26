@@ -1,0 +1,76 @@
+namespace linuxvt
+
+// FreeType's color strike is premultiplied BGRA. Keep the scaled pixels
+// independent of the cell background so selection and redraw can reuse them.
+priv struct EmojiTile {
+    priv text: str, priv width: u64, priv height: u64, priv data: Vec<u32>,
+}
+
+priv fn emoji_tile(mut f: Font, text: str) -> Option<EmojiTile> needs { Fonts, std.Unsafe } {
+    if f.shaper == 0 || text.is_empty() || text.len() > 256 { return .None }
+    for tile in f.colors {
+        if tile.text == text { return .Some(tile.clone()) }
+    }
+    let buf = Fonts.buffer()
+    if buf == 0 { return .None }
+    defer Fonts.release(buf)
+    Fonts.content(buf, 1) // HB_BUFFER_CONTENT_TYPE_UNICODE
+    for cp in text.chars() { Fonts.add_cp(buf, cp, 0) }
+    Fonts.guess(buf)
+    Fonts.shape(f.shaper, buf, 0, 0)
+    let count = 0u32
+    let info = Fonts.infos(buf, mut count)
+    if count != 1 || info == 0 { return .None }
+    let id = std.ffi.Ptr.from_raw<u32>(info).read()
+    // FT_LOAD_COLOR | FT_LOAD_RENDER
+    if id == 0 || Fonts.load_id(f.emoji, id, 0x100004) != 0 { return .None }
+    let face = std.ffi.Ptr.from_raw<Face>(f.emoji).read()
+    let g = std.ffi.Ptr.from_raw<Slot>(face.glyph).read()
+    if g.mode != 7 || g.data == 0 || g.pitch <= 0 || g.width == 0 || g.rows == 0 { return .None }
+    let pitch = g.pitch.to_u64()
+    let w = g.width.to_u64()
+    let h = g.rows.to_u64()
+    if pitch < 4*w || pitch*h > 16777216 { return .None }
+    let raw = Vec.filled<u8>(pitch*h, 0)
+    let _ = Fonts.copy(mut raw.view_of_mut(), g.data, pitch*h)
+    let width = std.num.min(2*f.cw.to_u64(), f.ch.to_u64()*w/h)
+    let height = width*h/w
+    if width == 0 || height == 0 { return .None }
+    let data = Vec.with_capacity<u32>(width*height)
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = 0u32
+            for channel in 0..4u64 {
+                let sum = 0u32
+                let n = 0u32
+                for row in y*h/height..std.num.max(y*h/height+1, (y+1)*h/height) {
+                    for col in x*w/width..std.num.max(x*w/width+1, (x+1)*w/width) {
+                        sum += raw[row*pitch + col*4 + channel].to_u32()
+                        n += 1
+                    }
+                }
+                pixel = pixel | (((sum+n/2)/n) << (8*channel.to_u32()))
+            }
+            data.push(pixel)
+        }
+    }
+    let tile = EmojiTile { text: text.clone(), width, height, data: move data }
+    if f.colors.len() >= 128 { let _ = f.colors.try_remove(0) }
+    f.colors.push(tile.clone())
+    .Some(move tile)
+}
+
+priv fn draw_emoji(tile: EmojiTile, mut pixels: [u32], stride: u64, x: u64, y: u64, width: u64, height: u64) -> bool
+{
+    if stride == 0 || x+width > stride || y+height > pixels.len/stride { return false }
+    let left = x + (width-tile.width)/2
+    let top = y + (height-tile.height)/2
+    for row in 0..tile.height {
+        for col in 0..tile.width {
+            let src = tile.data[row*tile.width+col]
+            let at = (top+row)*stride+left+col
+            pixels[at] = blend(0, pixels[at], src >> 24) + (src & 0xffffff)
+        }
+    }
+    true
+}

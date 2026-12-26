@@ -105,7 +105,7 @@ test "narrow screenshot notices leave the gauge and clock intact" {
                         for x in 0..w.width {
                             let at = y*w.width + x
                             if normal.pixels[at] != notice.pixels[at] {
-                                assert x >= 14*cw && x < 22*cw
+                                assert x >= 5*cw && x < capture_bar_button(w).x
                                 changed = true
                             }
                         }

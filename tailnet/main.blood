@@ -38,8 +38,18 @@ priv fn show(runtime: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } 
     else { std.sys.Stdio.write_out("stopped\n")? }
 }
 
-priv fn configure() needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+// systemd supplies MAINPID to ExecStartPost. Stop waiting for status when
+// the tunnel has already exited, so RestartSec can start immediately.
+priv fn tunnel_alive(pid: str, proc: str = "/proc") -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let number = std.num.parse_u64(pid) ?? return true
+    if number == 0 { return true }
+    std.sys.Fs.exists("$proc/$number")?
+}
+
+priv fn configure() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let pid = std.sys.Env.var("MAINPID") ?? ""
     for attempt in 0..150 {
+        if !tunnel_alive(pid)? { fail std.sys.io(.NotFound, "tunnel exited before DNS setup") }
         let raw = std.sys.Fs.read_text(STATUS) ?? ""
         if raw.is_empty() { std.sys.Clock.sleep(std.time.millis(200)); continue }
         let domain = zone(raw)
@@ -55,10 +65,45 @@ priv fn configure() needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
     fail std.sys.io(.TimedOut, STATUS)
 }
 
+priv fn remote(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? return 2
+    if !home.starts_with("/") { return 2 }
+    let path = "$home/.local/lib/blood-rex/https/remote.sh"
+    if args[0] == "desktop-status" {
+        show("")?
+        if !std.sys.Fs.exists(path)? { return 0 }
+        let query = std.sys.argv_command([path.clone(), "status"])
+        query.stdout = .Capture
+        let result = std.sys.Process.run_status(query)?
+        if result.status is .Code { code: 0 } { std.sys.Stdio.write_out(result.stdout)? }
+        return 0
+    }
+    let cmd = std.sys.command(path)
+    cmd.args = args.slice(1, args.len())
+    cmd.stdout = .Capture
+    let result = std.sys.Process.run_status(cmd)?
+    std.sys.Stdio.write_out(result.stdout)?
+    if result.status is .Code { code: 0 } { return 0 }
+    1
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if (args.len() == 3 || args.len() == 4) && args[0] == "bridge" {
+            provide { std.os.Libc, std.sys.Poll.Live } {
+                bridge(args[1], args[2], if args.len() == 4 { args[3].clone() } else { "" }) catch {
+                    std.os.Errno { code } => { std.sys.Stdio.eprintln("Rex bridge OS error $code"); return 1 }
+                    std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path ($kind)"); return 1 }
+                }
+                return 0
+            }
+        }
         try {
+            if (args.len() == 1 && args[0] == "desktop-status") ||
+                (args.len() >= 2 && args[0] == "remote") { return remote(args)? }
+            if (args.len() == 1 || args.len() == 2) && args[0] == "check-mac" { return check_mac(args)? }
             if args.len() == 5 && args[0] == "soak" {
                 return soak(args[1], args[2], std.num.parse_u64(args[3]) ?? return 2, args[4])?
             }
@@ -75,6 +120,17 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path ($kind)"); 1u8 }
         }
+    }
+}
+
+test "DNS setup stops waiting for a dead tunnel but supports manual invocation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move temp)
+        assert tunnel_alive("", temp.path())?
+        assert !tunnel_alive("123", temp.path())?
+        std.sys.Fs.make_dir_all(temp.join("123")?)?
+        assert tunnel_alive("123", temp.path())?
     }
 }
 

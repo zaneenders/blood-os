@@ -1,0 +1,70 @@
+namespace blood_shell
+
+priv fn job_terminal() -> pty.Pty
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let path = std.sys.Fs.resolve("./bin/bsh")?
+    pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp",
+        env: .Overlay([("NO_COLOR", "1"), ("BSH_GIT", "off"), ("BSH_HISTORY", "off"),
+            ("XDG_CONFIG_HOME", "/dev/null")]) })?
+}
+
+test "Ctrl+Z stops the pipeline and fg restores terminal input to the group" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let child = job_terminal()?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[?2004h")?
+        // Wait for output from the last stage, never the tty's input echo.
+        child.write_all("cat | sed -u s/^/got-/\rready\n")?
+        observe(mut child, "got-ready\r\n")?
+        child.write_all("\x1a")?
+        observe(mut child, "[1] Stopped  cat | sed")?
+        child.write_all("jobs\r")?
+        observe(mut child, "[1] Stopped  cat | sed")?
+        child.write_all("fg %1\rresumed\n")?
+        observe(mut child, "got-resumed\r\n")?
+        child.write_all("\x03")?
+        observe(mut child, "\x1b[?2004h")?
+        child.write_all("echo $$?\r")?
+        observe(mut child, "130\r\n\x1b[?2004h")?
+        child.write_all("fg\r")?
+        observe(mut child, "fg: no such job")?
+    }
+}
+
+test "bg resumes a stopped job and a new background command leaves the prompt usable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let child = job_terminal()?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[?2004h")?
+        child.write_all("sh -c 'kill -STOP $$$$; echo a\"w\"ake'\r")?
+        observe(mut child, "[1] Stopped")?
+        child.write_all("bg\r")?
+        // A background writer can run before or after the prompt enables raw mode.
+        observe(mut child, "awake")?
+        child.write_all("sleep 20 &\r")?
+        observe(mut child, "[2] Running  sleep 20")?
+        child.write_all("jobs\r")?
+        observe(mut child, "[2] Running  sleep 20")?
+        // A Done notification can appear between the output and the next prompt.
+        child.write_all("echo fore\"g\"round\r")?
+        observe(mut child, "foreground\r\n")?
+    }
+}
+
+test "fg restores the suspended job's tty mode and the shell recovers canonical echo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let child = job_terminal()?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[?2004h")?
+        child.write_all("sh -c 'stty -echo; kill -STOP $$$$; stty -a | grep -qw -- -echo && echo m\"o\"de-ok'\r")?
+        observe(mut child, "[1] Stopped")?
+        child.write_all("fg\r")?
+        observe(mut child, "mode-ok\r\n")?
+        child.write_all("cat\rready\n")?
+        observe(mut child, "ready\r\n")?
+        assert child.line_mode() is .CanonicalEcho
+        child.write_all("\x04")?
+        observe(mut child, "\x1b[?2004h")?
+    }
+}

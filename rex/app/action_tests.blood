@@ -252,6 +252,7 @@ test "typeahead for a queued palette stops when it opens a split or switches win
 test "close prompt accepts only its buttons, cancels stale targets and offers undo with a hidden bar" {
     let w = pane_fixture()?
     w.bar = false
+    w.embedded = false
     let out = std.bytes.Bytes.new()
     assert local_command(mut w, "client.tab.close", "")
     let box = menu_geometry(w)
@@ -271,22 +272,30 @@ test "close prompt accepts only its buttons, cancels stale targets and offers un
     mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
     mouse_at(mut w, terminal.MOUSE_RELEASE, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
     assert w.panes.command == "pane.close" && w.panes.target == "editor"
+    w.embedded = true
     w.panes = PaneState { empty: true }
     mouse_at(mut w, terminal.MOUSE_PRESS, 0, 0, 0, 0, 0, 0)
     assert !w.done && !pane_pending(w)
-    mouse_at(mut w, terminal.MOUSE_PRESS, 0, box.x+2, box.y+2*box.step, 0, 0, 0)
+    assert !pane_dialog(w)
+    handle_key(mut w, 't', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
     assert w.panes.command == "client.undo_close"
 }
 
-test "editing pane and window labels starts with the current label selected" {
+test "pane rename selects its label and tab rename uses the current title as a placeholder" {
     let w = pane_fixture()?
     for (query, current) in [("rename pane", "Docs"), ("rename window", "Code")] {
         assert open_palette(mut w)
         handle_paste(mut w, query)
         handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
-        assert w.actions.menu.query == current && w.actions.menu.select_all
+        if query == "rename window" {
+            assert w.actions.menu.query.is_empty() && w.actions.menu.hint == current
+        } else { assert w.actions.menu.query == current && w.actions.menu.select_all }
         handle_paste(mut w, "東京")
         assert w.actions.menu.query == "東京"
+        if query == "rename window" {
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            assert actions_open(w) && w.actions.menu.query.is_empty()
+        }
         handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
         assert !pane_pending(w) && !actions_open(w)
     }

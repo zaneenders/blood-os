@@ -3,9 +3,11 @@
 namespace blood_rex
 
 priv struct RexOptions {
+    priv command: Vec<str> = [],
     priv path: str = "",
     priv selection: str = "",
     priv create: bool = false,
+    priv create_group: bool = false,
     priv exact: bool = false,
     priv cwd: str = "",
     priv inside: str = "",
@@ -20,7 +22,7 @@ priv fn grid_request(cols: u64, rows: u64, width: u64, height: u64) -> str {
     "{\"columns\":$cols,\"rows\":$rows,\"cell_width_px\":$width,\"cell_height_px\":$height}"
 }
 
-priv fn shell_layout(w: Workspace, dir: str, from_server: bool = false) -> str {
+priv fn shell_layout(w: Workspace, dir: str, from_server: bool = false, argv: Vec<str> = []) -> str {
     let size = rex_dimensions(w)
     if !w.remote.host.is_empty() {
         let extra = if from_server { ",\"cwd\":" } else { "" }
@@ -30,7 +32,9 @@ priv fn shell_layout(w: Workspace, dir: str, from_server: bool = false) -> str {
     let cwd = quoted(dir)
     // Rex restores the account SHELL after applying its env options. Set it
     // at exec time with literal arguments so the prompt and children agree.
-    let extra = if w.shell.is_empty() { "" } else {
+    let extra = if !argv.is_empty() {
+        ",\"shell\":\"none\",\"command\":${std.json.encode(argv)}"
+    } else if w.shell.is_empty() { "" } else {
         let command: Vec<str> = ["/usr/bin/env", "SHELL=${w.shell}", w.shell.clone(), "-i"]
         ",\"shell\":\"none\",\"command\":${std.json.encode(command)}"
     }
@@ -157,7 +161,7 @@ priv fn attach_rex(mut c: RexControl, mut w: Workspace, opts: RexOptions) -> Rex
         c.session = opts.selection.clone()
     } else if opts.create || opts.selection.is_empty() {
         let label = quoted(opts.selection)
-        let layout = shell_layout(w, opts.cwd)
+        let layout = shell_layout(w, opts.cwd, false, opts.command)
         let created = rpc(mut c, "session.create", "{\"label\":$label,\"initial_windows\":[{\"layout\":$layout}]}")?
         c.session = text_field(created, "session_id")
     } else { c.session = select_session(rex_sessions(mut c)?, opts.selection)? }
@@ -173,6 +177,11 @@ priv fn attach_rex(mut c: RexControl, mut w: Workspace, opts: RexOptions) -> Rex
     c.revision = number_field(data, "revision")
     w.session_id = c.session.clone()
     w.session_label = session_label(text_field(data, "label"), true)
+    if opts.create_group {
+        let name = group_main_label(w.session_label, rex_sessions(mut c)?)
+        let _ = rpc(mut c, "session.set_label", "{\"session_id\":$sid,\"label\":${quoted(name)}}")?
+        w.session_label = name.clone()
+    }
     w.rex = true
     let layout = rex_layout(data)
     // Recheck the attached layout in case it changed or this is a live switch.
@@ -235,8 +244,8 @@ priv fn mouse_payload(e: vt.MouseEvent) -> str {
 }
 
 priv fn finished_notice(code: i64) -> str {
-    if code < 0 { "Program ended. Super+W to close" }
-    else { "Exited with status $code. Super+W to close" }
+    if code < 0 { "Program ended. Close Pane to dismiss" }
+    else { "Exited with status $code. Close Pane to dismiss" }
 }
 
 priv fn input_pending(p: View) -> bool { !p.tx.is_empty() || !p.rex_mouse.is_empty() }

@@ -6,7 +6,7 @@ priv fn click_at(mut w: Workspace, x: u64, y: u64) {
     pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
 }
 
-test "search fits the right edge in a floating window, maximized and on the desktop" {
+test "search fits the window edge and centers on the desktop" {
     for small in [true, false] {
         let w = if small { layout(400, 285, 10, 19, true) } else { sample() }
         for state in 0..3u64 {
@@ -15,28 +15,54 @@ test "search fits the right edge in a floating window, maximized and on the desk
             open_picker(mut w)
             let b = picker_bounds(w)
             let pad = if w.maximized { 0u64 } else { w.cell_width }
-            assert b.x + b.w == (if w.home { w.width } else { w.frame.x + w.frame.w - pad })
+            if w.home { assert b.x == (w.width-b.w)/2 && b.y == (w.height-b.h)/2 }
+            else { assert b.x + b.w == w.frame.x + w.frame.w - pad }
             assert b.y + b.h <= w.height && b.y >= 2*w.cell_height
             assert picker_top(w) + 2*w.cell_height*picker_rows(w) <= b.y + b.h
             let hide = hide_button(w)
+            desktop_paste(mut w, "discard")
             click_at(mut w, hide.x + 2, hide.y + 2)
-            assert !w.picker.open && w.target is .None
+            assert !w.picker.open && w.target is .None && w.waiting.events.is_empty()
         }
     }
 }
 
-test "only default graphical startup requests a new shell and manual search cancels a pending login" {
+test "Rex close and maximize have separate targets and closing cancels queued input" {
+    let w = sample()
+    for maximized in [false, true] {
+        let controls = if w.maximized { bar_controls(w) } else { local_controls(w) }
+        let green = window_button(controls, .Fullscreen)
+        assert window_button(controls, .Close).x < window_button(controls, .Minimize).x
+        assert window_button(controls, .Minimize).x < green.x && green.x < sidebar_button(w).x
+        click_at(mut w, green.x+green.w/2, green.y+green.h/2)
+        assert w.fullscreen && w.maximized && !w.home && client_bounds(w).y == 2*w.cell_height
+        handle_key(mut w, 'f', terminal.MOD_SUPER | terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+        assert !w.fullscreen && w.maximized == maximized
+        window_click(mut w, .Fullscreen, terminal.MOD_ALT)
+        assert w.maximized != maximized && !w.home
+    }
+    handle_key(mut w, 'q', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert w.home && !w.done && !w.picker.open
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.picker.open && w.target is .Some(SessionRequest { mode: .Launch, .. })
+    request_session(mut w, true)
+    desktop_paste(mut w, "pending")
+    handle_key(mut w, terminal.KEY_F1+3, terminal.MOD_ALT, terminal.KEY_PRESS, .None)
+    assert w.home && !w.picker.open && w.target is .None && w.waiting.events.is_empty()
+}
+
+test "graphical startup stays on the desktop until Rex is requested" {
     let w = sample()
     start_workspace(mut w, "", true)
-    assert w.picker.start_new
-    filter_sessions(mut w, "existing")
-    assert !w.picker.start_new && w.target is .None
+    assert w.home && !w.picker.open && w.target is .None
+    handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+    assert !w.picker.open && w.target is .Some(SessionRequest { mode: .Launch, .. })
     let nested = sample()
     start_workspace(mut nested, "", false)
-    assert nested.picker.open && !nested.picker.start_new && nested.target is .None
+    assert nested.picker.open && nested.target is .None
     let resume = sample()
     start_workspace(mut resume, "editor", true)
-    assert !resume.picker.open && resume.target is .Some(SessionRequest { name: "editor", mode: .Resolve })
+    assert !resume.picker.open && resume.target is .Some(SessionRequest { name: "editor", mode: .Resolve, .. })
     let local = layout(1280, 800, 10, 19, false)
     start_workspace(mut local, "", true)
     assert local.home && !local.picker.open && local.target is .None
@@ -76,7 +102,7 @@ test "the Rex login hook starts bsh for a blank CLI session and preserves explic
             }
             assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
             t.attach(mut w.client, label, .Resolve)?
-            expect(mut w, mut t, if label == "blank" { "bsh>" } else { "blood-os >" })?
+            expect(mut w, mut t, if label == "blank" { "🩸" } else { "blood-os >" })?
             w.client.paste("printenv SHELL")
             w.client.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
             expect(mut w, mut t, if label == "blank" { "$home/.local/bin/bsh" } else { "/bin/bash" })?
@@ -103,7 +129,7 @@ test "session picker searches and scrolls duplicate labels by stable ID" {
     assert w.picker.first == end - 1 && w.picker.hover == .Some(end - 1)
     click_at(mut w, b.x + 4*w.cell_width, b.y + 7*w.cell_height)
     let expected = w.picker.items[end - 1].id
-    assert w.target is .Some(SessionRequest { name, mode: .Pick }) && name == expected
+    assert w.target is .Some(SessionRequest { name, mode: .Open, .. }) && name == expected
     assert w.client.take_input().is_empty()
 }
 
@@ -180,7 +206,7 @@ test "session picker handles early cancellation, held keys and rapid creation" {
                 w.picker.refresh_at = 100
                 w.picker.loaded = true
                 replay_waiting(mut w)
-                assert w.target is .Some(SessionRequest { name: "fresh", mode: .Create })
+                assert w.target is .Some(SessionRequest { name: "fresh", mode: .Create, .. })
                 assert w.waiting.events.is_empty() && w.client.take_input().is_empty()
             }
         }
@@ -205,7 +231,7 @@ test "an overflowing desktop input batch cancels its command and Return together
     assert w.waiting.events.is_empty() && w.waiting.bytes == 0 && !w.waiting.overflow
 }
 
-test "graphical login creates one fresh shell, docks the sidebar and can resume an older session" {
+test "graphical login leaves sessions alone until a new shell is requested" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SleepSys, std.os.Libc, std.sys.Random.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
         std.Unsafe, linuxvt.Native, pty.PtySys } {
@@ -222,7 +248,7 @@ test "graphical login creates one fresh shell, docks the sidebar and can resume 
             let w = layout(1280, 800, grid[2].to_u64(), grid[3].to_u64(), true)
             start_workspace(mut w, "", true)
             desktop_turn(mut w, mut t, std.perf.now_ns())
-            assert w.home && w.picker.start_new && w.picker.list_error.contains(socket) && !t.active()
+            assert w.home && !w.picker.open && w.picker.list_error.is_empty() && !t.active()
             let server = private_server(home, socket)?
             defer stop_server(move server)
             // Supply an explicit title for both shells. The prompt and the
@@ -234,8 +260,10 @@ test "graphical login creates one fresh shell, docks the sidebar and can resume 
             t.attach(mut older, "work", .Create)?
             let old_id = older.session()
             t.detach()
-            let retry = w.picker.refresh_at
-            desktop_turn(mut w, mut t, retry)
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            assert w.home && !w.picker.open && !t.active() && t.sessions()?.len() == 1
+            w.target = .Some(SessionRequest { name: "", mode: .Start })
+            desktop_turn(mut w, mut t, std.perf.now_ns())
             assert w.maximized && !w.home && !w.picker.open && t.active()
             assert w.client.sidebar_open() && w.client.session() != old_id
             let fresh = w.client.session()
@@ -248,7 +276,7 @@ test "graphical login creates one fresh shell, docks the sidebar and can resume 
                 assert std.perf.now_ns() < title_deadline
                 let _ = std.sys.SleepSys.usleep(5000)
             }
-            // Match the actual login pixels, including the field and host list,
+            // Match the initial sidebar pixels, including the field and host list,
             // even after a held key and after leaving a filtered search.
             let login = canvas(w)
             w.client.blit(mut login.pixels, login.width, 0, 0)
@@ -336,7 +364,7 @@ test "graphical login creates one fresh shell, docks the sidebar and can resume 
             handle_key(mut w, ']', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
             desktop_turn(mut w, mut t, std.perf.now_ns())
             desktop_turn(mut w, mut t, std.perf.now_ns())
-            assert w.home && w.picker.open && !w.picker.start_new && !t.active()
+            assert w.home && !w.picker.open && !t.active()
             assert t.sessions()?.len() == 2
         }
     }
@@ -407,8 +435,10 @@ test "native session picker lists without creating, switches by keyboard and mou
             assert w.client.session() == other
             desktop_paste(mut w, "editor")
             let b = picker_bounds(w)
-            let pitch = 3*w.cell_height
-            let first = b.y + 3*w.cell_height
+            let step = w.client.sidebar_pitch()
+            let pitch = 2*step
+            // Aim at the middle of a tab below Local and its session heading.
+            let first = b.y + (13*step+8)/16 + step + step/2
             click_at(mut w, b.x + 60, first)
             // Keys from the same event batch belong to the newly selected shell.
             desktop_paste(mut w, "printenv NATIVE_CHECK > restored.tmp && mv restored.tmp restored")
@@ -456,10 +486,28 @@ test "native session picker lists without creating, switches by keyboard and mou
             assert std.sys.Fs.read_text("$home/after")? == "alive\n"
             handle_key(mut w, ' ', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
             assert w.home && !w.picker.open
-            let launcher = rex_button(w)
-            click_at(mut w, launcher.x + 2, launcher.y + 2)
+            toggle_launcher(mut w)
+            desktop_paste(mut w, "Rex")
+            launch_selected(mut w)
             desktop_turn(mut w, mut t, std.perf.now_ns())
-            assert !w.home && !w.picker.open && w.client.search_focused()
+            assert !w.home && !w.picker.open && !w.client.search_focused()
+            assert w.client.session() == original
+            let close = window_button(if w.maximized { bar_controls(w) } else { local_controls(w) }, .Close)
+            click_at(mut w, close.x + close.w/2, close.y + close.h/2)
+            assert w.home && !w.picker.open && !w.done
+            handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
+            assert !w.home && w.client.session() == original && !w.client.search_focused()
+            let minimize = window_button(if w.maximized { bar_controls(w) } else { local_controls(w) }, .Minimize)
+            click_at(mut w, minimize.x+minimize.w/2, minimize.y+minimize.h/2)
+            assert w.home && w.minimized
+            let .Some(card) = rex_thumbnail(w) else { assert false; return }
+            click_at(mut w, card.x+card.w/2, card.y+card.h/2)
+            assert !w.home && !w.minimized && w.client.session() == original && !w.client.pane_modal()
+            click_at(mut w, minimize.x+minimize.w/2, minimize.y+minimize.h/2)
+            assert w.home && w.minimized
+            handle_key(mut w, terminal.KEY_TAB, terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            assert !w.home && !w.minimized && w.client.session() == original
+            handle_key(mut w, 'k', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
             desktop_paste(mut w, "logs")
             handle_key(mut w, ' ', terminal.MOD_SUPER | terminal.MOD_SHIFT, terminal.KEY_PRESS, .None)
             assert w.home && !w.picker.open
@@ -473,7 +521,8 @@ test "native session picker lists without creating, switches by keyboard and mou
             assert !w.home && !w.picker.open && w.client.session() == original
             handle_key(mut w, ']', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
             desktop_turn(mut w, mut t, std.perf.now_ns())
-            assert w.home && w.picker.open && !t.active()
+            assert w.home && !w.picker.open && !t.active()
+            open_picker(mut w)
             assert t.sessions()?.len() == 2
             // Creating a duplicate label must still allow an unambiguous click.
             let creator = blood_rex.Transport.new(socket, home)
@@ -491,9 +540,20 @@ test "native session picker lists without creating, switches by keyboard and mou
             handle_key(mut w, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, .None)
             desktop_turn(mut w, mut t, std.perf.now_ns())
             assert w.client.session() == original && w.client.label() == "editor"
-            handle_key(mut w, ']', terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            handle_key(mut w, 'w', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
             desktop_turn(mut w, mut t, std.perf.now_ns())
-            assert !t.active()
+            assert w.home && t.active() && !w.client.pane_modal()
+            launch_rex(mut w)
+            assert !w.home && w.client.session() == original
+            handle_key(mut w, 'w', terminal.MOD_SUPER | terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
+            assert w.client.pane_modal()
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            handle_key(mut w, 'q', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            assert !t.active() && w.home && !w.picker.open && t.sessions()?.len() == 3
+            launch_rex(mut w)
+            desktop_turn(mut w, mut t, std.perf.now_ns())
+            assert !w.picker.open && !w.home && w.client.sidebar_open() && t.sessions()?.len() == 3
         }
     }
 }
@@ -516,6 +576,35 @@ priv fn wait_nested_marker(mut job: pty.Pty, mut screen: vt.Terminal, path: str)
         }
         if n == 0 { std.sys.Stdio.eprintln("Child exited before $path"); fail std.sys.io(.Invalid, path) }
         screen.feed(buf.view_of())
+    }
+}
+
+test "desktop renders and accepts input while systemd holds an unanswered Rex socket" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SleepSys, std.os.Libc,
+        pty.PtySys, std.sys.SystemProcess } {
+        let temp = std.test.TempDir.new_in("/tmp", "startup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        std.sys.Fs.make_dir_all("$home/rex")?
+        std.sys.write_text("$home/rex/starting", "")?
+        let listener = std.os.unix_listen_with_mode("$home/rex/server.sock", 4, 0o600)?
+        defer std.os.close_quiet(move listener)
+        let root = std.sys.Fs.resolve(".")?
+        let user = std.sys.Env.var("HOME") ?? ""
+        let env: Vec<(str, str)> = [("HOME", home.clone()), ("XDG_RUNTIME_DIR", home.clone()),
+            ("XDG_DATA_HOME", std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"),
+            ("PATH", "/usr/bin"), ("TERM", "xterm-kitty"), ("LANG", "C.UTF-8")]
+        let start = std.perf.now_ns()
+        let job = pty.Pty.spawn("$root/bin/blood-os", ["--nested", "--no-wayland"],
+            pty.SpawnOptions { env: .Clear(move env), cwd: home.clone(), size: pty.WinSize.new(32, 100) })?
+        defer { let _ = pty.Pty.kill_and_close(move job) }
+        let screen = vt.Terminal.new(32, 100)
+        let first = read_frame(mut job, mut screen, 0)?
+        job.write_all(b"work")?
+        let second = read_frame(mut job, mut screen, first)?
+        job.write_all(b"\x1b[<0;20;14M\x1b[<0;20;14m")?
+        let _ = read_frame(mut job, mut screen, second)?
+        assert std.perf.now_ns() - start < 3_000_000_000
     }
 }
 
@@ -553,11 +642,13 @@ test "built desktop switches native sessions on an isolated socket without an ex
             job.write_all(b"\x1b[47;9u\x1b[47;9u\x1b[47;9un=ready && echo $n > typed && touch toggled\r")?
             wait_nested_marker(mut job, mut screen, "$home/toggled")?
             assert std.sys.Fs.read_text("$home/typed")? == "ready\n" && client.sessions()?.len() == 1
-            // Click the magnifier in the title bar of the floating 100 by 32 host.
-            job.write_all(b"\x1b[<0;84;6M\x1b[<0;84;6mlogs\x1b[110;9uexport CHECK=second && touch two\r")?
+            // Click the bottom-left filter in the floating window, using the
+            // 100 by 32 host's mouse coordinates.
+            job.write_all(b"\x1b[<0;75;27M\x1b[<0;75;27mlogs\x1b[110;9uexport CHECK=second && touch two\r")?
             wait_nested_marker(mut job, mut screen, "$home/two")?
-            assert client.sessions()?.len() == 2
-            job.write_all(b"\x1b[<0;84;6M\x1b[<0;84;6mwork\rprintenv CHECK > value && touch three\r")?
+            let created = client.sessions()?
+            assert created.len() == 2 && (created[0].label == "logs" || created[1].label == "logs")
+            job.write_all(b"\x1b[<0;75;27M\x1b[<0;75;27mwork\rprintenv CHECK > value && touch three\r")?
             wait_nested_marker(mut job, mut screen, "$home/three")?
             assert std.sys.Fs.read_text("$home/value")? == "first\n"
             assert client.sessions()?.len() == 2

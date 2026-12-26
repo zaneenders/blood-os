@@ -4,8 +4,8 @@ namespace blood_rex
 
 priv const RAIL_BG: u32 = 0xff14101f
 priv const RAIL_EDGE: u32 = 0xff383147
-priv const RAIL_TEXT: u32 = 0xffddd5ef
-priv const RAIL_MUTED: u32 = 0xffa69cb8
+priv const RAIL_TEXT: u32 = 0xffd9d1ef
+priv const RAIL_MUTED: u32 = 0xff9892a8
 priv const RAIL_ACTIVE: u32 = 0xffcbb4ff
 
 priv fn pill(mut c: Canvas, x: u64, y: u64, width: u64, height: u64, color: u32) {
@@ -45,6 +45,10 @@ priv fn styled_line(mut c: Canvas, x: u64, y: u64, cols: u64, text: str, detail:
             space -= right + 2 * c.cw
         }
         put_label(mut c, x, mid, space, text, style, ink)
+        return
+    }
+    if !c.menu_font.is_empty() && detail.is_empty() {
+        pop_label(mut c, x, y+c.ch/2, cols*c.cw, text, ink)
         return
     }
     rail_cells(mut c, x, y, cols, text, detail, ink, style == 1)
@@ -125,35 +129,43 @@ priv fn program_title(c: Canvas, caption: Caption, cols: u64, bold: bool) -> str
 }
 
 priv fn entry_name(item: DirectoryEntry) -> str {
-    if item.kind is .Session && !item.group.is_empty() { return item.label[item.group.len()+3..item.label.len()].clone() }
+    if (item.kind is .Session || item.kind is .Remote) && !item.group.is_empty() &&
+        item.label.starts_with("${item.group} / ") { return item.label[item.group.len()+3..item.label.len()].clone() }
     item.label.clone()
 }
 
-// Keep the shell name readable even when a long path runs past the edge.
-// Non-ASCII text uses the normal grid renderer at scalar boundaries.
-priv fn program_line(mut c: Canvas, x: u64, y: u64, cols: u64, title: str, ink: u32, background: u32)
+// Dim the directory separately from the application. Clip the final glyph
+// with a short opacity ramp, leaving the hover controls outside the fade.
+priv fn program_line(mut c: Canvas, x: u64, y: u64, room: u64, title: str, ink: u32, background: u32)
     needs { Glyphs }
 {
-    if c.letters.is_empty() || title.len() != std.text.char_count(title) {
-        rail_line(mut c, x, y, cols, title, "", ink, false)
+    if c.letters.is_empty() {
+        rail_line(mut c, x, y, room/c.cw, title, "", ink, false)
         return
     }
-    let room = cols*c.cw
-    let width = label_width(c, title, 0)
+    let path = program_path(title)
+    let mixed = title.len() != std.text.char_count(title)
+    let width = if mixed { pop_width(c, title) } else { label_width(c, title, 0) }
     let pen = x
     let color = ink
+    let end = x+room
+    let fade = if width > room { std.num.min(room, 4*c.cw) } else { 0u64 }
     for cp in title.chars() {
-        if cp == ' ' && (title.starts_with("bash ") || title.starts_with("bsh ") ||
-            title.starts_with("zsh ") || title.starts_with("fish ")) {
-            color = composite(ink, background, 170)
+        if pen >= end { break }
+        if cp == ' ' && path { color = composite(ink, background, 158) }
+        if cp >= 32 && cp <= 126 {
+            let glyph = c.letters[letter_index(cp, 0)]
+            put_letter(mut c.pixels.view_of_mut(), c.width, pen, y+c.ch/2, glyph, color, end, fade)
+            pen += glyph.advance
+        } else if c.menu_font.get_view(cp) is .Some(g) {
+            put_letter(mut c.pixels.view_of_mut(), c.width, pen, y+c.ch/2, g, color, end, fade)
+            pen += g.advance
+        } else {
+            if pen+c.cw > end { break }
+            let a = if end-pen < fade { (255*(end-pen)/fade).to_u32() } else { 255u32 }
+            draw_scalar(mut c, pen, y, cp, composite(color, background, a), 0)
+            pen += c.cw
         }
-        let glyph = c.letters[letter_index(cp, 0)]
-        if pen + glyph.advance > x+room { break }
-        let left = x+room-pen
-        let fade = width > room && left < 4*c.cw
-        let fg = if fade { composite(color, background, (left*255/(4*c.cw)).to_u32()) } else { color }
-        put_letter(mut c.pixels.view_of_mut(), c.width, pen, y+c.ch/2, glyph, fg)
-        pen += glyph.advance
     }
 }
 
@@ -175,32 +187,36 @@ priv fn program_hint(mut c: Canvas, edge: u64, mid: u64, text: str, visible_cols
 }
 
 priv fn session_group(mut c: Canvas, panel: Sidebar, item: DirectoryEntry, x: u64, y: u64, cols: u64,
-    units: u64, selected: bool, hover: bool) needs { Glyphs }
+    cell: RailRow, pitch: u64, selected: bool, hover: bool, index: u64 = std.u64.MAX) needs { Glyphs }
 {
     let u = c.cw
     let h = c.ch
-    let mid = y+(units-1)*h
+    let mid = y+cell.header+pitch/2
     let overview = panel.activity_view
     let header = hover && (panel.part == .Header || panel.part == .AddTab || panel.part == .Toggle)
-    let hot = hover && !header
-    if units == 3 || item.folded {
-        let indent = if item.group.is_empty() { 2u64 } else { 3u64 }
-        let cy = if item.folded { y+h } else { y+h/2 }
-        let room = cols-indent-(if header { 8u64 } else if item.folded { 5u64 } else { 2u64 })
-        let color = if item.folded && selected { RAIL_ACTIVE } else if header { RAIL_MUTED } else { 0xff847a95u32 }
-        styled_line(mut c, x+indent*u, cy-h/2+h/8, room, entry_name(item), item.detail, color, 2)
+    let hot = hover && (panel.part == .Program || panel.part == .Close)
+    let cached = item.kind is .Remote
+    let width = cols*u
+    if cell.header != 0 {
+        let indent = width*18/218
+        // The session name stays anchored while the child rows change.
+        let cy = y+pitch/2
+        let controls = if header && item.empty { 4u64 } else if header { 8u64 } else { 2u64 }
+        let room = (width-indent-controls*u)/u
+        let color = if header { RAIL_MUTED } else { 0xff716b80u32 }
+        styled_line(mut c, x+indent, cy-h/2, room, entry_name(item), item.detail, color, 2)
         if header {
             let side = std.num.min(h, u*2)
-            let left = c.width-6*u-side/2
+            let left = c.width-(if item.empty { 2u64 } else { 6u64 })*u-side/2
             let top = cy-side/2
             let ink = if panel.part == .AddTab { RAIL_TEXT } else { RAIL_MUTED }
             rail_stroke(mut c, left, top, side, [4,12, 5,8, 8,5, 12,4, 16,5, 19,8, 20,12, 19,16, 16,19, 12,20, 8,19, 5,16, 4,12], ink)
             rail_stroke(mut c, left, top, side, [8,12, 16,12], ink)
             rail_stroke(mut c, left, top, side, [12,8, 12,16], ink)
         }
-        if (header || item.folded) && panel.query.trim().is_empty() {
-            rail_icon(mut c, if item.folded { .Next } else { .Down }, c.width-2*u, cy,
-                if panel.part == .Toggle && hover { RAIL_TEXT } else { RAIL_MUTED })
+        if header && !item.empty && panel.query.trim().is_empty() {
+            disclosure_arrow(mut c, panel.motion, index, item.folded, c.width-2*u, cy,
+                if panel.part == .Toggle { RAIL_TEXT } else { RAIL_MUTED })
         }
         if header && panel.hint_visible {
             if panel.part == .Toggle {
@@ -208,36 +224,63 @@ priv fn session_group(mut c: Canvas, panel: Sidebar, item: DirectoryEntry, x: u6
             } else if panel.part == .AddTab { program_hint(mut c, x, cy, "New Tab in Session", 0) }
             else { program_hint(mut c, x, cy, item.label, room) }
         }
-        if item.folded { return }
+        if cell.height == cell.header { return }
     }
-    let bg = if selected { 0xff302a40u32 } else if hot { 0xff221e2du32 } else { RAIL_BG }
-    if selected || hot {
-        let gap = if overview { h/20 } else { h/6 }
-        let border = if selected { std.num.max(1u64, u/10) } else { 0u64 }
-        if selected { pill(mut c, x+u, mid-h+gap, (cols-2)*u, 2*(h-gap), 0xff433b52) }
-        pill(mut c, x+u+border, mid-h+gap+border, (cols-2)*u-2*border, 2*(h-gap-border), bg)
+    let bg = if selected { 0xff2f2a3eu32 } else { RAIL_BG }
+    if selected {
+        let gap = std.num.max(1u64, pitch/32)
+        let border = std.num.max(1u64, u/10)
+        let inset = width*10/218
+        let top = y+cell.header+gap
+        pill(mut c, x+inset, top, width-2*inset, pitch-2*gap, 0xff484156)
+        pill(mut c, x+inset+border, top+border, width-2*(inset+border), pitch-2*(gap+border), bg)
     }
-    program_badge(mut c, x+u*11/4, mid, item.caption.codex)
-    let ink = if selected || hot { RAIL_TEXT } else { 0xffa59bb7u32 }
-    let close = hot && !item.block.is_empty()
+    let badge_x = x+width*28/218
+    program_badge(mut c, badge_x, mid, pitch, item.caption)
+    let ink = if selected || hot { RAIL_TEXT } else { RAIL_MUTED }
+    let close = hot && !cached && !item.block.is_empty()
+    let muted = panel.muted.contains(item.window)
+    let marked = panel.marked.contains(item.window)
     let status = item.activity != .Idle && item.activity != .None && (!overview || item.activity != .Done)
-    let room = cols - (if close || status { 9u64 } else { 6u64 })
+    let reserved = if close { 3u64 } else { 0u64 }
+    if muted { reserved += 3 }
+    if reserved == 0 && status { reserved = 3 }
+    let label_x = x+width*43/218
+    let available = c.width-label_x-width*19/218-reserved*u
+    let room = available/u
     let title = program_title(c, item.caption, room, false)
     let line = if overview { mid-h*9/10 } else { mid-h/2 }
-    program_line(mut c, x+u*17/4, line, room, title, ink, bg)
+    program_line(mut c, label_x, line, available, title, ink, bg)
     if overview {
         let age = activity_age(panel.wall, item.updated)
         let detail = if age.is_empty() { item.detail.clone() } else { age.clone() }
-        styled_line(mut c, x+u*17/4, mid, cols-6, item.label, detail, 0xff847a95, 2)
+        styled_line(mut c, label_x, mid, cols-6, item.label, detail, 0xff847a95, 2)
     }
     let right = c.width - 3*u
     let cy = if overview { line+h/2 } else { mid }
-    if close { rail_icon(mut c, .Clear, right, cy, if panel.part == .Close { RAIL_TEXT } else { RAIL_MUTED }) }
-    else if item.activity == .Working { work_dots(mut c, right-u, cy, panel.phase, ink) }
-    else if status { draw_activity(mut c.pixels.view_of_mut(), c.width, right, cy, 2*u, item.activity, panel.phase) }
+    if close {
+        if panel.part == .Close {
+            let r = pitch/3
+            pill(mut c, right-r, cy-r, r*2, r*2, composite(RAIL_TEXT, bg, 22))
+        }
+        rail_icon(mut c, .Clear, right, cy, if panel.part == .Close { RAIL_TEXT } else { RAIL_MUTED })
+        right -= 3*u
+    }
+    if marked {
+        let d = pitch/4
+        let top = mid-pitch/4-d/4
+        let left = badge_x+pitch/5-d/2
+        pill(mut c, left-1, top-1, d+2, d+2, bg)
+        pill(mut c, left, top, d, d, 0xff7599ff)
+    }
+    if muted { rail_icon(mut c, .Muted, right, cy, RAIL_MUTED) }
+    if !close && !marked && !muted && status {
+        if item.activity == .Working { work_dots(mut c, right-u, cy, panel.phase, ink) }
+        else { draw_activity(mut c.pixels.view_of_mut(), c.width, right, cy, 2*u, item.activity, panel.phase) }
+    }
     if hot && panel.hint_visible {
         if panel.part == .Program { program_hint(mut c, x, cy, item.caption.title, room) }
-        if panel.part == .Close { program_hint(mut c, x, cy, if item.split { "Close Pane" } else { "Close Tab" }, 0) }
+        if panel.part == .Close { program_hint(mut c, x, cy, if item.split && panel.activity_view { "Close Pane" } else { "Close Tab" }, 0) }
     }
 }
 
@@ -251,35 +294,57 @@ priv fn desktop_footer(mut c: Canvas, panel: Sidebar, x: u64, y: u64, cols: u64)
     }
     let focused = !panel.typing
     let field = (cols-9)*u
-    let bg = if focused { 0xff292337u32 } else if panel.action == .Search { 0xff231e30u32 } else { 0xff1d1927u32 }
-    pill(mut c, x+u, y+h/5, field, h*8/5, bg)
-    rail_icon(mut c, .Search, x+u*5/2, mid, RAIL_MUTED)
-    let value = panel.query
-    let count = std.text.char_count(value)
-    let room = cols-16
-    if count == 0 {
-        rail_line(mut c, x+4*u, y+h/2, room, if panel.host_picker { "Hosts" } else { "Filter" }, "", RAIL_MUTED, false)
+    if !focused && panel.query.is_empty() && !panel.host_picker {
+        rail_icon(mut c, .Filter, x+u*5/2, mid, if panel.action == .Search { RAIL_TEXT } else { RAIL_MUTED })
     } else {
-        let first = 0u64
-        if count > room {
-            for i in 0..(count-room) { first += std.text.scalar_len(value.byte(first)) }
+        let bg = if focused { 0xff292337u32 } else if panel.action == .Search { 0xff231e30u32 } else { 0xff1d1927u32 }
+        pill(mut c, x+u, y+h/5, field, h*8/5, bg)
+        rail_icon(mut c, .Search, x+u*5/2, mid, RAIL_MUTED)
+        let value = panel.query
+        let room = cols-16
+        let cursor = x+4*u
+        if value.is_empty() {
+            rail_line(mut c, x+4*u, y+h/2, room, if panel.host_picker { "Hosts" } else { "Filter" }, "", RAIL_MUTED, false)
+        } else {
+            // Keep the end of a long filter visible. Measure the caret with
+            // the same proportional advances and Unicode fallback as the text.
+            let first = 0u64
+            let width = pop_width(c, value)
+            for cp in value.chars() {
+                if width <= room*u { break }
+                width -= pop_advance(c, cp)
+                first += std.text.scalar_len(value.byte(first))
+            }
+            pop_label(mut c, cursor, mid, room*u, value[first..value.len()], RAIL_TEXT)
+            cursor += width
+            rail_icon(mut c, .Clear, c.width-10*u, mid, if panel.action == .Clear { RAIL_TEXT } else { RAIL_MUTED })
         }
-        rail_cells(mut c, x+4*u, y+h/2, room, value[first..value.len()], "", RAIL_TEXT, false)
-        rail_icon(mut c, .Clear, c.width-10*u, mid, if panel.action == .Clear { RAIL_TEXT } else { RAIL_MUTED })
+        if focused { fill_rect(mut c, cursor-1, mid-h/2, 2, h, RAIL_ACTIVE) }
     }
-    if focused { fill_rect(mut c, x+(4+std.num.min(count,room))*u-1, mid-h/2, 2, h, RAIL_ACTIVE) }
-    if !panel.host_picker { rail_icon(mut c, .Plus, c.width-6*u, mid, if panel.action == .New { RAIL_TEXT } else { RAIL_MUTED }) }
-    rail_icon(mut c, if panel.live_host.is_empty() { .Globe } else { .Computer }, c.width-2*u, mid,
+    if !panel.host_picker { rail_icon(mut c, .NewSession, c.width-6*u, mid, if panel.action == .New { RAIL_TEXT } else { RAIL_MUTED }) }
+    rail_icon(mut c, if panel.live_host.is_empty() { .AddHost } else { .Computer }, c.width-2*u, mid,
         if panel.action == .AddHost || panel.action == .Back { RAIL_TEXT } else { RAIL_MUTED })
 }
 
-priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, first: u64, count: u64, step: u64)
+// Paint the first entry at a nonnegative position, then keep just its
+// visible part. The rest of the entries can be painted in place.
+priv fn clip_first_row(mut c: Canvas, left: u64, height: u64, inset: u64) {
+    let width = c.width-left
+    let line = Vec.filled<u32>(width, RAIL_BG)
+    for y in inset..height {
+        line.items.copy_from_slice(0, c.pixels.view_of(), y*c.width+left, width)
+        c.pixels.items.copy_from_slice((y-inset)*c.width+left, line.view_of(), 0, width)
+    }
+    fill_rect(mut c, left, height-inset, width, inset, RAIL_BG)
+}
+
+priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, first: u64, count: u64, layout: RailLayout)
     needs { Glyphs }
 {
     let width = cols * c.cw
     let x = c.width - width
     let height = rows * c.ch
-    let pitch = step * c.ch
+    let pitch = layout.pitch
     let pad = (pitch - c.ch) / 2
     let edge = std.num.max(1u64, c.cw / 8)
     fill_rect(mut c, x, 0, width, height, RAIL_BG)
@@ -288,25 +353,34 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
     let editing = !panel.rename.id.is_empty()
     let attached = !panel.live_host.is_empty() && !editing
     let title = if remote { panel.host.clone() } else if editing { "Rename session" }
-        else if attached { "Live ${panel.live_host}" } else { "This computer" }
+        else if attached { "Live ${panel.live_host}" } else if desktop_list(panel, rows) { "Local" } else { "This computer" }
     let action = if remote { "Back" } else if attached { "Local" } else { "Hide" }
     let desktop = desktop_list(panel, rows)
     if !desktop {
         if panel.action == .Back {
             pill(mut c, c.width - 10 * c.cw, pitch / 10, 9 * c.cw, pitch - 2 * (pitch / 10), 0xff302a40)
         }
-        rail_icon(mut c, if remote || attached { .Globe } else { .Computer }, x + 3 * c.cw, pitch / 2, RAIL_TEXT)
-        rail_line(mut c, x + 5 * c.cw, pad, cols - 6, title, action, RAIL_TEXT, true)
+        if preview_hosts(panel) {
+            rail_line(mut c, x + 2*c.cw, pad, cols - 3, "Hosts", action, RAIL_TEXT, true)
+            fill_rect(mut c, x, pitch-edge, width, edge, RAIL_EDGE)
+        } else {
+            rail_icon(mut c, if remote || attached { .Globe } else { .Computer }, x + 3 * c.cw, pitch / 2, RAIL_TEXT)
+            rail_line(mut c, x + 5 * c.cw, pad, cols - 6, title, action, RAIL_TEXT, true)
+        }
         let search = search_rows(panel, rows) * c.ch
         if search != 0 { sidebar_search(mut c, panel, x, pitch, search, cols) }
     }
-    let start_y = list_top(panel, rows, step)*c.ch
+    let start_y = layout.top
     let row_y = start_y
     for i in 0..count {
+        if i == 1 && layout.inset > 0 {
+            clip_first_row(mut c, x+edge, row_y, layout.inset)
+            row_y -= layout.inset
+        }
         let index = first + i
-        let y = row_y
-        let units = entry_height(panel, index, rows, step)
-        row_y += units*c.ch
+        let cell = visible_rail_row(panel, layout, index, row_y)
+        let y = row_y+cell.gap
+        row_y += cell.height
         if index >= panel.entries.len() {
             if index == 0 {
                 rail_line(mut c, x + 2 * c.cw, y + pad, cols - 3, "Loading...", "", RAIL_MUTED, false)
@@ -316,47 +390,91 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
         let item = panel.entries[index]
         let selected = if desktop && panel.typing { item.current } else { index == panel.selected && selectable(item) }
         let hover = panel.hover == .Some(index) && selectable(item)
-        if desktop && item.kind is .Session {
-            session_group(mut c, panel, item, x, y, cols, units, selected, hover)
+        if desktop && (item.kind is .Session || (item.kind is .Remote && !item.remote_session.is_empty())) {
+            session_group(mut c, panel, item, x, y, cols, cell, pitch, selected, hover, index)
             continue
         }
+        let machine = desktop && (machine_heading(item) || (item.kind is .Host && !panel.host_picker))
+        let mid = y+(if machine { (pitch*13+8)/32 } else { (cell.height-cell.gap)/2 })
         let background = if selected { 0xff393248u32 } else if hover { 0xff282235u32 } else { RAIL_BG }
-        if selected || hover {
+        if (selected || hover) && !(desktop && ((item.kind is .Host && !panel.host_picker) || item.kind is .NewRemote || item.kind is .NewLocal)) {
             let gap = pitch / 12
-            pill(mut c, x + c.cw, y + gap, width - 2 * c.cw, pitch - gap * 2, background)
+            let inset = if item.parent_host.is_empty() || item.kind is .Remote { c.cw } else { 4*c.cw }
+            pill(mut c, x + inset, y + gap, width - inset - c.cw, pitch - gap * 2, background)
         }
         let heading = item.kind is .Heading
-        if desktop && item.kind is .Host && !panel.host_picker {
-            let mid = y+pitch/2
-            let ink = if hover || selected || !item.folded { RAIL_TEXT } else { RAIL_MUTED }
-            let room = cols-(if hover { 13u64 } else { 9u64 })
-            rail_icon(mut c, .Globe, x+3*c.cw, mid, ink)
-            rail_line(mut c, x+5*c.cw, y+pad, room, item.label, "", ink, true)
+        if (desktop || preview_hosts(panel)) && item.kind is .Host && !panel.host_picker {
+            let ink = if hover || selected { RAIL_TEXT } else { RAIL_MUTED }
+            let room = cols-(if hover { 13u64 } else { 6u64 })
+            rail_icon(mut c, .Globe, x+width*25/218, mid, ink, pitch*7/16)
+            rail_line(mut c, x+width*46/218, mid-c.ch/2, room, item.label, "", ink, true)
             if hover {
-                rail_icon(mut c, .Plus, c.width-6*c.cw, mid, if panel.part == .AddTab { RAIL_ACTIVE } else { RAIL_MUTED })
+                rail_icon(mut c, .NewSession, c.width-6*c.cw, mid, if panel.part == .AddTab { RAIL_ACTIVE } else { RAIL_MUTED })
                 if panel.hint_visible && panel.hover_block == item.id {
                     if panel.part == .AddTab { program_hint(mut c, x, mid, "New session on ${item.label}", 0) }
                     else if panel.part == .Toggle {
                         program_hint(mut c, x, mid, if item.folded { "Expand host" } else { "Collapse host" }, 0)
                     } else { program_hint(mut c, x, mid, item.label, room) }
                 }
+                disclosure_arrow(mut c, panel.motion, index, item.folded, c.width-2*c.cw, mid,
+                    if panel.part == .Toggle { RAIL_ACTIVE } else { RAIL_MUTED })
             }
-            rail_icon(mut c, if item.folded { .Next } else { .Down }, c.width-2*c.cw, mid,
-                if hover && panel.part == .Toggle { RAIL_ACTIVE } else { RAIL_MUTED })
             continue
         }
-        if desktop && !item.parent_host.is_empty() {
-            let ink = if selected || hover { RAIL_TEXT } else { RAIL_MUTED }
+        if desktop && (item.kind is .NewLocal || item.kind is .NewRemote) {
+            let ink = if hover || selected { RAIL_TEXT } else { RAIL_MUTED }
+            rail_icon(mut c, .NewSession, x+width*28/218, mid, ink, pitch*17/32)
+            rail_line(mut c, x+width*45/218, mid-c.ch/2, cols-7, "New Session", "", ink, false)
+            continue
+        }
+        if (desktop || preview_hosts(panel)) && !item.parent_host.is_empty() && !heading {
+            let ink = if item.current { 0xff80e0cbu32 } else if selected || hover { RAIL_TEXT } else { RAIL_MUTED }
+            if !item.block.is_empty() {
+                program_badge(mut c, x+c.cw*11/4, y+pitch/2, pitch, item.caption)
+                rail_line(mut c, x+4*c.cw, y+pad, cols-5, item.caption.title, "", ink, false)
+                continue
+            }
+            if item.kind is .Remote {
+                if hover { rail_icon(mut c, if item.folded { .Next } else { .Down }, c.width-2*c.cw, y+pitch/2, ink) }
+                let room = cols-(if hover { 6u64 } else { 3u64 })
+                let color = if hover || selected || item.current { ink } else { 0xff847a95u32 }
+                if !c.menu_font.is_empty() && item.detail.is_empty() {
+                    pop_label(mut c, x+2*c.cw, y+pitch/2, room*c.cw, item.label, color)
+                } else { rail_line(mut c, x+2*c.cw, y+pad, room, item.label, item.detail, color, true) }
+                continue
+            }
             if !(item.kind is .Note) {
-                rail_icon(mut c, if item.kind is .NewRemote { .Plus } else { .Terminal }, x+5*c.cw, y+pitch/2, ink)
+                rail_icon(mut c, if item.kind is .NewRemote { .NewSession } else { .Terminal }, x+width*28/218, mid, ink)
             }
-            let detail = if hover && item.kind is .Remote { "Preview" } else { item.detail.clone() }
-            rail_line(mut c, x+7*c.cw, y+pad, cols-9, item.label, detail, ink, selected)
+            rail_line(mut c, x+width*45/218, mid-c.ch/2, cols-7, if item.kind is .NewRemote { "New Session" } else { item.label.clone() }, item.detail, ink, false)
+            if hover && panel.hint_visible && panel.hover_block == item.id && item.kind is .Remote {
+                program_hint(mut c, x, y+pitch/2, "Preview ${item.label}", 0)
+            }
             continue
         }
-        if desktop && heading && item.label == "SESSIONS" {
-            rail_icon(mut c, if attached { .Globe } else { .Computer }, x+3*c.cw, y+pitch/2, RAIL_MUTED)
-            rail_line(mut c, x+c.cw*17/4, y+pad, cols-5, title, "+ Group", RAIL_MUTED, true)
+        if desktop && heading && item.group.is_empty() && (item.label == "SESSIONS" || item.label == "Local") {
+            let local = item.label == "Local" || !attached
+            let name = if local { "Local" } else { title.clone() }
+            rail_icon(mut c, if local { .Computer } else { .Globe }, x+width*27/218, mid, RAIL_MUTED, pitch*9/16)
+            rail_line(mut c, x+width*46/218, mid-c.ch/2, cols-6, name, "", RAIL_MUTED, true)
+            if local && panel.hover == .Some(index) && panel.query.is_empty() && !panel.activity_view {
+                if !attached && panel.part == .AddGroup {
+                    let group = if c.letters.is_empty() || label_width(c, "+ Group", 2) > 6*c.cw { "Group" } else { "+ Group" }
+                    styled_line(mut c, c.width-13*c.cw, mid-c.ch/2, 6, group, "", RAIL_TEXT, 2)
+                }
+                rail_icon(mut c, .NewSession, c.width-6*c.cw, mid, if panel.part == .AddTab { RAIL_ACTIVE } else { RAIL_MUTED })
+                disclosure_arrow(mut c, panel.motion, index, panel.home.hidden, c.width-2*c.cw, mid,
+                    if panel.part == .Toggle { RAIL_ACTIVE } else { RAIL_MUTED })
+                if panel.hint_visible && panel.part == .AddGroup { program_hint(mut c, x, mid, "New Session Group", 0) }
+                if panel.hint_visible && panel.part == .AddTab { program_hint(mut c, x, mid, "New Session on Local", 0) }
+            }
+            continue
+        }
+        if desktop && heading && !item.group.is_empty() {
+            let add = panel.hover == .Some(index) && !item.home && item.parent_host.is_empty()
+            rail_line(mut c, x+width*18/218, mid-c.ch/2, cols-(if add { 12u64 } else { 4u64 }),
+                item.label, "", RAIL_MUTED, true)
+            if add { rail_line(mut c, c.width-10*c.cw, mid-c.ch/2, 9, "+ Session", "", RAIL_ACTIVE, true) }
             continue
         }
         if desktop && heading && item.group.is_empty() {
@@ -380,7 +498,7 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
             if item.activity != .None {
                 draw_activity(mut c.pixels.view_of_mut(), c.width, cx, cy, std.num.min(c.cw*5/2, pitch), item.activity, panel.phase)
             } else {
-                let plus = item.kind is .Launcher || item.kind is .AddHost || item.kind is .NewRemote
+                let plus = item.kind is .Launcher || item.kind is .AddHost || item.kind is .NewRemote || item.kind is .NewLocal
                 rail_icon(mut c, if item.kind is .Host { .Globe } else if plus { .Plus } else { .Terminal }, cx, cy, mark)
             }
         }
@@ -393,7 +511,8 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
             else if !item.detail.is_empty() { item.detail.clone() }
             else if hover && item.kind is .Remote { "Preview" }
             else if hover && item.kind is .Session && !pencil { "Open" } else { "" }
-        let name = if !item.block.is_empty() { "${item.label} / ${item.caption.title}" }
+        let name = if item.kind is .Remote && !item.block.is_empty() { item.caption.title.clone() }
+            else if !item.block.is_empty() { "${item.label} / ${item.caption.title}" }
             else if heading && item.label == "SESSIONS" { "Sessions" }
             else if heading && item.label == "HOSTS" { "Hosts" } else { entry_name(item) }
         let room = cols - indent - (if close { 9u64 } else if host || pencil { 5u64 } else { 2u64 })
@@ -404,13 +523,26 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
             detail, ink, heading || selected)
     }
     let bottom = height - 2 * c.ch
-    if panel.entries.len() > count {
-        let track = bottom - start_y
-        let start = start_y + track * first / panel.entries.len()
-        let length = track * count / panel.entries.len()
-        fill_rect(mut c, c.width - 3 * edge, start, 2 * edge, std.num.max(edge, length), RAIL_MUTED)
+    draw_disclosure(mut c, panel.motion, pitch)
+    let track = bottom-start_y
+    if desktop && panel.scrollbar_until != 0 {
+        let (position, total) = rail_extent(panel, layout, first)
+        if total > track {
+            let d = std.num.max(3u64, pitch/6)
+            let length = std.num.max(d, track*track/total)
+            let start = start_y + (track-length)*std.num.min(position, total-track)/(total-track)
+            pill(mut c, c.width-d-2*edge, start, d, length, 0xff898492)
+        }
+    } else if !desktop && panel.entries.len() > count {
+        let start = start_y + track*first/panel.entries.len()
+        let length = track*count/panel.entries.len()
+        fill_rect(mut c, c.width-3*edge, start, 2*edge, std.num.max(edge, length), RAIL_MUTED)
     }
-    if desktop { desktop_footer(mut c, panel, x, bottom, cols); return }
+    if desktop {
+        if row_y > bottom { fill_rect(mut c, x+edge, bottom, width-edge, height-bottom, RAIL_BG) }
+        desktop_footer(mut c, panel, x, bottom, cols)
+        return
+    }
     fill_rect(mut c, x, bottom, width, edge, RAIL_EDGE)
     if editing {
         let error = panel.rename.error
@@ -419,24 +551,30 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
             if cols >= 28 { "Esc Cancel" } else { "Cancel" }, if error.is_empty() { RAIL_ACTIVE } else { 0xffff8696 }, false)
         return
     }
+    let paused = remote && panel.preview.screen.viewport_offset() != 0
+    let live = remote && panel.preview.loaded && !paused && panel.message.is_empty()
+    if live {
+        pill(mut c, c.width - 11*c.cw, bottom + c.ch/4, 10*c.cw, c.ch*3/2,
+            if panel.action == .Refresh { 0xff33565a } else { 0xff253e41 })
+        rail_line(mut c, x + 2*c.cw, bottom + c.ch/2, cols - 13, "Read only", "", 0xff80e0cb, false)
+        rail_line(mut c, c.width - 19*c.cw/2, bottom + c.ch/2, 8, "Connect", "", 0xff80e0cb, true)
+        return
+    }
     if panel.action == .Refresh {
         pill(mut c, c.width - 11*c.cw, bottom + c.ch / 4, 10*c.cw, c.ch * 3 / 2, 0xff302a40)
     } else if panel.action == .New && panel.message.is_empty() && !remote {
         pill(mut c, x + c.cw, bottom + c.ch / 4, (new_columns(panel, cols)-1)*c.cw, c.ch * 3 / 2, 0xff302a40)
     }
-    let paused = remote && panel.preview.screen.viewport_offset() != 0
-    let live = remote && panel.preview.loaded && !paused && panel.message.is_empty()
     let hint = if remote && panel.preview.session.is_empty() && panel.selected < panel.entries.len() &&
         panel.entries[panel.selected].kind is .NewRemote { "Enter New" }
         else if remote && panel.preview.session.is_empty() { "Preview" }
         else if paused { "Paused" }
-        else if live && cols >= 29 { "Live · Read only" }
         else if remote { "Read only" } else if panel.host_picker { "Enter Host" } else if cols < 28 { "+ New" }
         else { "+ New session" }
     let label = if panel.message.is_empty() { hint } else { panel.message.clone() }
-    let action_hint = if paused { "R Go live" } else if live { "I Connect" }
+    let action_hint = if paused { "R Go live" }
         else if panel.typing || !remote { "Refresh" } else { "R Refresh" }
-    let ink = if live { 0xff80e0cbu32 } else if !remote && panel.message.is_empty() { RAIL_ACTIVE }
+    let ink = if !remote && panel.message.is_empty() { RAIL_ACTIVE }
         else { RAIL_MUTED }
     rail_line(mut c, x + 2*c.cw, bottom + c.ch/2, cols - 3, label, action_hint, ink, false)
 }

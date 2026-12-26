@@ -1,5 +1,5 @@
-/// Linux-PAM is the only authentication authority. Use the machine's login
-/// service unchanged. Special conversations (MFA, expiry, etc.) go to the
+/// Linux-PAM is the only authentication authority. Passwords go to login.
+/// Special conversations (MFA, expiry, etc.) go to the
 /// system login prompt instead of guessing how to answer them.
 namespace desktop
 
@@ -20,6 +20,7 @@ priv struct Conversation {
 priv struct Challenge {
     priv answer: u64 = 0,
     priv unsupported: i32 = 0,
+    priv password_required: i32 = 0,
 }
 
 @derive(Copy)
@@ -62,7 +63,16 @@ priv fn respond(count: i32, messages: u64, out: u64, data: u64) -> i32
         let addr = list.read_at(i)
         if addr == 0 { return PAM_CONV_ERR }
         let msg = std.ffi.Ptr.from_raw<Message>(addr).read()
-        if msg.style == 3 || msg.style == 4 { continue }
+        if msg.style == 3 || msg.style == 4 {
+            // Only translate known Aurora notices. Never render arbitrary
+            // module output or treat a message as authentication.
+            if msg.text != 0 && (Login.same(msg.text, c"Your password is required to enable Touch ID.") == 0 ||
+                Login.same(msg.text, c"Your password is required to use Touch ID.") == 0 ||
+                Login.same(msg.text, c"Too many failed fingerprint attempts. Use your password.") == 0) {
+                state.write(Challenge { answer: request.answer, unsupported: request.unsupported, password_required: 1 })
+            }
+            continue
+        }
         if msg.style != 1 || request.answer == 0 || index != count.to_u64() || msg.text == 0 ||
             (Login.same(msg.text, c"Password: ") != 0 && Login.same(msg.text, c"Password:") != 0) {
             state.write(Challenge { answer: request.answer, unsupported: 1 })
@@ -88,6 +98,7 @@ pub fn login_message(count: i32, messages: u64, out: u64, data: u64) -> i32 {
 priv struct Transaction {
     priv handle: u64 = 0, priv data: u64 = 0, priv result: i32 = PAM_CONV_ERR,
     priv session_started: bool = false,
+    priv answered: bool = false,
     priv authenticated: bool = false, priv credentials: bool = false, priv opened: bool = false,
 }
 
@@ -119,32 +130,38 @@ priv fn same_account(t: Transaction, name: std.ffi.CStr) -> bool needs { Pam, Lo
 }
 
 @derive(Copy)
-priv enum Decision { Retry, Console, Accepted }
+priv enum Decision { Retry, PasswordRequired, Console, Accepted }
 
-priv fn authenticate(mut t: Transaction, user: str, mut field: [u8]) -> Decision
+priv fn authenticate(mut t: Transaction, user: str, mut field: [u8], touch: bool = false) -> Decision
     needs { Pam, Login, PrivateInput, std.Unsafe, std.mem.Arena }
 {
     defer PrivateInput.erase(mut field)
     if t.handle != 0 || t.data != 0 || !valid_account(user) || field.len != 512 ||
-        field[0] == 0 || field[511] != 0 { return .Console }
+        (field[0] == 0) != touch || field[511] != 0 { return .Console }
     let name = std.ffi.CStr.from_str(user) ?? return .Console
     t.data = Login.alloc(1, std.mem.size_of<Challenge>())
     if t.data == 0 { return .Console }
     let conv = Conversation { callback: Pam.callback(), context: t.data }
     let handle = 0u64
-    t.result = Pam.start(c"login", name, conv, mut handle)
+    let service = if touch { c"blood-touch-id" } else { c"login" }
+    t.result = Pam.start(service, name, conv, mut handle)
     if t.result != 0 { return .Console }
     t.handle = handle
     t.result = Pam.set(t.handle, PAM_TTY, c"tty1")
     if t.result != 0 { return .Console }
-    let answer = Login.alloc(1, 512)
-    if answer == 0 { return .Console }
-    let _ = Pam.copy(answer, field)
-    PrivateInput.erase(mut field)
     let ctx = std.ffi.MutPtr.from_raw<Challenge>(t.data)
-    ctx.write(Challenge { answer })
+    if !touch {
+        let answer = Login.alloc(1, 512)
+        if answer == 0 { return .Console }
+        let _ = Pam.copy(answer, field)
+        PrivateInput.erase(mut field)
+        ctx.write(Challenge { answer })
+    }
     t.result = Pam.auth(t.handle, PAM_DISALLOW_NULL_AUTHTOK)
+    t.answered = !touch && ctx.read().answer == 0
     release_answer(t)
+    if touch && ctx.read().password_required != 0 { return .PasswordRequired }
+    if touch && (t.result != 0 || ctx.read().unsupported != 0) { return .Retry }
     if ctx.read().unsupported != 0 { return .Console }
     if t.result == 7 || t.result == 10 || t.result == 6 { return .Retry }
     if t.result != 0 { return .Console }

@@ -40,14 +40,13 @@ priv struct WayOptions {
 
 priv struct WayHost {
     priv servers: Vec<wayland.Server>, priv clients: Vec<std.sys.IoChild>,
+    priv chromium: Vec<std.sys.IoChild>, priv apps: Vec<std.sys.IoChild>,
     priv replaced_xkb: bool = false, priv browser_started: u64 = 0, priv browser_pid: u32 = 0,
     priv path: str = "", priv xkb: str = "", priv dedicated: bool = false,
-    priv profile: str = "", priv scale: str = "",
+    priv profile: str = "", priv chromium_dir: str = "", priv scale: str = "",
 }
 
-// Ladybird routes launches for an open profile to the original process.
-// Each space has a different Wayland socket and needs its own process.
-priv fn browser_profile(space: u64) -> str { "blood-os-$space" }
+priv const LADYBIRD_PROFILE: str = "blood-os"
 
 priv fn browser_scale(width: u64, height: u64) -> str {
     if width >= 2240 && height >= 1400 { "1.75" }
@@ -61,22 +60,34 @@ priv fn browser_args(profile: str, cpu: bool, url: str) -> Vec<str> {
     move args
 }
 
+priv fn close_app(mut server: wayland.Server, mut child: std.sys.IoChild)
+    needs { wayland.Linux, std.os.Libc }
+{
+    server.request_close()
+    let until = std.perf.now_ns()+750_000_000
+    while std.perf.now_ns() < until && (child.try_wait() ?? .Some(.Unknown)) is .None {
+        let _ = server.turn(std.perf.now_ns())
+        let fds = std.os.poll_batch(-1, 0)
+        let (n, _) = server.watch(mut fds.items)
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(n), 10) ?? 0
+    }
+}
+
 priv fn close_way(move h: WayHost) needs { wayland.Linux, std.os.Libc, std.sys.Process } {
-    // Keep the socket alive while the launched app saves its session. Rex
-    // or another client may be in front when the desktop shuts down.
-    if !h.servers.is_empty() && !h.clients.is_empty() &&
-        (if h.dedicated { h.servers[0].ready() } else { h.servers[0].show_external("ladybird") }) {
-        h.servers[0].request_close()
-        let until = std.perf.now_ns()+750_000_000
-        while std.perf.now_ns() < until && (h.clients[0].try_wait() ?? .Some(.Unknown)) is .None {
-            let _ = h.servers[0].turn(std.perf.now_ns())
-            let fds = std.os.poll_batch(-1, 0)
-            let (n, _) = h.servers[0].watch(mut fds.items)
-            let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(n), 10) ?? 0
+    // Keep the socket alive while the launched apps save their sessions.
+    if !h.servers.is_empty() {
+        if !h.clients.is_empty() &&
+            (if h.dedicated { h.servers[0].ready() } else { h.servers[0].show_external("ladybird") }) {
+            close_app(mut h.servers[0], mut h.clients[0])
+        }
+        if !h.chromium.is_empty() && h.servers[0].show_external("chromium") {
+            close_app(mut h.servers[0], mut h.chromium[0])
         }
     }
-    let WayHost { servers, clients, xkb, .. } = move h
+    let WayHost { servers, clients, chromium, apps, xkb, .. } = move h
     for server in move servers { wayland.Server.close(move server) }
+    for child in move apps { clients.push_linear(move child) }
+    for child in move chromium { clients.push_linear(move child) }
     for child in move clients {
         let done = child.wait_within(750_000_000) ?? .None
         if done.is_some() { let _ = std.sys.IoChild.wait(move child) ?? .Unknown }
@@ -86,7 +97,7 @@ priv fn close_way(move h: WayHost) needs { wayland.Linux, std.os.Libc, std.sys.P
 }
 
 priv fn empty_way() -> WayHost {
-    WayHost { servers: Vec.new_linear<wayland.Server>(), clients: Vec.new_linear<std.sys.IoChild>() }
+    WayHost { servers: Vec.new_linear<wayland.Server>(), clients: Vec.new_linear<std.sys.IoChild>(), chromium: Vec.new_linear<std.sys.IoChild>(), apps: Vec.new_linear<std.sys.IoChild>() }
 }
 
 /// A login must still reach its shell when a private display cannot be
@@ -131,7 +142,7 @@ priv fn open_way(w: Workspace) -> WayHost
     h.path = "$runtime/blood-$pid"
     if w.space != 1 { h.path.push("-${w.space}") }
     if std.sys.Env.var("BLOOD_LADYBIRD_TEMPORARY") != .Some("1") {
-        h.profile = browser_profile(w.space)
+        h.profile = LADYBIRD_PROFILE
     }
     h.scale = browser_scale(w.width, w.height)
     let trace = std.sys.Env.var("BLOOD_WAYLAND_TRACE") == .Some("1")
@@ -149,51 +160,63 @@ priv fn open_way(w: Workspace) -> WayHost
     move h
 }
 
-priv fn launch_way_client(mut h: WayHost, url: str, command: Vec<str>, diagnostic: bool)
+@derive(Copy, Eq)
+priv enum ClientKind { Primary, Chromium, Application }
+
+priv fn launch_way_client(mut h: WayHost, url: str, command: Vec<str>, diagnostic: bool,
+    kind: ClientKind = .Primary, cwd: str = "")
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
 {
-    if h.servers.is_empty() || !h.clients.is_empty() { return }
+    let chromium = kind == .Chromium
+    let app = kind == .Application
+    if h.servers.is_empty() || (chromium && !h.chromium.is_empty()) || (kind == .Primary && !h.clients.is_empty()) { return }
     if url.starts_with("-") { fail std.sys.io(.Invalid, "Ladybird URL") }
     let browser = command.is_empty()
     let name = if browser { "ladybird" } else { command[0].clone() }
     let program = std.sys.which(name, .BinaryOnly) ?? fail std.sys.io(.NotFound, name)
     let cmd = std.sys.command(program)
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
     let env = Vec.new<str>()
     for e in std.sys.Env.vars_bytes() {
         let key = e.key.to_str() ?? continue
         if key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "XDG_SESSION_TYPE" { continue }
         if !h.xkb.is_empty() && key == "XKB_CONFIG_ROOT" { continue }
-        if browser && (key == "QT_QPA_PLATFORM" || key == "QT_WAYLAND_CLIENT_BUFFER_INTEGRATION") { continue }
+        if (browser || (app && name == "ladybird")) && (key == "QT_QPA_PLATFORM" || key == "QT_WAYLAND_CLIENT_BUFFER_INTEGRATION") { continue }
         let value = e.value.to_str() ?? continue
         env.push("$key=$value")
     }
     env.push("WAYLAND_DISPLAY=${h.path}")
     env.push("XDG_SESSION_TYPE=wayland")
     if !h.xkb.is_empty() { env.push("XKB_CONFIG_ROOT=${h.xkb}") }
-    if browser {
+    if browser || (app && name == "ladybird") {
         // Qt presents shared-memory frames. Ladybird can still paint pages on the GPU.
         env.push("QT_QPA_PLATFORM=wayland")
         env.push("QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=shm")
         if !h.scale.is_empty() && std.sys.Env.var("QT_SCALE_FACTOR").is_none() {
             env.push("QT_SCALE_FACTOR=${h.scale}")
         }
+    }
+    if browser {
         cmd.args = browser_args(h.profile, std.sys.Env.var("BLOOD_LADYBIRD_CPU") == .Some("1"), url)
     } else { cmd.args = command.slice(1, command.len()) }
     cmd.env = .Some(move env)
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
     options.stdout = .Null
-    options.stderr = if diagnostic || (browser && std.sys.Env.var("BLOOD_WAYLAND_TRACE") == .Some("1")) { .Inherit } else { .Null }
+    options.stderr = if diagnostic || ((browser || chromium) && std.sys.Env.var("BLOOD_WAYLAND_TRACE") == .Some("1")) { .Inherit } else { .Null }
     let child = std.sys.spawn_io(cmd, options)?
-    if browser { h.browser_started = std.perf.now_ns() }
-    h.clients.push_linear(move child)
+    if browser && !app { h.browser_started = std.perf.now_ns() }
+    if app { h.apps.push_linear(move child) }
+    else if chromium { h.chromium.push_linear(move child) }
+    else { h.clients.push_linear(move child) }
 }
 
 priv fn prepare_way(mut h: WayHost, mut w: Workspace, mut t: blood_rex.Transport, opts: WayOptions)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
 {
     if h.servers.is_empty() { return }
-    t.wayland_display(h.path, h.xkb)
+    apply_browser_profiles(mut h, user_config_directory())
+    t.wayland_display(h.path, h.xkb, h.scale)
     w.way.enabled = true
     if !opts.command.is_empty() {
         w.way.dedicated = true
@@ -209,6 +232,7 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
     needs { wayland.Linux, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     w.way.local_damage = .None
+    w.way.scene_damage = .None
     if h.servers.is_empty() { return }
     if std.mem.replace(mut h.replaced_xkb, false) { diagnose(mut w, .KeyboardRootReplaced) }
     if w.home || w.way.dedicated {
@@ -216,10 +240,12 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
         h.servers[0].hide_local()
         if hiding && !w.way.shown { w.way.generation = h.servers[0].generation() }
         w.way.local_pixels.clear()
-    } else if !w.way.shown && (w.way.local_dirty || w.way.local_pixels.is_empty()) {
+    } else if (!w.way.shown || tiled_rex_visible(w)) && (w.way.local_dirty || w.way.local_pixels.is_empty()) {
         let width = (w.client.cols()*w.cell_width).to_u32()
         let height = (w.client.rows()*w.cell_height).to_u32()
-        if h.servers[0].present_local("Rex", "org.blood.Rex", width, height, w.client.frame_pixels().view_of()) {
+        let band = std.mem.replace(mut w.way.repaint_band, .None)
+        if w.way.local_pixels.is_empty() { band = .None }
+        if h.servers[0].present_local("Rex", "org.blood.Rex", width, height, w.client.frame_pixels().view_of(), band) {
             h.servers[0].copy_local(mut w.way.local_pixels, true)
             w.way.local_damage = .Some(h.servers[0].local_damage())
         } else {
@@ -235,6 +261,51 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
         if w.way.shown { let _ = h.servers[0].show_external() }
         else { h.servers[0].show_local() }
         w.way.raise = false
+    }
+    let index = 0u64
+    while index < h.apps.len() {
+        if (h.apps[index].try_wait() ?? .Some(.Unknown)) is .Some(status) {
+            let child = h.apps.swap_remove(index) ?? break
+            let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+            if !(status is .Code { code: 0 }) { capture_notice(mut w, "Application exited ($status)") }
+        } else { index += 1 }
+    }
+    if std.mem.replace(mut w.way.pending, .None) is .Some(app) {
+        if app.argv[0] == "chromium" {
+            if !h.scale.is_empty() { app.argv.push("--force-device-scale-factor=${h.scale}") }
+            if !h.chromium_dir.is_empty() { app.argv.push("--user-data-dir=${h.chromium_dir}") }
+        }
+        try {
+            if app.argv[0] == "ladybird" && app.argv.len() == 2 && !app.argv[1].starts_with("-") {
+                launch_way_client(mut h, app.argv[1], [], false, .Application, app.cwd)?
+            } else { launch_way_client(mut h, "", app.argv, false, .Application, app.cwd)? }
+        }
+        catch { std.sys.IoError { .. } => capture_notice(mut w, "Could not open application"), }
+    }
+    let requested = std.mem.replace(mut w.way.focus_order, 0)
+    if requested != 0 {
+        if h.servers[0].focus_window(requested) {
+            show_way(mut w, !h.servers[0].local_active())
+            w.way.raise = false
+        } else { capture_notice(mut w, "Window closed") }
+    }
+    if !h.chromium.is_empty() && (h.chromium[0].try_wait() ?? .Some(.Unknown)) is .Some(status) {
+        let child = h.chromium.pop_linear() ?? return
+        let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+        if !(status is .Code { code: 0 }) { capture_notice(mut w, "Chromium exited ($status)") }
+    }
+    if std.mem.replace(mut w.way.launch_chromium, false) {
+        if h.servers[0].show_external("chromium") { show_way(mut w, true) }
+        else if h.chromium.is_empty() {
+            try {
+                let args: Vec<str> = ["chromium", "--ozone-platform=wayland"]
+                if !h.scale.is_empty() { args.push("--force-device-scale-factor=${h.scale}") }
+                if !h.chromium_dir.is_empty() { args.push("--user-data-dir=${h.chromium_dir}") }
+                launch_way_client(mut h, "", args, false, .Chromium)?
+            } catch {
+                std.sys.IoError { .. } => capture_notice(mut w, "Could not open Chromium"),
+            }
+        }
     }
     if w.way.launch {
         w.way.launch = false
@@ -269,6 +340,7 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
             w.done = true
         } else if !(status is .Code { code: 0 }) { capture_notice(mut w, "Ladybird exited ($status)") }
     }
+    apply_tile(mut w, mut h.servers[0])
     let changed = h.servers[0].turn(now)
     if h.servers[0].take_rejection() is .Some(error) { diagnose(mut w, .Rejected(error)) }
     let inputs = std.mem.take(mut w.way.events)
@@ -290,14 +362,21 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
             .ReleaseKeys => h.servers[0].release_keys(),
             .Scroll { x, y, source, value, steps } => h.servers[0].scroll(x, y, source, value, steps),
             .Mouse { x, y, button, down } => h.servers[0].mouse(x, y, button, down),
-            .Close => h.servers[0].request_close(),
+            .Window { target, action } => {
+                h.servers[0].window_action(target, action)
+                w.way.refresh = true
+            },
             .Next => h.servers[0].cycle(),
             .Leave => h.servers[0].leave(),
         }
     }
+    if std.mem.replace(mut w.way.overview, false) && !w.launcher.open {
+        show_switcher(mut w, h.servers[0], now)
+    }
     let front = h.servers[0].generation()
     w.way.front = h.servers[0].external_window()
     if front != w.way.generation {
+        w.way.finger_delta = 0.0
         w.way.generation = front
         let external = front != 0 && !h.servers[0].local_active()
         if external { w.way.refresh = true; w.way.opening = false }
@@ -305,13 +384,29 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
         w.way.raise = false
         w.redraw = true
     }
-    h.servers[0].set_visible((w.way.shown || !w.home) && w.way.focused && w.capture != .Toolbar && !w.launcher.open)
-    if !w.way.shown { return }
+    h.servers[0].set_visible((w.way.shown || !w.home) && w.way.focused && w.capture != .Toolbar && !w.launcher.open,
+        if w.home { 0 } else { w.tiles.local })
+    w.tiles.external = h.servers[0].tile_side()
+    let tiled = if w.way.shown { w.tiles.external != 0 } else { tiled_rex_visible(w) }
+    if tiled {
+        w.tiles.left = h.servers[0].tile_order(-1)
+        w.tiles.right = h.servers[0].tile_order(1)
+        if changed || w.way.refresh || w.redraw {
+            w.way.scene_stamp = (0,0)
+            h.servers[0].paint_tiles(mut w.way.pixels, w.tiles.left, w.tiles.right, w.tiles.split)
+            w.redraw = true
+        }
+    }
+    if !w.way.shown { w.way.refresh = false; return }
     if !w.way.focused { w.way.refresh = true; return }
     if changed || w.way.refresh {
-        w.way.browser = h.servers[0].external_window("ladybird") == front || (!h.clients.is_empty() && !w.way.dedicated)
-        h.servers[0].paint(mut w.way.pixels)
+        w.way.browser = front != 0 && h.servers[0].external_window("ladybird") == front
+        if !tiled {
+            w.way.scene_damage = h.servers[0].paint_cached(mut w.way.pixels, mut w.way.scene_stamp)
+        }
         if w.native_desktop { w.way.cursor = h.servers[0].cursor() }
+        let (_, fullscreen) = h.servers[0].window_frame()
+        w.way.fullscreen = fullscreen
         w.way.title = h.servers[0].title()
         w.way.refresh = false
         w.redraw = true

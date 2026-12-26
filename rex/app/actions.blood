@@ -53,7 +53,7 @@ priv fn action_notice(mut w: Workspace, message: str) {
 }
 
 priv fn palette_commands(mut items: Vec<RexCommand>, embedded: bool, hosts: bool = true) {
-    local_commands(mut items)
+    local_commands(mut items, embedded)
     items.push(RexCommand { id: "session.switch", title: "Switch Session", shortcut: if embedded { "Super+K" } else { "Super+/" } })
     if embedded {
         if hosts { items.push(RexCommand { id: "session.new.on_host", title: "New Session on Host", shortcut: "Super+Alt+N" }) }
@@ -101,6 +101,7 @@ priv fn apply_command(mut w: Workspace, id: str, arg: str) -> bool {
         return false
     }
     if id == "client.palette" { return open_palette(mut w) }
+    if id == "group.new" { return new_session_group(mut w) }
     if w.embedded && id == "session.new.on_host" { return search_directory(mut w, true) }
     if w.embedded && id == "client.sidebar.activity.toggle" { return toggle_activity_view(mut w) }
     if w.embedded && id == "client.sidebar.filter.focus" { focus_search(mut w); return true }
@@ -184,7 +185,12 @@ priv fn replay_action_input(mut w: Workspace) {
 
 priv fn action_paste(mut w: Workspace, text: str) -> bool {
     if actions_open(w) {
-        if w.actions.menu.reply.is_empty() { menu_insert(mut w.actions.menu, text); w.redraw = true }
+        if w.actions.menu.reply.is_empty() {
+            if w.actions.menu.operation == "session.rename" {
+                menu_insert(mut w.actions.menu, append_query("", text))
+            } else { menu_insert(mut w.actions.menu, text) }
+            w.redraw = true
+        }
         return true
     }
     if w.actions.waiting {
