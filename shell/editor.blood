@@ -16,9 +16,13 @@ priv struct Editor {
     priv selected: u64 = 0,
     priv palette: Vec<str> = [],
     priv suggesting: bool = true,
+    priv right_accepts: bool = true,
     priv hint: str = "",
+    priv repair: str = "",
+    priv repair_visible: bool = false,
     priv ranked: Option<Vec<str>> = .None,
     priv accepted: u64 = 0,
+    priv accepted_end: u64 = 0,
     priv saved: u64 = 0,
     priv offered: u64 = 0,
     priv invalid: bool = false,
@@ -80,6 +84,7 @@ priv fn search(mut e: Editor, history: Vec<str>, before: u64) {
 
 priv fn paste(mut e: Editor, history: Vec<str>, text: str) {
     e.hint = ""
+    e.repair = ""
     commit_menu(mut e)
     // Treat CR-only clipboard text as lines too. The single-line TUI
     // handles tabs, newlines and control sequences in one paste edit.
@@ -98,6 +103,26 @@ priv fn commit_menu(mut e: Editor) {
     e.menu = Menu {}
 }
 
+// Use the same word boundaries as completion, including quotes and escaped
+// spaces. Count only the portion actually inserted, across repeated presses.
+priv fn accept_hint(mut e: Editor, hint: str, one_word: bool) {
+    let at = e.line.caret()
+    let full = "${e.line.text()}$hint"
+    let stop = full.len()
+    if one_word {
+        for word in words(full) {
+            if word.end > at { stop = word.end; break }
+        }
+    }
+    let suffix = full[at..stop]
+    let _ = e.line.insert(suffix)
+    let id = bsh_tools.identity(full)
+    if e.accepted != id || e.accepted_end != at { e.saved = 0 }
+    e.accepted = id
+    e.accepted_end = stop
+    for _ in suffix.chars() { e.saved += 1 }
+}
+
 priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
     let tui.KeyEvent { code, mods, kind } = key
     if kind == terminal.KEY_RELEASE { return .Continue }
@@ -105,14 +130,21 @@ priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
     let ctrl = mods == terminal.MOD_CTRL
     // Only accept a hint painted for the current input, even during typeahead.
     let hint = std.mem.replace(mut e.hint, "")
-    if !e.searching && code == terminal.KEY_TAB && (mods == 0 || mods == terminal.MOD_SHIFT) {
-        if mods == 0 && !hint.is_empty() {
-            let _ = e.line.insert(hint)
-            e.accepted = bsh_tools.identity(e.line.text())
-            e.saved = 0
-            for _ in hint.chars() { e.saved += 1 }
+    if !e.repair.is_empty() {
+        let repair = std.mem.replace(mut e.repair, "")
+        if e.repair_visible && mods == 0 && code == terminal.KEY_TAB {
+            e.line.set_text(move repair)
             return .Continue
         }
+    }
+    if ctrl && code == 'c' { return .Interrupt }
+    let right = e.right_accepts && code == terminal.KEY_RIGHT && (mods == 0 || mods == terminal.MOD_ALT)
+    if !e.searching && !hint.is_empty() && e.line.caret() == e.line.text().len() &&
+        (right || (code == terminal.KEY_TAB && mods == 0)) {
+        accept_hint(mut e, hint, mods == terminal.MOD_ALT)
+        return .Continue
+    }
+    if !e.searching && code == terminal.KEY_TAB && (mods == 0 || mods == terminal.MOD_SHIFT) {
         return .Complete
     }
     if !e.menu.names.is_empty() {
@@ -126,7 +158,6 @@ priv fn edit(mut e: Editor, history: Vec<str>, key: tui.KeyEvent) -> Edit {
         commit_menu(mut e)
         if separator { return .Continue }
     }
-    if ctrl && code == 'c' { return .Interrupt }
     if ctrl && code == 'l' { return .ClearScreen }
     if ctrl && code == e.palette_key { return .Palette }
     if ctrl && code == e.search_key && !e.searching {

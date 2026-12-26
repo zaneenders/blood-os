@@ -7,7 +7,12 @@ Blood Shell    bsh [-i] | bsh -c 'command' | bsh FILE.blood [args...]
   command args | command < input > output 2> errors   (>> appends)
   &&  ||  ;  &    jobs    fg [%ID]    bg [%ID]    z QUERY
   alias NAME='command'    unalias NAME    history    :reset
-  Up/Down search by prefix, Right accepts a suggestion, Ctrl+R searches
+  Use alias to list interactive shortcuts
+  DIR/   ..   ...   ....   -   d (dirs)   1..9    md DIR   rd DIR
+  l  la  ll  lsa    gs  ga  gd  gco  glog    bcheck  bbuild  btest  brun  blint
+  predict-stats shows this shell's ANE use. Tab edits a suggested typo fix.
+  Tab or Right accepts a gray suggestion. Alt+Right takes one word.
+  Up/Down search by prefix, Ctrl+R searches
   history, Ctrl+T opens the command palette, Alt+Enter adds a line.
   Single quotes preserve text. Double quotes expand $$NAME and $$?.
   = 6i64 * 7                       evaluate a Blood expression
@@ -25,6 +30,7 @@ priv struct Shell {
     priv history: Vec<str> = [],
     priv predictor: Predictor = Predictor {},
     priv visits: Vec<str> = [],
+    priv stack: Vec<str> = [],
     priv jobs: Jobs = Jobs {},
     priv aliases: Vec<(str, str)> = [],
     priv definitions: str = "",
@@ -32,6 +38,7 @@ priv struct Shell {
     priv seconds: u64 = 0,
     priv interactive: bool = false,
     priv private_line: bool = false,
+    priv failed_line: str = "",
 }
 
 priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
@@ -44,24 +51,36 @@ priv fn set_var(mut sh: Shell, key: str, value: str) fails { std.Malformed } {
 }
 
 priv fn change_dir(mut sh: Shell, args: Vec<str>) -> u8
-    needs { Linux, std.sys.Stdio, std.sys.FsSys } fails { std.Malformed, std.sys.IoError }
+    needs { Linux, std.sys.Stdio, std.sys.FsSys, std.os.Libc } fails { std.Malformed, std.sys.IoError }
 {
     if args.len() > 2 { return error("cd [DIR|-]") }
+    let old = std.sys.cwd() ?? ""
     let back = args.len() == 2 && args[1] == "-"
+    let numbered = sh.interactive && args.len() == 2 && args[1].len() == 2 &&
+        args[1].starts_with("-") && args[1].byte(1) >= '0' && args[1].byte(1) <= '9'
     let dest = if args.len() == 1 { sh.env.get("HOME") ?? "" }
+        else if numbered {
+            let index = (args[1].byte(1)-'0').to_u64()
+            let paths = directories(sh, old)
+            if index >= paths.len() { return error("cd: no directory at $index (use dirs to list)") }
+            paths[index].clone()
+        }
         else if back { sh.env.get("OLDPWD") ?? "" } else { args[1].clone() }
     if dest.is_empty() { return error("cd: missing directory") }
-    let old = std.sys.cwd() ?? ""
     provide { std.mem.Arena } {
         let path = std.ffi.CStr.from_str(dest)?
         try { let _ = Linux.cd(path)? } catch {
-            std.os.Errno { code } => { std.sys.Stdio.eprintln("bsh: cd: $dest (errno $code)"); return 1 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("bsh: cd: ${terminal.sanitize_visible(dest)} (errno $code)"); return 1 },
         }
     }
     let cwd = std.sys.cwd()?
     set_var(mut sh, "OLDPWD", old)?
     set_var(mut sh, "PWD", cwd)?
-    if back { std.sys.Stdio.write_out("$cwd\n")? }
+    if sh.interactive && !sh.private_line { visit(mut sh, cwd) }
+    if back || numbered {
+        let shown = if sh.interactive { terminal.sanitize_visible(cwd) } else { cwd }
+        std.sys.Stdio.write_out("$shown\n")?
+    }
     0
 }
 
@@ -129,7 +148,7 @@ priv fn execute(mut sh: Shell, line: str) -> u8
 
 priv fn execute_item(mut sh: Shell, line: str, background: bool) -> u8
     needs { Linux, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.FsSys, std.sys.Fs, std.os.Libc }
-    fails { Syntax, std.sys.IoError, std.Malformed, std.os.Errno }
+    fails { Syntax, std.sys.IoError, std.Malformed }
 {
     let expanded = expand_alias(sh.aliases, line)
     let stages = expand_pipeline(expanded, sh.env, sh.status)?
@@ -138,10 +157,20 @@ priv fn execute_item(mut sh: Shell, line: str, background: bool) -> u8
         let args = stages[i].args
         let cmd = args[0]
         if cmd.is_empty() { return error("empty command") }
-        if cmd != "run" && bsh_tools.builtins().contains(cmd) {
-            if background || stages.len() != 1 || stages[i].input.is_some() || stages[i].output.is_some() ||
-                stages[i].stderr.is_some() || stages[i].merge_stderr || stages[i].env.is_some() {
+        if cmd != "run" && bsh_tools.builtins(sh.interactive).contains(cmd) {
+            if !standalone(stages, background) {
                 return error("use $cmd on its own")
+            }
+            if cmd == "dirs" {
+                if args.len() != 1 { return error("usage: dirs") }
+                return show_directories(sh)?
+            }
+            if cmd == "predict-stats" {
+                if args.len() != 1 { return error("usage: predict-stats") }
+                collect_scores(mut sh.predictor)
+                std.sys.Stdio.write_out(prediction_stats(sh.env))?
+                if learning(sh.env) { std.sys.Stdio.write_out(session_stats(sh.predictor))? }
+                return 0
             }
             if cmd == "jobs" || cmd == "fg" || cmd == "bg" { return job_builtin(mut sh, args) }
             if cmd == "alias" || cmd == "unalias" { return alias_builtin(mut sh, args)? }
@@ -156,9 +185,7 @@ priv fn execute_item(mut sh: Shell, line: str, background: bool) -> u8
                     let pair: Vec<str> = ["cd", path]
                     move pair
                 } else { args.clone() }
-                let result = change_dir(mut sh, dest)?
-                if result == 0 && sh.interactive && !sh.private_line { visit(mut sh, std.sys.cwd()?) }
-                return result
+                return change_dir(mut sh, dest)?
             }
             if cmd == "help" { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
             if cmd == "exit" {
@@ -179,6 +206,11 @@ priv fn execute_item(mut sh: Shell, line: str, background: bool) -> u8
             if !valid_name(key) { return error("invalid name") }
             set_var(mut sh, key, args[1][at+1..args[1].len()])?
             return 0
+        }
+        if sh.interactive && cmd != "run" && args.len() == 1 && standalone(stages, background) &&
+            stages[i].patterns.is_empty() && auto_directory(cmd, sh.env) {
+            let path = if cmd.starts_with("-") { "./$cmd" } else { cmd.clone() }
+            return change_dir(mut sh, ["cd", move path])?
         }
         if cmd == "run" {
             if args.len() < 2 || !args[1].ends_with(".blood") { return error("run FILE.blood [args...]") }
@@ -243,8 +275,10 @@ priv fn run() -> u8
     }
     for sig in [std.os.SIGINT, std.os.SIGQUIT, std.os.SIGTSTP] { let _ = std.sys.ProcSys.signal(sig, std.os.SIG_IGN) }
     sh.interactive = true
-    load_config(mut sh)
+    let config = config_source(sh.env)
+    configure(mut sh, config)
     init_jobs(mut sh)
+    defer { close_scorer(mut sh.predictor.scorer) }
     defer { close_jobs(mut sh) }
     visit(mut sh, std.sys.cwd()?)
     while !sh.done {
@@ -257,6 +291,7 @@ priv fn run() -> u8
         evaluate(mut sh, line)
         sh.seconds = (std.perf.now_ns() - started) / 1_000_000_000
         learn(mut sh, line)
+        if sh.status != 0 && !sh.private_line { sh.failed_line = move line }
         if sh.status == 130 || sh.status == 131 { std.sys.Stdio.write_out("\n")? }
     }
     sh.status

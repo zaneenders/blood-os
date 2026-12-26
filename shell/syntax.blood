@@ -32,6 +32,15 @@ priv fn words(text: str) -> Vec<Word> {
             result.push(Word { start, end: text.len(), comment: true })
             break
         }
+        // A numeric descriptor is not a command. In particular the "1" in
+        // 2>&1 must never expand to the directory-stack alias.
+        if (first == '1' || first == '2') && i+1 < text.len() && text.byte(i+1) == '>' {
+            let merge = text[i..text.len()].starts_with("2>&1")
+            i += if merge { 4u64 } else { 2u64 }
+            redirect = !merge
+            result.push(Word { start, end: i, operator_word: true })
+            continue
+        }
         if first == '|' || first == '<' || first == '>' || first == '&' || first == ';' {
             i += 1
             redirect = first == '<' || first == '>'
@@ -43,7 +52,11 @@ priv fn words(text: str) -> Vec<Word> {
             let c = text.byte(i)
             if word.quote == 0 && (c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>' || c == '&' || c == ';') { break }
             i += 1
-            if c == '\\' && word.quote != 39 {
+            if c == '$' && word.quote != 39 && i < text.len() && text.byte(i) == '(' {
+                // A substitution runs in its own non-interactive shell.
+                let close = substitution_end(text, i+1, 0) ?? { word.dangling = true; i = text.len(); break }
+                i = close+1
+            } else if c == '\\' && word.quote != 39 {
                 if i == text.len() { word.dangling = true; break }
                 if word.quote == 0 || text.byte(i) == '"' || text.byte(i) == '\\' || text.byte(i) == '$' { i += 1 }
             } else if c == word.quote { word.quote = 0 }

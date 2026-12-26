@@ -2,6 +2,33 @@
 
 Run `bsh` in a terminal. Type `help` for examples and `exit` or Ctrl+D to leave. Only the current terminal changes. The same binary accepts `bsh -c 'command'`, commands on standard input, and `bsh FILE.blood [args...]`.
 
+## Interactive shortcuts
+
+From `~/Developer/blood-os`, type `..` to reach `~/Developer`, then
+`blood-vitals/` to enter that project. Try `la` to see dotfiles and `-` to
+go back. These defaults apply to interactive terminals. Commands read from
+stdin, `bsh -c` and command substitutions keep their normal script behavior.
+
+| Type | Result |
+|---|---|
+| `..`, `...`, `....`, `.....`, `......` | Move up one through five levels |
+| `DIR`, `DIR/`, `~/Developer`, `'two words'` | Enter a directory. An alias, built-in or executable wins a name collision. Add `/` to specify the directory |
+| `-` | Go back with `cd -` |
+| `d` or `dirs` | List the current directory at 0 and up to nine previous directories in this terminal |
+| `1` through `9` | Jump to that entry, equivalent to `cd -1` through `cd -9`. The directory you left becomes 1 |
+| `md path`, `rd path` | Create parents with `mkdir -p`, or remove an empty directory with `rmdir` |
+| `la`, `ll` | `ls -lAh` (includes hidden entries except `.` and `..`) or `ls -lh` |
+| `l`, `lsa` | `ls -lah` |
+| `gs`, `ga`, `gd`, `gco` | Git status, add, diff and checkout |
+| `glog` | `git log --oneline --graph --decorate` |
+| `bcheck`, `bbuild`, `btest`, `brun`, `blint` | Blood check, build, test, run and lint |
+
+Run `alias` for the current definitions. Override one with `alias la='ls -A'`,
+remove one with `unalias gs`, or bypass it once with `\gs`. The directory
+stack keeps each path once. Other tabs can contribute to `z` matches without
+changing these numbers. Automatic directory changes require a single foreground
+argument with no redirects, wildcard patterns or command-local environment.
+
 ## Try it
 
 From the Blood OS repository, start `bin/bsh` and enter these lines one at a time.
@@ -40,7 +67,8 @@ The [desktop report](../examples/desktop.blood) demonstrates a real shell task i
 | Tab | Accept a gray history suggestion for editing. Otherwise [complete](completion.blood) a command, subcommand, path or variable name. Repeat to show matches and cycle forward |
 | Shift+Tab | Preview the previous match, starting from the last one |
 | Esc or Ctrl+G | Dismiss the menu and discard the preview |
-| Left, Right, Home, End | Move by grapheme or jump to either end of the line |
+| Right, Alt+Right | At the end of a line with a visible suggestion, accept the full suffix or one shell word. Quoted and escaped spaces stay with the word |
+| Left, Right, Home, End | Otherwise move by grapheme or jump to either end of the line |
 | Ctrl+A, Ctrl+E, Ctrl+W, Ctrl+U, Ctrl+K | Move to either end, delete a word, or clear text before or after the cursor |
 | Ctrl+C, Ctrl+D | Cancel the line or exit on an empty line |
 | Ctrl+L | Clear the screen and redraw the prompt |
@@ -49,7 +77,11 @@ Bracketed paste inserts text as one edit. Line breaks become spaces, so a pasted
 
 ### Colors and completion
 
-Tab accepts the full history suggestion, even when only part of it fits on screen. Enter alone runs only what you typed. Shift+Tab skips the suggestion and goes straight to completion.
+Tab and Right accept the full history suggestion, even when only part of it fits on screen. Enter alone runs only what you typed. Shift+Tab skips the suggestion and goes straight to completion. Ctrl+C clears any suggestion or preview before showing the canceled input.
+
+After a failed command such as `gti status` or `git sttaus`, look for **Tab to edit**. Tab puts the corrected line into the editor with your arguments intact. Review it and press Enter to run it. Esc or typing something else dismisses the offer. The check runs after failure so existing commands and custom subcommands get to run normally. It skips compound lines, redirections, substitutions and private input.
+
+Tab at the start of a command also finds directories in the working directory. Alias arguments use the expanded command for completion. Try `gs --shor`, `gco` followed by a branch prefix, or `btest shell/t`. The alias stays in the editor.
 
 Completion ignores ASCII letter case and inserts the spelling of the match. For example, `cd ~/dev` followed by Tab completes to `cd ~/Developer/` when that directory is the only match. If several names match, use Tab or Shift+Tab to cycle through them and Esc to cancel.
 
@@ -75,13 +107,13 @@ Quote arguments containing spaces. Single quotes suppress expansion. Double quot
 
 Interactive shells save commands and the most recent 256 directory visits as plain text under `$XDG_STATE_HOME/bsh` or `~/.local/state/bsh`. The directory is private (0700) and files are 0600. If secure storage is unavailable, bsh uses memory. Prefix sensitive commands with a space, or set `BSH_HISTORY=off` before startup for memory-only history. Up and Ctrl+R refresh the history at the start of a search.
 
-The optional `$XDG_CONFIG_HOME/bsh/config.blood` (default `~/.config/bsh/config.blood`) runs with your privileges at interactive startup. Use a trusted Blood program that prints one `alias` or `export` directive per line. Set `BSH_CONFIG=off` before launch to bypass it.
+The optional `$XDG_CONFIG_HOME/bsh/config.blood` (default `~/.config/bsh/config.blood`) runs with your privileges at interactive startup. Use a trusted Blood program that prints one `alias`, `unalias` or `export` directive per line. Set `BSH_CONFIG=off` before launch to bypass it.
 
 ```blood
 namespace config
 pub fn main() {
     provide { std.sys.Host } {
-        let _ = try std.sys.Stdio.write_out("export BSH_ACCENT=rose\nalias gs='git status'\n")
+        let _ = try std.sys.Stdio.write_out("export BSH_ACCENT=rose\nunalias gs\nalias gst='git status'\n")
     }
 }
 ```
@@ -91,6 +123,10 @@ pub fn main() {
 | `BSH_ACCENT` | rose (default), cyan, blue, green or violet |
 | `BSH_HOST` | auto (SSH), on or off |
 | `BSH_GIT=off` | Skip Git status |
+| `BSH_ALIASES=off` | Skip the default aliases at startup. Custom aliases still apply |
+| `BSH_AUTO_CD=off` | Disable bare directory navigation and its command-name completions. Explicit aliases such as `..` still work |
+| `BSH_RIGHT=off` | Keep arrow keys for movement. Tab still accepts hints |
+| `BSH_CORRECT=off` | Disable spelling suggestions on Tab and after failure |
 | `BSH_SUGGEST=off` | Hide inline suggestions. Plain terminals also omit them |
 | `BSH_PREDICT` | `auto` (default, M1 ANE with CPU fallback), `ane` (same as auto), `cpu`, or `off` (original completions) |
 | `BSH_ANE_BIN` | Optional absolute directory of trusted Aurora tools. Overrides automatic discovery. |
@@ -99,15 +135,19 @@ pub fn main() {
 ### Learning from commands
 
 The shell ranks history once per prompt. Successful repetitions, the current
-directory, the previous command and Tab acceptance raise a command's score.
+directory, the previous command and accepting a suggestion raise a command's score.
 Failures and choosing another command lower it. Older feedback gradually loses
-weight. Up and Ctrl+R keep their chronological order. Tab menus promote matching
+weight. Up and Ctrl+R keep their chronological order. Ctrl+T promotes
+available commands and collapses duplicate visits. Tab menus promote matching
 candidates after computing the common prefix. If ordinary completion finds
 nothing, try Tab on `gti` or `git sttaus`. Press Tab again to preview a correction
 or Esc to dismiss it.
 
 Run `bsh --predict-stats` to see how many submitted lines showed a hint, how
-many kept an accepted hint unchanged, and how many characters Tab filled in.
+many kept an accepted hint unchanged, and how many characters the shell filled
+in with Tab, Right and Alt+Right. Use `predict-stats` inside a terminal to also
+see this shell's completed ANE results, cache hits and rankings that used a
+matching result. A result can arrive too late for a particular line.
 The last 10,000 eligible submissions are shared across shells in the private
 `learning` file next to `history`. It contains numeric command and directory
 identifiers, outcomes and feedback. These identifiers can be guessed. The
@@ -122,18 +162,26 @@ when it detects the device and both Aurora tools. It checks `/usr/bin` and then
 `bsh --predict-stats` reports detection. For a CPU-only session, run
 `env BSH_PREDICT=cpu bsh`.
 
-ANE mode adds a learned 512 × 512 FP16 matrix to CPU ranking. Each row scores
-a history candidate using directory, previous-command and combined features.
-The shell compiles the matrix on the first prompt with feedback and refreshes
-it after 32 more local observations. The Aurora runner launches once per
-scored prompt. No inference runs on individual keystrokes. If the compiler
-or accelerator fails, CPU ranking continues and bsh retries after 32 more
-eligible local commands. The matrix lives in memory. Each new shell rebuilds
-it from shared history and feedback when those records are available.
+ANE mode uses a 512 × 512 FP16 matrix. Each row scores a history candidate
+using the directory, previous command, their combination and the previous
+program across argument variants. For example, different `git checkout`
+commands can contribute to the same prediction.
+
+When there is feedback, a background process compiles and runs the model.
+It gets two numeric IDs per request over a local socket and returns scores.
+Each shell caches up to 32 results for the current model. A new directory or
+previous command can trigger inference. The editor uses the matching result
+if available when editing starts. Otherwise it uses CPU ranking for the line.
+Typing never starts a separate inference for each key or changes an existing
+preview. After a compiler or runner failure the shell retries after 32
+eligible local submissions.
+
+The worker refreshes its model after 32 eligible local observations, or
+sooner as a small history grows by four distinct entries. Each new shell
+rebuilds its own model from shared history and feedback.
 The 10,000 observations help rank the 500 distinct commands still in history.
 Repeated uses count separately, and the oldest observation drops out when
 a new one arrives at capacity.
-The extra process and file operations can increase prompt latency.
 
 ### How fast is a prompt calculation?
 
@@ -208,3 +256,17 @@ ln -s "$PWD/bin/blood-rex" "$HOME/.local/bin/blood-bird"
 ```
 
 Remove just these links to uninstall. Rebuild the linked binaries after moving or updating the workspace.
+
+### Check prediction performance
+
+The hardware check requires an available M1 ANE and the two tools described
+above. It checks an actual ranking change and cache reuse. The optional PTY
+measurement uses a temporary history, runs 40 commands and reports startup,
+first-key and prompt round-trip times in microseconds. Run these from Bash
+at the workspace root. Add `BSH_MEASURE_FULL=1` to seed 10,000 observations.
+
+```console
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_SHELL_TEST_ANE=1 blood test --release shell/accelerator_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 BSH_MEASURE=cpu blood test --release shell/latency_tests.blood --show-output
+BLOOD_NO_VERDICT_CACHE=1 BSH_MEASURE=ane blood test --release shell/latency_tests.blood --show-output
+```

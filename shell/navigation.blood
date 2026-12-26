@@ -1,0 +1,56 @@
+namespace blood_shell
+
+// The stack is local to the terminal. The shared visit log used by z can
+// change underneath a numbered shortcut when another tab changes directory.
+priv fn push_directory(mut stack: Vec<str>, cwd: str) {
+    for i in 0..stack.len() {
+        if stack[i] == cwd { let _ = stack.try_remove(i); break }
+    }
+    if stack.len() == 10 { let _ = stack.try_remove(0) }
+    stack.push(cwd.clone())
+}
+
+priv fn directories(sh: Shell, cwd: str) -> Vec<str> {
+    let paths: Vec<str> = [cwd.clone()]
+    let i = sh.stack.len()
+    while i > 0 && paths.len() < 10 {
+        i -= 1
+        if sh.stack[i] != cwd { paths.push(sh.stack[i].clone()) }
+    }
+    move paths
+}
+
+priv fn show_directories(sh: Shell) -> u8 needs { std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError } {
+    let paths = directories(sh, std.sys.cwd()?)
+    let home = sh.env.get("HOME") ?? ""
+    for i in 0..paths.len() {
+        let path = terminal.sanitize_visible(bsh_tools.home_path(paths[i], home))
+        std.sys.Stdio.write_out("$i  $path\n")?
+    }
+    0
+}
+
+priv fn executable(name: str, env: std.sys.EnvMap) -> bool needs { std.os.Libc } {
+    let dirs: Vec<str> = if name.contains("/") { [""] } else { (env.get("PATH") ?? "/usr/bin:/bin").split(":") }
+    for dir in dirs {
+        let path = if dir.is_empty() { name } else { "$dir/$name" }
+        let stat = std.os.stat_bytes(path) ?? continue
+        let mode = std.sys.stat_mode(stat)
+        if (mode & 0o170000) == 0o100000 && (mode & 0o111) != 0 { return true }
+    }
+    false
+}
+
+priv fn auto_directory(name: str, env: std.sys.EnvMap) -> bool needs { std.os.Libc } {
+    if env.get("BSH_AUTO_CD") == .Some("off") { return false }
+    let st = std.os.stat_bytes(name) ?? return false
+    if (std.sys.stat_mode(st) & 0o170000) != 0o040000 { return false }
+    // A trailing slash explicitly chooses the directory in a name collision.
+    name.contains("/") || !executable(name, env)
+}
+
+priv fn standalone(stages: Vec<Stage>, background: bool) -> bool {
+    if background || stages.len() != 1 { return false }
+    let s = stages[0]
+    s.input.is_none() && s.output.is_none() && s.stderr.is_none() && !s.merge_stderr && s.env.is_none()
+}

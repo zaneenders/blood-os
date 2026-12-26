@@ -2,6 +2,7 @@ namespace blood_shell
 
 // Remember how many physical rows belong to the editor on either side of
 // the caret. Never erase scrollback or rows belonging to a child command.
+@derive(Copy)
 priv struct Layout {
     priv above: u64 = 0,
     priv below: u64 = 0,
@@ -22,6 +23,7 @@ priv fn render_input(mut layout: Layout, mut e: Editor, history: Vec<str>, cols:
     let out = erase_rows(mut layout)
     let choices = choices_row(e, history, cols)
     let menu = rows > 1 && !choices.is_empty()
+    e.repair_visible = menu && !e.repair.is_empty()
     let height = if menu { rows-1 } else if rows == 0 { 1u64 } else { rows }
     let width = if cols == 0 { 0u64 } else { cols-1 }
     let active = ""

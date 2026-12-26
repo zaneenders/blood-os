@@ -49,8 +49,10 @@ pub fn matches(items: Vec<str>, query: str, before: u64, limit: u64) -> Vec<u64>
     move out
 }
 
-pub fn builtins() -> Vec<str> {
-    ["alias", "bg", "cd", "exit", "export", "fg", "help", "history", "jobs", "run", "unalias", "unset", "z"]
+pub fn builtins(interactive: bool = true) -> Vec<str> {
+    let names: Vec<str> = ["alias", "bg", "cd", "exit", "export", "fg", "help", "history", "jobs", "run", "unalias", "unset", "z"]
+    if interactive { names.push("dirs"); names.push("predict-stats") }
+    move names
 }
 
 pub fn command_matches(items: Vec<str>, query: str) -> Vec<u64> {

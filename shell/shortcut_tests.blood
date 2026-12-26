@@ -1,0 +1,96 @@
+namespace blood_shell
+
+test "the palette promotes available commands and collapses duplicate visits" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let sh = Shell { env: std.sys.EnvMap.from([("PATH","/no-tools")])?,
+            visits: ["/tmp/first", "/tmp/second", "/tmp/first"] }
+        let e = Editor { at: 0, aliases: ["gs", "alias"], ranked: .Some(["cd /tmp/first", "gs --short", "absent --data"]) }
+        open_palette(mut e, sh)
+        assert e.palette[e.hits[0]] == "gs"
+        assert e.palette[e.hits[1]] == "cd /tmp/first"
+        assert !e.palette.contains("absent") && !e.palette.contains("gs --short")
+        assert e.palette.len() == bsh_tools.builtins().len() + 3
+    }
+}
+
+test "Alt Right takes one complete shell word and tracks successive acceptances" {
+    let history: Vec<str> = ["echo 'two words' 王\\ 林 final"]
+    let e = Editor { at: 1, color: true }
+    e.line.set_text("ec")
+    let word = tui.KeyEvent { code: terminal.KEY_RIGHT, mods: terminal.MOD_ALT }
+    for want in ["echo", "echo 'two words'", "echo 'two words' 王\\ 林"] {
+        let _ = frame(mut e, history, 80)
+        assert edit(mut e, history, word) is .Continue
+        assert e.line.text() == want
+    }
+    let _ = frame(mut e, history, 80)
+    let _ = edit(mut e, history, tui.KeyEvent { code: terminal.KEY_RIGHT })
+    assert e.line.text() == history[0] && e.accepted == bsh_tools.identity(history[0])
+    assert e.saved == 25
+    let _ = edit(mut e, history, tui.KeyEvent { code: terminal.KEY_BACKSPACE })
+    let _ = frame(mut e, history, 80)
+    let _ = edit(mut e, history, tui.KeyEvent { code: terminal.KEY_RIGHT })
+    assert e.line.text() == history[0] && e.saved == 1
+    e.line.set_text("echo 'tw")
+    let _ = frame(mut e, history, 80)
+    let _ = edit(mut e, history, word)
+    assert e.line.text() == "echo 'two words'"
+    let _ = edit(mut e, history, word)
+    assert e.line.text() == "echo 'two words'"
+}
+
+test "a live prompt cancels a suggestion cleanly and accepts words and full suffixes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let child = shortcut_terminal("/tmp", true)?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[?2004h")?
+        child.write_all("echo alpha beta\r")?
+        observe(mut child, "alpha beta\r\n\x1b[?2004h")?
+        child.write_all("echo al")?
+        observe(mut child, "\x1b[90mpha beta")?
+        child.write_all("\x03")?
+        observe(mut child, "\x1b[0m al^C\r\n")?
+        child.write_all("echo al")?
+        observe(mut child, "\x1b[90mpha beta")?
+        child.write_all("\x1b[1;3C")?
+        observe(mut child, "alpha\x1b[90m beta")?
+        child.write_all("\x1b[C\r")?
+        observe(mut child, "alpha beta\r\n\x1b[?2004h")?
+    }
+}
+
+test "repair suggestions keep arguments literal and never repair compound or private input" {
+    provide { std.os.Libc } {
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
+        let e = Editor { at: 0, ranked: .Some(["git status"]) }
+        assert repair_line("gti status", 127, e, env) == "git status"
+        assert repair_line("git sttaus --short", 1, e, env) == "git status --short"
+        assert repair_line("blood bulid 'two words'", 1, e, env) == "blood build 'two words'"
+        assert repair_line("rex hotss", 2, e, env) == "rex hosts"
+        for line in ["git status", "git sttaus && echo hi", "git sttaus > file", "git sttaus | cat",
+            " git sttaus", "git sttaus --token abc", "git sttaus $$(pwd)", "git sttaus 'bad", "git sttaus # later"] {
+            assert repair_line(line, 1, e, env).is_empty()
+        }
+        assert repair_line("git sttaus", 0, e, env).is_empty()
+        assert repair_line("git sttaus", 130, e, env).is_empty()
+        assert repair_line("git sttaus", 1, e, std.sys.EnvMap.from([("BSH_CORRECT", "off")])?).is_empty()
+    }
+}
+
+test "failed command correction is opt in at the next prompt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let child = shortcut_terminal("/tmp")?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\x1b[?2004h")?
+        child.write_all("ecoh repaired\r")?
+        observe(mut child, "Tab to edit › echo repaired")?
+        child.write_all("\t")?
+        observe(mut child, " 🩸 echo repaired\x1b[K")?
+        child.write_all(" ok\r")?
+        observe(mut child, "repaired ok\r\n\x1b[?2004h")?
+        child.write_all("ecoh wrong\r")?
+        observe(mut child, "Tab to edit › echo wrong")?
+        child.write_all("echo right\r")?
+        observe(mut child, "right\r\n\x1b[?2004h")?
+    }
+}

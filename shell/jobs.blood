@@ -12,6 +12,7 @@ priv struct Jobs {
     priv active: Vec<Job> = [],
 }
 
+@derive(Copy)
 priv struct Member {
     priv pid: i32,
     priv stopped: bool = false,
@@ -128,7 +129,7 @@ priv fn close_jobs(mut sh: Shell) needs { std.sys.ProcSys, std.sys.Stdio } {
 
 priv fn resume_job(mut job: Job) -> bool needs { std.sys.ProcSys } {
     if std.sys.ProcSys.kill(-job.group, std.os.SIGCONT) < 0 { return false }
-    for i in 0..job.members.len() { job.members[i].stopped = false }
+    for member in mut job.members { member.stopped = false }
     true
 }
 

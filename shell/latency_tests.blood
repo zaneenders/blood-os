@@ -1,0 +1,48 @@
+namespace blood_shell
+
+// Opt-in PTY measurement. Include saving the previous command, scoring and
+// drawing a fresh prompt. A shared machine has no reliable pass/fail latency.
+test "measure interactive prediction latency" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.os.Libc, pty.PtySys } {
+        let mode = std.sys.Env.var("BSH_MEASURE") ?? return
+        let path = std.sys.Fs.resolve(std.sys.Env.var("BLOOD_SHELL_TEST_BINARY") ?? "./bin/bsh")?
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-measure")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME", root.clone())])?
+        let _ = persist(env, "history", "echo first")?
+        let count = if std.sys.Env.var("BSH_MEASURE_FULL") == .Some("1") { LEARNING_LIMIT } else { 1u64 }
+        let row = "${bsh_tools.identity("echo first")} ${bsh_tools.identity("/tmp")} 0 0 1 0 0\n"
+        let data = ""
+        for _ in 0..count { data.push(row) }
+        let file = std.os.Libc.open("$root/bsh/learning", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        let log = std.os.from_raw(file)
+        let written = try std.os.write_all(log, data)
+        std.os.close(move log)?
+        let _ = written?
+        let start = std.perf.now_ns()
+        let child = pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: "/tmp", size: pty.WinSize.new(24, 160),
+            env: .Overlay([("XDG_STATE_HOME",root.clone()), ("BSH_HISTORY","on"), ("BSH_CONFIG","off"),
+                ("BSH_GIT","off"), ("BSH_PREDICT",mode.clone()), ("NO_COLOR","1"), ("TERM","xterm")]) })?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, " 🩸 \x1b[K")?
+        let cold = (std.perf.now_ns()-start)/1000
+        let times: Vec<u64> = []
+        let edits: Vec<u64> = []
+        for i in 0..40 {
+            let before = std.perf.now_ns()
+            child.write_all("e")?
+            observe(mut child, " 🩸 e\x1b[K")?
+            edits.push((std.perf.now_ns()-before)/1000)
+            child.write_all("cho ${i%4}\r")?
+            observe(mut child, " 🩸 \x1b[K")?
+            times.push((std.perf.now_ns()-before)/1000)
+        }
+        times.sort()
+        edits.sort()
+        child.write_all("exit 0\r")?
+        let drained = std.bytes.Bytes.new()
+        while child.read_within(mut drained, std.time.seconds(5))? > 0 {}
+        std.sys.Stdio.eprintln("$mode $count rows, microseconds   startup $cold   first key ${edits[19]}   median ${times[19]}   p95 ${times[37]}   max ${times[39]}")
+    }
+}

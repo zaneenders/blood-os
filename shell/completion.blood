@@ -62,7 +62,8 @@ priv fn collect_files(mut names: Vec<str>, dir: str, base: str, fold: bool, comm
 // commands or loading third-party completion scripts from the working tree.
 priv fn subcommands(program: str) -> Vec<str> {
     match program {
-        "blood" => ["bench", "build", "check", "guide", "lint", "map", "new", "pkg", "profile", "run", "show", "test", "toolchain"],
+        "blood" => ["bench", "build", "cache", "check", "daemon", "guide", "lint", "load", "lsp", "map", "new", "pkg",
+            "profile", "rewrite", "run", "show", "test", "toolchain", "update"],
         "rex" => ["actions", "api", "app", "block", "capture", "client", "completion", "config", "cp", "do", "events",
             "focus", "forward", "hosts", "keymap", "kill", "list", "login-server", "ls", "move", "new", "open",
             "resize", "run", "send", "send-key", "server", "session", "split", "swap", "terminfo", "wait", "whoami", "window", "zoom"],
@@ -119,6 +120,9 @@ priv fn matches_for(text: str, env: std.sys.EnvMap, status: u8, aliases: Vec<str
     if fold { menu.replace = encoded.len() }
     let program = if word.first_arg_of is .Some((a, b)) { text[a..b].clone() } else { "" }
     if word.command && split == 0 {
+        if text[0..word.start].trim().is_empty() && env.get("BSH_AUTO_CD") != .Some("off") {
+            collect_files(mut menu.names, ".", base, fold, false, true, false)
+        }
         for name in aliases {
             if matches_prefix(name, base, fold) { menu.names.push(name.clone()) }
         }
@@ -136,7 +140,7 @@ priv fn matches_for(text: str, env: std.sys.EnvMap, status: u8, aliases: Vec<str
             if !menu.names.is_empty() { return move menu }
         }
         let dir = if split == 0 { "." } else { path[0..split].clone() }
-        collect_files(mut menu.names, dir, base, fold, word.command, program == "cd", false)
+        collect_files(mut menu.names, dir, base, fold, word.command, program == "cd" || program == "rmdir", false)
     }
     move menu
 }
@@ -161,14 +165,29 @@ priv fn cycle(mut menu: Menu, backward: bool, at_end: bool) {
     menu.preview = finish_word(menu, index, at_end)
 }
 
-priv fn complete(mut e: Editor, env: std.sys.EnvMap, status: u8, backward: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+// Look through a completed command alias, never through the word being
+// edited. Only the typed basename can be replaced by a completion.
+priv fn completion_context(prefix: str, aliases: Vec<(str, str)>) -> str {
+    if aliases.is_empty() { return prefix.clone() }
+    let tokens = words(prefix)
+    let last = tokens[tokens.len()-1]
+    if last.command || last.comment { return prefix.clone() }
+    let context = expand_alias(aliases, prefix[0..last.start].clone())
+    context.push(prefix[last.start..prefix.len()])
+    move context
+}
+
+priv fn complete(mut e: Editor, env: std.sys.EnvMap, status: u8, backward: bool, bindings: Vec<(str, str)> = []) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let text = e.line.text()
     let caret = e.line.caret()
     let at_end = caret == text.len()
     if !e.menu.names.is_empty() { cycle(mut e.menu, backward, at_end); return }
-    let menu = matches_for(text[0..caret], env, status, e.aliases)
-    if menu.names.is_empty() && at_end && e.ranked is .Some(lines) {
-        e.menu = corrections(text, lines, e.aliases)
+    let context = completion_context(text[0..caret].clone(), bindings)
+    let menu = matches_for(context, env, status, e.aliases)
+    if menu.replace > caret { return }
+    if menu.names.is_empty() && at_end && env.get("BSH_CORRECT") != .Some("off") {
+        if e.ranked is .Some(lines) { e.menu = corrections(text, lines, e.aliases) }
+        else { e.menu = corrections(text, [], e.aliases) }
         return
     }
     if menu.names.is_empty() { return }
@@ -177,10 +196,9 @@ priv fn complete(mut e: Editor, env: std.sys.EnvMap, status: u8, backward: bool)
     if menu.variable { menu.replace = menu.base }
     if menu.replace > 0 {
         let typed = text[caret-menu.replace..caret]
-        let exact = true
-        for name in menu.names {
-            if escape_suffix(name[0..menu.base], menu.quote) != typed { exact = false; break }
-        }
+        let exact = for name in menu.names {
+            if escape_suffix(name[0..menu.base], menu.quote) != typed { break false }
+        } else { true }
         if exact { menu.replace = 0 }
     }
     if menu.names.len() == 1 {
@@ -250,6 +268,7 @@ priv fn corrections(text: str, history: Vec<str>, aliases: Vec<str>) -> Menu {
     }
     menu.names.sort()
     menu.names.dedup()
+    promote(mut menu, text[0..text.len()-base.len()], history)
     move menu
 }
 

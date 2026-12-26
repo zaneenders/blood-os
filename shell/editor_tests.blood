@@ -141,6 +141,8 @@ priv fn observe(mut child: pty.Pty, target: str)
         if n == 0 { break }
         if (buf.to_str() ?? "").contains(target) { return }
     }
+    let received = terminal.sanitize_visible(buf.to_str() ?? "<invalid UTF-8>")
+    let _ = std.os.eprint("PTY expected ${terminal.sanitize_visible(target)}, received $received\n") ?? ()
     fail std.sys.io(.TimedOut, target)
 }
 

@@ -1,0 +1,101 @@
+namespace blood_shell
+
+test "a late or partial response cannot spill into another prompt" {
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (parent, worker) = std.os.unix_pair()?
+        defer std.os.close_quiet(move worker)
+        let p = Predictor { directory: 10, previous: 11 }
+        p.scorer.fd = std.os.into_raw(move parent)
+        defer { close_scorer(mut p.scorer) }
+        std.os.fcntl_nonblocking(p.scorer.fd, true)?
+        request_current(mut p)
+        collect_scores(mut p)
+        assert p.scorer.pending.is_some() && p.inferences == 0
+        std.os.send_all(worker, [32u8; 200])?
+        collect_scores(mut p)
+        assert p.scorer.received.len() == 200 && p.inferences == 0
+        p.directory = 20
+        std.os.send_all(worker, [32u8; 312])?
+        collect_scores(mut p)
+        assert current_scores(p).is_none() && p.inferences == 1
+        request_current(mut p)
+        assert p.scorer.pending.is_some()
+        std.os.send_all(worker, [33u8; 512])?
+        collect_scores(mut p)
+        assert current_scores(p) == .Some(1u64) && p.inferences == 2
+        retire_scorer(mut p.scorer)
+        assert p.scorer.fd == -1 && current_scores(p).is_none()
+    }
+}
+
+priv fn prediction_fixture() -> Vec<bsh_tools.Observation> {
+    [
+        bsh_tools.Observation { command: bsh_tools.identity("echo alpha"), directory: 1,
+            previous: bsh_tools.identity("git checkout topic"), rejected: 0, reward: 1 },
+        bsh_tools.Observation { command: bsh_tools.identity("echo beta"), directory: 1,
+            previous: 0, rejected: 0, reward: 1 },
+    ]
+}
+
+test "only scores for this prompt influence suggestions and cached results never cross contexts" {
+    provide { std.os.Libc } {
+        let sh = Shell { env: std.sys.EnvMap.empty(), history: ["echo alpha","echo beta"] }
+        let events = prediction_fixture()
+        sh.predictor.directory = 2
+        sh.predictor.previous = bsh_tools.identity("git checkout main")
+        let initial = predictions(mut sh, events) ?? []
+        assert bsh_tools.suggestion(initial, "echo ") == "beta"
+        sh.predictor.scorer.ids = bsh_tools.model_ids(sh.history)
+        sh.predictor.scorer.cache.push(Answer {
+            context: Context { directory: 2, previous: sh.predictor.previous }, scores: [33u8,32u8] })
+        let boosted = predictions(mut sh, events) ?? []
+        assert bsh_tools.suggestion(boosted, "echo ") == "alpha"
+        sh.predictor.directory = 3
+        assert predictions(mut sh, events) == .Some(initial.clone())
+        assert sh.predictor.applied == 1
+    }
+}
+
+test "an unavailable compiler leaves CPU ranking active and the worker is reaped" {
+    provide { Linux, std.sys.ProcSys, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc } {
+        let p = Predictor {}
+        defer { close_scorer(mut p.scorer) }
+        let events = prediction_fixture()
+        let history: Vec<str> = ["echo alpha", "echo beta"]
+        schedule_scores(mut p, "relative", history, events)
+        if p.scorer.fd >= 0 {
+            let _ = std.os.term_poll(p.scorer.fd, std.os.POLLIN, 3000)
+            collect_scores(mut p)
+        }
+        assert p.retry_after == 32 && p.inferences == 0
+        schedule_scores(mut p, "relative", history, events)
+        assert p.scorer.pid == 0 && p.scorer.fd == -1
+        assert session_stats(p).contains("CPU fallback")
+    }
+}
+
+test "M1 ANE learns across previous command variants and reuses the context" {
+    provide { Linux, std.sys.ProcSys, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        if std.sys.Env.var("BLOOD_SHELL_TEST_ANE") != .Some("1") { return }
+        let sh = Shell { env: std.sys.Env.snapshot(),
+            history: ["git checkout topic", "git checkout main", "echo alpha", "echo beta"] }
+        defer { close_scorer(mut sh.predictor.scorer) }
+        let .Some(bin) = ane_tools(sh.env) else { assert false; return }
+        let events = prediction_fixture()
+        sh.predictor.directory = 2
+        sh.predictor.previous = bsh_tools.identity("git checkout main")
+        let initial = predictions(mut sh, events) ?? []
+        assert bsh_tools.suggestion(initial,"echo ") == "beta"
+        schedule_scores(mut sh.predictor, bin, sh.history, events)
+        assert sh.predictor.scorer.fd >= 0
+        let _ = std.os.term_poll(sh.predictor.scorer.fd, std.os.POLLIN, 12000)
+        let boosted = predictions(mut sh, events) ?? []
+        assert sh.predictor.inferences == 1
+        assert bsh_tools.suggestion(boosted,"echo ") == "alpha"
+        schedule_scores(mut sh.predictor, bin, sh.history, events)
+        assert sh.predictor.cache_hits == 1 && sh.predictor.scorer.pending.is_none()
+        assert predictions(mut sh, events) == .Some(boosted.clone())
+        assert sh.predictor.applied == 2
+        assert session_stats(sh.predictor).contains("Results 1   Cache hits 1   Rankings used 2")
+    }
+}

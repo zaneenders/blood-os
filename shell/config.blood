@@ -1,5 +1,32 @@
 namespace blood_shell
 
+// Seed only interactive shells. User directives run last, and can remove
+// any default. Keeping these as ordinary aliases also gives them completion.
+priv fn default_aliases() -> Vec<(str, str)> {
+    [
+        ("..", "cd .."), ("...", "cd ../.."), ("....", "cd ../../.."),
+        (".....", "cd ../../../.."), ("......", "cd ../../../../.."),
+        ("-", "cd -"), ("d", "dirs"),
+        ("1", "cd -1"), ("2", "cd -2"), ("3", "cd -3"),
+        ("4", "cd -4"), ("5", "cd -5"), ("6", "cd -6"),
+        ("7", "cd -7"), ("8", "cd -8"), ("9", "cd -9"),
+        ("md", "mkdir -p"), ("rd", "rmdir"),
+        ("l", "ls -lah"), ("la", "ls -lAh"), ("ll", "ls -lh"), ("lsa", "ls -lah"),
+        ("gs", "git status"), ("ga", "git add"), ("gd", "git diff"),
+        ("gco", "git checkout"), ("glog", "git log --oneline --graph --decorate"),
+        ("bcheck", "blood check"), ("bbuild", "blood build"), ("btest", "blood test"),
+        ("brun", "blood run"), ("blint", "blood lint"),
+    ]
+}
+
+priv fn alias_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !name_byte(c, false) && c != '.' && c != '-' { return false }
+    }
+    !name.is_empty()
+}
+
 priv fn alias_builtin(mut sh: Shell, args: Vec<str>) -> u8
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
@@ -11,7 +38,7 @@ priv fn alias_builtin(mut sh: Shell, args: Vec<str>) -> u8
     let remove = args[0] == "unalias"
     let split = if remove { args[1].len() } else { args[1].find("=") ?? return error("alias NAME='command'") }
     let name = args[1][0..split]
-    if !valid_name(name) { return error("invalid alias name") }
+    if !alias_name(name) { return error("invalid alias name") }
     if !remove && split+1 == args[1].len() { return error("empty alias") }
     for i in 0..sh.aliases.len() {
         let (key, _) = sh.aliases[i]
@@ -41,34 +68,45 @@ priv fn expand_alias(aliases: Vec<(str, str)>, line: str) -> str {
     move result
 }
 
-// The interactive startup program emits one alias or export directive per line.
-// Never execute its stdout as a shell script.
-priv fn load_config(mut sh: Shell) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let home = sh.env.get("HOME") ?? ""
-    let root = sh.env.get("XDG_CONFIG_HOME") ?? "$home/.config"
-    if !root.starts_with("/") || sh.env.get("BSH_CONFIG") == .Some("off") { return }
+priv fn config_source(env: std.sys.EnvMap) -> str needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let home = env.get("HOME") ?? ""
+    let root = env.get("XDG_CONFIG_HOME") ?? "$home/.config"
+    if !root.starts_with("/") || env.get("BSH_CONFIG") == .Some("off") { return "" }
     let file = "$root/bsh/config.blood"
-    if !(std.sys.Fs.exists(file) ?? false) { return }
-    let exe = std.sys.which("blood", .BinaryOnly) ?? return
+    if !(std.sys.Fs.exists(file) ?? false) { return "" }
+    let exe = std.sys.which("blood", .BinaryOnly) ?? return ""
     let cmd = std.sys.command(exe)
     cmd.args = ["run", file.clone()]
     cmd.timeout_ns = 10_000_000_000
-    let out = std.sys.Process.run_status(cmd) ?? return std.sys.Stdio.eprintln("bsh: cannot run $file")
+    let out = std.sys.Process.run_status(cmd) ?? { std.sys.Stdio.eprintln("bsh: cannot run $file"); return "" }
     if !(out.status is .Code { code: 0 }) {
         std.sys.Stdio.eprintln("bsh: $file failed\n${out.stderr}")
-        return
+        return ""
     }
-    for line in out.stdout.lines() {
+    move out.stdout
+}
+
+// Parse values in order. Apply alias edits after exports so BSH_ALIASES can
+// disable the defaults from config.blood without losing custom aliases.
+priv fn configure(mut sh: Shell, source: str) needs { std.sys.Stdio } {
+    let edits = Vec.new<Vec<str>>()
+    for line in source.lines() {
         let stages = parse(line, sh.env, sh.status) ?? continue
         if stages.is_empty() { continue }
         let args = stages[0].args
         if stages.len() == 1 && args.len() == 2 {
-            if args[0] == "alias" { let _ = try alias_builtin(mut sh, args); continue }
+            if args[0] == "alias" || args[0] == "unalias" { edits.push(args.clone()); continue }
             if args[0] == "export" && (try args[1].find("=")) is .Ok(at) && valid_name(args[1][0..at]) {
-                let _ = try set_var(mut sh, args[1][0..at], args[1][at+1..args[1].len()])
+                if (try set_var(mut sh, args[1][0..at], args[1][at+1..args[1].len()])).is_err() {
+                    let _ = error("invalid config export")
+                }
                 continue
             }
         }
-        let _ = error("config expects alias or export")
+        let _ = error("config expects alias, unalias or export")
+    }
+    if sh.env.get("BSH_ALIASES") != .Some("off") { sh.aliases = default_aliases() }
+    for args in edits {
+        if (try alias_builtin(mut sh, args)).is_err() { let _ = error("cannot set config alias") }
     }
 }

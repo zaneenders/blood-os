@@ -1,0 +1,46 @@
+namespace blood_shell
+
+// Only after a failure, so a valid Git alias, external subcommand or executable
+// always gets first refusal. Never replay a compound line or a substitution.
+priv fn repair_line(line: str, status: u8, e: Editor, env: std.sys.EnvMap) -> str needs { std.os.Libc } {
+    if status == 0 || status >= 128 || env.get("BSH_CORRECT") == .Some("off") ||
+        !recordable(line) || !bsh_tools.eligible(line) || line.contains("$$") { return "" }
+    let tokens = words(line)
+    let first = tokens[0]
+    if !first.command || first.start != 0 { return "" }
+    for w in tokens { if w.operator_word || w.comment || w.dangling || w.quote != 0 { return "" } }
+    let cmd = line[0..first.end]
+    if !simple_word(cmd) || e.aliases.contains(cmd) || bsh_tools.builtins().contains(cmd) { return "" }
+    let target = first
+    let menu = Menu {}
+    if status == 127 && !executable(cmd, env) {
+        if auto_directory(cmd, env) { return "" }
+        // Check execute bits only on plausible matches, once per failed command.
+        for dir in (env.get("PATH") ?? "/usr/bin:/bin").split(":") {
+            let root = if dir.is_empty() { "." } else { dir }
+            let entries = std.os.list_dir(root) ?? continue
+            for entry in entries {
+                let name = entry.name
+                if simple_word(name) && bsh_tools.typo(cmd, name) && executable("$root/$name", env) {
+                    menu.names.push(name.clone())
+                }
+            }
+        }
+        for name in bsh_tools.builtins() { if bsh_tools.typo(cmd, name) { menu.names.push(name.clone()) } }
+        for name in e.aliases { if simple_word(name) && bsh_tools.typo(cmd, name) { menu.names.push(name.clone()) } }
+    } else {
+        if tokens.len() < 2 { return "" }
+        let names = subcommands(cmd)
+        if names.is_empty() { return "" }
+        target = tokens[1]
+        let sub = line[target.start..target.end]
+        if !simple_word(sub) || names.contains(sub) { return "" }
+        for name in names { if bsh_tools.typo(sub, name) { menu.names.push(name.clone()) } }
+    }
+    if menu.names.is_empty() { return "" }
+    menu.names.sort()
+    menu.names.dedup()
+    let prefix = line[0..target.start]
+    if e.ranked is .Some(lines) { promote(mut menu, prefix, lines) }
+    "$prefix${menu.names[0]}${line[target.end..line.len()]}"
+}

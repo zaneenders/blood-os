@@ -103,6 +103,7 @@ priv fn git_flags(sub: str) -> Vec<str> {
         "diff" => ["--cached", "--check", "--name-only", "--staged", "--stat", "--word-diff"],
         "add" => ["--all", "--dry-run", "--force", "--patch", "--update"],
         "switch" => ["--create", "--detach", "--track"],
+        "checkout" => ["--detach", "--force", "--ours", "--patch", "--theirs", "--track"],
         "push" => ["--dry-run", "--force-with-lease", "--set-upstream", "--tags"],
         "pull" => ["--ff-only", "--no-rebase", "--rebase"],
         _ => ["--help", "--version"],
@@ -137,7 +138,7 @@ priv fn context_candidates(text: str, tokens: Vec<Word>, prefix: str, env: std.s
             return raw.lines()
         }
     }
-    if args[0] == "blood" && (sub == "test" || sub == "check" || sub == "build") {
+    if args[0] == "blood" && (sub == "test" || sub == "check" || sub == "build" || sub == "lint") {
         if prefix.starts_with("-") { return ["--release", "--dev", "--json", "--help"] }
         if last == "-o" || last == "-k" || last == "--timeout" { return [] }
         return blood_targets(sub == "build")

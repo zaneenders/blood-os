@@ -22,21 +22,32 @@ priv fn control_key(env: std.sys.EnvMap, name: str, fallback: u32) -> u32 {
     fallback
 }
 
-priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt, move ranked: Option<Vec<str>>) -> Option<str>
+priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt, move events: Vec<bsh_tools.Observation>) -> Option<str>
     needs { std.sys.Process, std.os.Libc, std.sys.Fs, std.os.TermExitBridge, std.os.TermWaitBridge } fails { std.os.Errno }
 {
     let e = Editor { at: sh.history.len(), color: color_enabled(sh.env), prompt: move prompt }
     e.suggesting = sh.env.get("BSH_SUGGEST") != .Some("off")
-    e.ranked = move ranked
+    e.right_accepts = sh.env.get("BSH_RIGHT") != .Some("off")
+    let ranked = false
     e.search_key = control_key(sh.env, "BSH_SEARCH_KEY", 'r')
     e.palette_key = control_key(sh.env, "BSH_PALETTE_KEY", 't')
     for (key, _) in sh.aliases { e.aliases.push(key.clone()) }
+    let failed = std.mem.replace(mut sh.failed_line, "")
+    if !failed.is_empty() {
+        e.ranked = predictions(mut sh, events)
+        ranked = true
+        e.repair = repair_line(failed, sh.status, e, sh.env)
+    }
     let layout = Layout {}
     let stream = terminal.input_stream()
     let buf = std.bytes.Bytes.new()
     let redraw = true
     loop {
         let event = terminal.decode(mut stream, buf.view_of(), std.perf.now_ns())
+        if !ranked && (event is .Key { .. } || event is .Paste { .. }) {
+            e.ranked = predictions(mut sh, events)
+            ranked = true
+        }
         match event {
             .Key { code, mods, kind, .. } => {
                 // Another tab may have submitted commands while this prompt sat idle.
@@ -45,11 +56,17 @@ priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt, move
                     sync_history(mut sh)
                     e.at = sh.history.len()
                 }
-                match edit(mut e, sh.history, tui.KeyEvent { code, mods, kind }) {
-                    .Submit => {
+                let action = edit(mut e, sh.history, tui.KeyEvent { code, mods, kind })
+                match action {
+                    .Submit | .Interrupt => {
                         std.os.write_raw_all(out, erase_rows(mut layout))?
                         let line = e.line.text().replace("\n", " ")
                         let shown = if e.color { paint(e.prompt, line, 0, line.len(), missing_command(e, sh.env)) } else { "${e.prompt.text}$line" }
+                        if action is .Interrupt {
+                            std.os.write_raw_all(out, "\r\x1b[K$shown^C\r\n")?
+                            sh.status = 130
+                            return .Some("")
+                        }
                         std.os.write_raw_all(out, "\r\x1b[K$shown\r\n")?
                         sh.predictor.accepted = e.accepted
                         sh.predictor.saved = e.saved
@@ -58,14 +75,8 @@ priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt, move
                         return .Some(move line)
                     },
                     .End => { std.os.write_raw_all(out, erase_rows(mut layout))?; std.os.write_raw_all(out, "\r\n")?; return .None },
-                    .Interrupt => {
-                        std.os.write_raw_all(out, erase_rows(mut layout))?
-                        std.os.write_raw_all(out, "^C\r\n")?
-                        sh.status = 130
-                        return .Some("")
-                    },
                     .ClearScreen => { layout = Layout {}; std.os.write_raw_all(out, "\x1b[2J\x1b[H")? },
-                    .Complete => complete(mut e, sh.env, sh.status, mods == terminal.MOD_SHIFT),
+                    .Complete => complete(mut e, sh.env, sh.status, mods == terminal.MOD_SHIFT, sh.aliases),
                     .Palette => open_palette(mut e, sh),
                     .Continue => (),
                 }
@@ -90,10 +101,16 @@ priv fn read_prompt(mut sh: Shell, out: i32, move prompt: bsh_tools.Prompt, move
                 let now = std.perf.now_ns()
                 let due = stream.deadline
                 let ns = if due == 0 { -1i64 } else if due <= now { 0i64 } else { (due - now).to_i64() }
-                let ready = std.os.term_wait_for(0, 0, out, ns)
+                let scoring = !ranked && sh.predictor.retry_after == 0 && sh.predictor.scorer.pending.is_some()
+                let extra = if scoring { sh.predictor.scorer.fd } else { -1i32 }
+                let ready = std.os.term_wait_ex_for(0, extra, 0, out, ns)
                 if ready == -std.os.EINTR { continue }
                 if ready < 0 { fail std.os.Errno { code: -ready } }
                 if (ready & 2) != 0 { redraw = true }
+                if (ready & terminal.WAIT_EXTRA) != 0 {
+                    collect_scores(mut sh.predictor)
+                    request_current(mut sh.predictor)
+                }
                 if (ready & 1) == 0 { continue }
                 // Consuming a chunk here could steal the first line of a
                 // foreground program's stdin. The decoder buffers split keys.
@@ -139,13 +156,13 @@ priv fn prompt_label(sh: Shell, raw: str) -> bsh_tools.Prompt needs { std.sys.Fs
 }
 
 priv fn read_line(mut sh: Shell, out: i32) -> Option<str>
-    needs { std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Fs } fails { std.os.Errno }
+    needs { Linux, std.sys.ProcSys, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Fs } fails { std.os.Errno }
 {
     // Show literal escapes for terminal controls embedded in directory names.
     let raw = std.sys.cwd() ?? "?"
     sh.predictor.directory = bsh_tools.identity(raw)
+    let events = prepare_predictions(mut sh)
     let label = prompt_label(sh, raw)
-    let ranked = predictions(mut sh)
     provide { PromptTty } {
         let result = std.os.term_enter(0, out)
         if result != 0 { fail std.os.Errno { code: -result } }
@@ -156,7 +173,7 @@ priv fn read_line(mut sh: Shell, out: i32) -> Option<str>
         if enabled != 0 { fail std.os.Errno { code: enabled } }
         let title = rex_title(sh.env, raw)
         if !title.is_empty() { std.os.write_raw_all(out, title)? }
-        let line = read_prompt(mut sh, out, move label, move ranked)?
+        let line = read_prompt(mut sh, out, move label, move events)?
         let restored = std.os.term_exit_finish_for(out, 1)
         if restored != 0 { fail std.os.Errno { code: restored } }
         move line

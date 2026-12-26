@@ -1,0 +1,121 @@
+namespace blood_shell
+
+test "startup can override, remove or disable the default aliases" {
+    provide { std.sys.SystemStdio } {
+        let sh = Shell { env: std.sys.EnvMap.empty() }
+        configure(mut sh, "alias ..='echo up'\nunalias la\nalias --='echo back'\n")
+        assert expand_alias(sh.aliases, "..") == "echo up"
+        assert expand_alias(sh.aliases, "la") == "la"
+        assert expand_alias(sh.aliases, "--") == "echo back"
+        assert expand_alias(sh.aliases, "gs") == "git status"
+        let bare = Shell { env: std.sys.EnvMap.empty() }
+        configure(mut bare, "alias gs='echo mine'\nexport BSH_ALIASES=off\n")
+        assert bare.aliases == [("gs", "echo mine")]
+    }
+}
+
+test "interactive aliases preserve literal arguments, descriptors and nested commands" {
+    let aliases = default_aliases()
+    for (name, expansion) in aliases {
+        assert alias_name(name)
+        assert expand_alias(aliases, name) == expansion
+    }
+    for line in ["echo 1 2 .. -- - d", "echo 2>&1", "2>&1 echo ok", "echo hi 1>1 2>>2",
+        "echo $$(echo x | la 2>&1)", "\"la\" ..", "\\gs", "echo a | cat 2>&1"] {
+        assert expand_alias(aliases, line) == line
+    }
+    assert expand_alias(aliases, "gs 2>&1 | ll") == "git status 2>&1 | ls -lh"
+    assert expand_alias(aliases, "2>err la") == "2>err ls -lAh"
+    assert expand_alias(aliases, "...") == "cd ../.."
+    assert expand_alias(aliases, "glog -5") == "git log --oneline --graph --decorate -5"
+    for word in ["", "a=b", "$$name", "a b", "x|y", "'x'", "/tmp"] { assert !alias_name(word) }
+    assert !valid_name("..") && !valid_name("1") && !valid_name("a-b")
+}
+
+test "numbered directories are unique, bounded and independent of shared visits" {
+    let sh = Shell { env: std.sys.EnvMap.empty(), visits: ["/another/tab"] }
+    for i in 0..14 { push_directory(mut sh.stack, "/$i") }
+    assert directories(sh, "/13") == ["/13","/12","/11","/10","/9","/8","/7","/6","/5","/4"]
+    push_directory(mut sh.stack, "/6")
+    assert directories(sh, "/6") == ["/6","/13","/12","/11","/10","/9","/8","/7","/5","/4"]
+    assert sh.visits == ["/another/tab"]
+}
+
+test "only simple foreground commands qualify for directory changes" {
+    let env = std.sys.EnvMap.empty()
+    assert standalone(parse("project", env, 0)?, false)
+    assert !standalone(parse("project", env, 0)?, true)
+    for line in ["project | pwd", "project < in", "project > out", "project 2> err", "project 2>&1", "A=b project"] {
+        assert !standalone(parse(line, env, 0)?, false)
+    }
+    provide { std.sys.SystemProcess } {
+        let out = batch("alias\n/tmp\npwd\n")?
+        assert out.stderr.contains("permission denied")
+        assert !out.stdout.contains("ls -l") && !out.stdout.starts_with("/tmp\n")
+    }
+}
+
+test "directory completion and highlighting follow the auto cd toggle and command position" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let env = std.sys.EnvMap.from([("PATH","/no-tools")])?
+        let off = std.sys.EnvMap.from([("PATH","/no-tools"), ("BSH_AUTO_CD","off")])?
+        let e = Editor { at: 0, color: true }
+        e.line.set_text("sheLL")
+        complete(mut e, env, 0, false)
+        assert e.line.text() == "shell/" && !missing_command(e, env)
+        assert missing_command(e, off)
+        assert !matches_for("sheLL", off, 0).names.contains("shell/")
+        assert !matches_for("echo x | sheLL", env, 0).names.contains("shell/")
+        for (typed, want) in [("gs --shor", "gs --short "), ("btest platform/kitty/po", "btest platform/kitty/policy "),
+            ("bbuild blood_sh", "bbuild blood_shell.main ")] {
+            e.line.set_text(typed.clone())
+            complete(mut e, env, 0, false, default_aliases())
+            assert e.line.text() == want
+        }
+    }
+}
+
+priv fn shortcut_terminal(root: str, color: bool = false) -> pty.Pty
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let path = std.sys.Fs.resolve("./bin/bsh")?
+    pty.Pty.spawn(path, ["-i"], pty.SpawnOptions { cwd: root.clone(), size: pty.WinSize.new(24, 180),
+        env: .Overlay([("HOME", root.clone()), ("BSH_HOST", "off"), ("TERM", "xterm"),
+            ("NO_COLOR", if color { "" } else { "1" }), ("BSH_GIT", "off"), ("BSH_HISTORY", "off"),
+            ("BSH_CONFIG", "off"), ("BSH_ALIASES", "on"), ("BSH_AUTO_CD", "on"), ("BSH_CORRECT","on"),
+            ("BSH_RIGHT", "on"), ("BSH_SUGGEST", "on")]) })?
+}
+
+test "interactive shortcuts navigate, remember, handle spaces and defer to commands" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, pty.PtySys } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-navigation")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/echo")?
+        std.sys.Fs.make_dir_all("$root/a b")?
+        std.sys.Fs.make_dir_all("$root/Private")?
+        std.sys.Fs.make_dir_all("$root/-1")?
+        std.sys.write_text("$root/.hidden-file", "")?
+        let child = shortcut_terminal(root)?
+        defer { let _ = pty.Pty.kill_and_close(move child) }
+        observe(mut child, "\r~ 🩸 " )?
+        for (command, result) in [
+            ("la", ".hidden-file\r\n"), ("md Project/inner", "\r~ 🩸 \x1b[K"),
+            (" Private", "\r~/Private 🩸 "), ("cd ~", "\r~ 🩸 "),
+            ("proje\tinner", "\r~/Project/inner 🩸 "), ("..", "\r~/Project 🩸 "),
+            ("-", "\r~/Project/inner 🩸 "), ("...", "\r~ 🩸 "),
+            ("'a b'", "\r~/a b 🩸 "), ("d", "0  ~/a b\r\n1  ~\r\n2  ~/Project/inner\r\n3  ~/Project\r\n"),
+            ("2", "\r~/Project/inner 🩸 "), ("1", "\r~/a b 🩸 "),
+            ("~/Project/", "\r~/Project 🩸 "), ("rd inner", "\r~/Project 🩸 \x1b[K"),
+            ("..", "\r~ 🩸 "), ("echo", "\r~ 🩸 "), ("echo/", "\r~/echo 🩸 "),
+            ("9", "no directory at 9"), ("z Project", "\r~/Project 🩸 "),
+            ("alias ..='echo override'; ..", "override\r\n\x1b[?2004h"),
+            ("unalias ..; ..", "\r~ 🩸 "), ("alias la='echo edited'; la", "edited\r\n\x1b[?2004h"),
+            ("-1", "\r~/-1 🩸 ")
+        ] {
+            child.write_all("$command\r")?
+            observe(mut child, result)?
+        }
+        assert !std.sys.Fs.exists("$root/Project/inner")?
+    }
+}

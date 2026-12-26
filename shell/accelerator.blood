@@ -1,0 +1,173 @@
+namespace blood_shell
+
+// One immutable model per worker. A close-on-exec socket carries at most
+// one request (two IDs) and one response (512 signed scores biased by 32).
+// The prompt end never blocks. Old results can only serve the same context.
+@derive(Copy)
+priv struct Context { directory: u64, previous: u64 }
+
+priv struct Answer { context: Context, scores: Vec<u8> }
+
+priv struct Scorer {
+    priv pid: i32 = 0,
+    priv fd: i32 = -1,
+    priv bin: str = "",
+    priv history_size: u64 = 0,
+    priv ids: Vec<u64> = [],
+    priv pending: Option<Context> = .None,
+    priv received: Vec<u8> = [],
+    priv cache: Vec<Answer> = [],
+}
+
+priv fn score_requests(socket: std.os.Fd, bin: str, history: Vec<str>, events: Vec<bsh_tools.Observation>)
+    needs { std.os.Libc, std.sys.Process, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero, std.Malformed }
+{
+    let model = bsh_tools.fit(history, events)
+    let program = ane.compile(model.weights, bin)?
+    loop {
+        let request = [0u8; 16]
+        let at = 0u64
+        while at < 16 {
+            let n = std.os.recv(socket, mut request[at..16])?
+            if n == 0 { return }
+            at += n
+        }
+        let dir = std.bytes.load_u64_le(request, 0)
+        let prev = std.bytes.load_u64_le(request, 8)
+        let x = Vec.filled<f16>(ane.WIDTH, 0.0)
+        for col in bsh_tools.features(dir, prev, model.programs.get(prev) ?? 0u64) { x[col] = 1.0 }
+        let y = program.infer(x)?
+        let scores: Vec<u8> = []
+        for v in y {
+            let score = v.to_f32()
+            if !(score >= -32.0 && score <= 32.0) { fail std.Malformed { at: scores.len() } }
+            scores.push((score.to_i64()+32).to_u8())
+        }
+        std.os.send_all(socket, scores)?
+    }
+}
+
+priv fn start_scorer(bin: str, history: Vec<str>, events: Vec<bsh_tools.Observation>) -> Scorer
+    needs { Linux, std.sys.ProcSys, std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno }
+{
+    let (parent, child) = std.os.unix_pair()?
+    let fd = std.os.into_raw(move parent)
+    let other = std.os.into_raw(move child)
+    errdefer { close_fd(fd); close_fd(other) }
+    std.os.fcntl_nonblocking(fd, true)?
+    let pid = Linux.fork()
+    if pid < 0 { fail std.os.Errno { code: std.os.EAGAIN } }
+    if pid == 0 {
+        close_fd(fd)
+        // Do not keep the terminal open or let runner diagnostics disturb it.
+        if Linux.set_group(0, 0) < 0 { std.sys.ProcSys._exit(1) }
+        let null = std.os.Libc.open("/dev/null", std.os.O_RDWR, 0) ?? -1i32
+        for dest in [0i32,1i32,2i32] {
+            if Linux.dup(null, dest) < 0 { std.sys.ProcSys._exit(1) }
+        }
+        if null > 2 { close_fd(null) }
+        let socket = std.os.from_raw(other)
+        let outcome: Option<()> = try score_requests(socket, bin, history, events)
+        std.os.close_quiet(move socket)
+        std.sys.ProcSys._exit(if outcome.is_some() { 0 } else { 1 })
+    }
+    close_fd(other)
+    Scorer { pid, fd, bin: bin.clone(), history_size: history.len(), ids: bsh_tools.model_ids(history) }
+}
+
+priv fn close_scorer(mut s: Scorer) needs { std.sys.ProcSys, std.os.Libc } {
+    close_fd(s.fd)
+    if s.pid > 0 { let _ = reap(s.pid) }
+    s = Scorer {}
+}
+
+// A switch to CPU mode can happen while a compiler is still running. Close
+// the channel immediately and poll for exit on subsequent prompts. Never
+// let a late response from a disabled backend enter a new ranking.
+priv fn retire_scorer(mut s: Scorer) needs { std.sys.ProcSys, std.os.Libc } {
+    close_fd(s.fd)
+    let pid = s.pid
+    s = Scorer {}
+    if pid <= 0 { return }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let done = try { std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { -1i32 },
+    }
+    if done == 0 { s.pid = pid }
+}
+
+priv fn request_scores(mut s: Scorer, context: Context) needs { std.os.Libc } fails { std.os.Errno } {
+    let request = std.bytes.Bytes.new()
+    request.push_u64_le(context.directory)
+    request.push_u64_le(context.previous)
+    let socket = std.os.from_raw(s.fd)
+    defer { let _ = std.os.into_raw(move socket) }
+    std.os.send_all(socket, request.view_of())?
+    s.pending = .Some(context)
+}
+
+priv fn receive_scores(mut s: Scorer) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(context) = s.pending else { return false }
+    let block = [0u8; 512]
+    while s.received.len() < ane.WIDTH {
+        let n = try { std.os.Libc.read(s.fd, mut block[..])? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { return false }
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            },
+        }
+        if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+        for i in 0..n.to_u64() { s.received.push(block[i]) }
+    }
+    if s.cache.len() == 32 { let _ = s.cache.try_remove(0) }
+    s.cache.push(Answer { context, scores: std.mem.replace(mut s.received, []) })
+    s.pending = .None
+    true
+}
+
+priv fn collect_scores(mut p: Predictor) needs { std.os.Libc } {
+    if p.retry_after != 0 { return }
+    let ready = receive_scores(mut p.scorer) ?? { p.retry_after = 32; return }
+    if ready { p.inferences += 1 }
+}
+
+priv fn current_scores(p: Predictor) -> Option<u64> {
+    for i in 0..p.scorer.cache.len() {
+        let context = p.scorer.cache[i].context
+        if context.directory == p.directory && context.previous == p.previous { return .Some(i) }
+    }
+    .None
+}
+
+// A burst of input can cross prompts while the runner is still busy. Keep
+// one request in flight and move directly to the latest context when ready.
+priv fn request_current(mut p: Predictor) needs { std.os.Libc } {
+    if p.retry_after != 0 || p.scorer.pending.is_some() || p.scorer.fd < 0 { return }
+    if current_scores(p).is_some() { return }
+    let context = Context { directory: p.directory, previous: p.previous }
+    if (try request_scores(mut p.scorer, context)).is_err() { p.retry_after = 32 }
+}
+
+priv fn schedule_scores(mut p: Predictor, bin: str, history: Vec<str>, events: Vec<bsh_tools.Observation>)
+    needs { Linux, std.sys.ProcSys, std.os.Libc, std.sys.Process, std.sys.Fs }
+{
+    collect_scores(mut p)
+    if p.scorer.pid > 0 && (p.scorer.fd < 0 || (p.scorer.bin != bin && p.scorer.pending.is_some())) {
+        retire_scorer(mut p.scorer)
+        if p.scorer.pid > 0 { return }
+    }
+    if bin.is_empty() || p.retry_after != 0 {
+        if p.scorer.pid != 0 { close_scorer(mut p.scorer) }
+        return
+    }
+    let growing = p.scorer.history_size < 32 && history.len() >= p.scorer.history_size + 4
+    if p.scorer.pending.is_none() && (p.scorer.bin != bin || p.updates >= 32 || growing) {
+        close_scorer(mut p.scorer)
+        p.scorer = start_scorer(bin, history, events) ?? { p.retry_after = 32; return }
+        p.updates = 0
+    }
+    if current_scores(p).is_some() { p.cache_hits += 1; return }
+    request_current(mut p)
+}

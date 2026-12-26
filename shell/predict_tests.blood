@@ -1,7 +1,27 @@
 namespace blood_shell
 
+test "learning merges other tabs and reuses each validated snapshot once" {
+    provide { Linux, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.new_in("/tmp", "bsh-merge")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME",tmp.path()), ("BSH_PREDICT","cpu")])?
+        let a = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME",tmp.path()), ("BSH_PREDICT","cpu")])? }
+        let b = Shell { env: move env }
+        learn(mut a, "echo one")
+        assert prepare_predictions(mut a).len() == 1
+        assert a.predictor.next_events.is_none()
+        learn(mut b, "echo two")
+        learn(mut a, "echo three")
+        let events = prepare_predictions(mut a)
+        assert events.len() == 3 && events[1].command == bsh_tools.identity("echo two")
+        learn(mut b, "echo four")
+        learn(mut a, " private")
+        assert prepare_predictions(mut a).len() == 4
+    }
+}
+
 test "learning persists across prompts without duplicating command text or private input" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+    provide { Linux, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
         let tmp = std.test.TempDir.new_in("/tmp", "bsh-learning")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -21,13 +41,14 @@ test "learning persists across prompts without duplicating command text or priva
         let st = std.os.stat_bytes("$root/bsh/learning")?
         assert (std.sys.stat_mode(st) & 0o777) == 0o600
         let other = Shell { env: std.sys.EnvMap.from([("XDG_STATE_HOME",root.clone()), ("BSH_PREDICT","ane"), ("BSH_ANE_BIN","relative")])?, history: ["git status","git stash"] }
-        let lines = predictions(mut other) ?? []
+        let events = prepare_predictions(mut other)
+        let lines = predictions(mut other, events) ?? []
         assert ane_tools(other.env) is .None
         assert bsh_tools.suggestion(lines,"git sta") == "tus"
         sh.env = std.sys.EnvMap.from([("XDG_STATE_HOME",root.clone()), ("BSH_HISTORY","off")])?
         learn(mut sh,"git stash")
         assert std.sys.Fs.read_text("$root/bsh/learning")? == data
-        assert predictions(mut sh) is .None
+        assert predictions(mut sh, []) is .None
     }
 }
 
@@ -110,10 +131,12 @@ test "the learning journal rolls over at ten thousand observations" {
         let wrote = try std.os.write_all(file,seed)
         std.os.close(move file)?
         let _ = wrote?
-        let _ = persist(env,"learning","10000 2 3 0 1 0 0")?
+        let merged = persist(env,"learning","10000 2 3 0 1 0 0")?
+        assert merged.events.len() == 10000 && merged.events[0].command == 1
         let rows = load_records(dir,"learning")?
-        assert rows.len() == 10000
-        assert rows[0] == "1 2 3 0 1 0 0"
-        assert rows[9999] == "10000 2 3 0 1 0 0"
+        assert rows.lines.len() == 10000 && rows.events.len() == rows.lines.len()
+        assert rows.lines[0] == "1 2 3 0 1 0 0"
+        assert rows.lines[9999] == "10000 2 3 0 1 0 0"
+        assert rows.events[9999].command == 10000
     }
 }

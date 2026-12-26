@@ -53,13 +53,20 @@ priv fn state_dir(env: std.sys.EnvMap) -> std.os.DirFd
     move dir
 }
 
-priv fn load_records(dir: std.os.DirFd, name: str) -> Vec<str>
+// Keep the validated numeric view alongside learning rows, so the next
+// prompt can use exactly the snapshot merged under the directory lock.
+priv struct Records {
+    priv lines: Vec<str> = [],
+    priv events: Vec<bsh_tools.Observation> = [],
+}
+
+priv fn load_records(dir: std.os.DirFd, name: str) -> Records
     needs { std.os.Libc } fails { std.os.Errno }
 {
     let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
     let file = try { dir.open_at_bytes(name, flags, 0)? } catch {
         std.os.Errno { code } => {
-            if code == std.os.ENOENT { return [] }
+            if code == std.os.ENOENT { return Records {} }
             fail std.os.Errno { code }
         },
     }
@@ -77,7 +84,7 @@ priv fn load_records(dir: std.os.DirFd, name: str) -> Vec<str>
         if raw.len() + n > limit * (if name == "learning" { 96 } else { RECORD_LIMIT + 1 }) { fail invalid }
         raw.push_bytes(block[0..n])
     }
-    let result = Vec.new<str>()
+    let result = Records {}
     let seen = Set.new<str>()
     let text = raw.to_str() ?? fail invalid
     for line in text.lines() {
@@ -85,17 +92,19 @@ priv fn load_records(dir: std.os.DirFd, name: str) -> Vec<str>
         if name == "history" {
             if !seen.insert(line.clone()) { continue }
         } else if name == "learning" {
-            if line.len() > 95 || bsh_tools.decode(line) is .None { continue }
+            if line.len() > 95 { continue }
+            let .Some(event) = bsh_tools.decode(line) else { continue }
+            result.events.push(event)
         } else if !line.starts_with("/") { continue }
-        if result.len() == limit { fail invalid }
-        result.push(line.clone())
+        if result.lines.len() == limit { fail invalid }
+        result.lines.push(line.clone())
     }
     move result
 }
 
 // Lock the directory, not the data inode replaced by rename. Reload while
 // holding the lock so two prompts submitting from old snapshots merge.
-priv fn persist(env: std.sys.EnvMap, name: str, record: str) -> Vec<str>
+priv fn persist(env: std.sys.EnvMap, name: str, record: str) -> Records
     needs { std.os.Libc } fails { std.os.Errno }
 {
     let dir = state_dir(env)?
@@ -108,17 +117,24 @@ priv fn persist(env: std.sys.EnvMap, name: str, record: str) -> Vec<str>
         let _ = std.os.term_poll(-1, 0, 1)
     }
     let rows = load_records(dir, name)?
-    if name == "history" { remember(mut rows, record) }
+    if name == "history" { remember(mut rows.lines, record) }
     else if name == "learning" {
-        if rows.len() >= LEARNING_LIMIT { let _ = rows.try_remove(0) }
-        rows.push(record.clone())
+        let .Some(event) = bsh_tools.decode(record) else { fail std.os.Errno { code: std.os.EINVAL } }
+        if rows.lines.len() >= LEARNING_LIMIT {
+            let _ = rows.lines.try_remove(0)
+            let _ = rows.events.try_remove(0)
+        }
+        rows.lines.push(record.clone())
+        rows.events.push(event)
     }
-    else { remember_visit(mut rows, record) }
+    else { remember_visit(mut rows.lines, record) }
     let tmp = ".$name.tmp"
-    let _ = try dir.unlink_at(tmp, 0)
+    try { dir.unlink_at(tmp, 0)? } catch {
+        std.os.Errno { code } => if code != std.os.ENOENT { fail std.os.Errno { code } },
+    }
     let file = dir.open_at_bytes(tmp, std.os.O_CREAT | std.os.O_WRONLY | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
     errdefer { let _ = try dir.unlink_at(tmp, 0) }
-    let data = std.text.join(rows, "\n")
+    let data = std.text.join(rows.lines, "\n")
     data.push("\n")
     let wrote = try std.os.write_all(file, data)
     std.os.close(move file)?
@@ -130,20 +146,21 @@ priv fn persist(env: std.sys.EnvMap, name: str, record: str) -> Vec<str>
 priv fn sync_history(mut sh: Shell) needs { std.os.Libc } {
     let dir = state_dir(sh.env) ?? return
     defer std.os.DirFd.close_quiet(move dir)
-    if (try load_records(dir, "history")) is .Ok(lines) { sh.history = move lines }
-    if (try load_records(dir, "directories")) is .Ok(paths) { sh.visits = move paths }
+    if (try load_records(dir, "history")) is .Ok(rows) { sh.history = move rows.lines }
+    if (try load_records(dir, "directories")) is .Ok(rows) { sh.visits = move rows.lines }
 }
 
 priv fn save_history(mut sh: Shell, line: str) needs { std.os.Libc } {
     if !recordable(line) { return }
     let rows = persist(sh.env, "history", line) ?? { remember(mut sh.history, line); return }
-    sh.history = move rows
+    sh.history = move rows.lines
 }
 
 priv fn visit(mut sh: Shell, cwd: str) needs { std.os.Libc } {
     if !cwd.starts_with("/") || !recordable(cwd) { return }
+    push_directory(mut sh.stack, cwd)
     let rows = persist(sh.env, "directories", cwd) ?? { remember_visit(mut sh.visits, cwd); return }
-    sh.visits = move rows
+    sh.visits = move rows.lines
 }
 
 // Every visit contributes a weight that halves every 32 directory changes.

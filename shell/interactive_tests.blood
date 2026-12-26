@@ -1,6 +1,6 @@
 namespace blood_shell
 
-test "Tab accepts visible ghost text while Right only moves the caret" {
+test "Tab and Right accept a painted suggestion only at the end" {
     let history: Vec<str> = ["git status", "git switch main"]
     let e = Editor { color: true, at: history.len(), prompt: bsh_tools.prompt("~", "", "", 0, 0) }
     paste(mut e, history, "git s")
@@ -9,7 +9,13 @@ test "Tab accepts visible ghost text while Right only moves the caret" {
     let right = tui.KeyEvent { code: terminal.KEY_RIGHT }
     let tab = tui.KeyEvent { code: terminal.KEY_TAB }
     let _ = edit(mut e, history, right)
+    assert e.line.text() == "git switch main" && e.saved == 10
+    e.line.set_text("git s")
+    e.right_accepts = false
+    let _ = frame(mut e, history, 60)
+    let _ = edit(mut e, history, right)
     assert e.line.text() == "git s"
+    e.right_accepts = true
     let _ = edit(mut e, history, tui.KeyEvent { code: terminal.KEY_LEFT })
     let _ = frame(mut e, history, 60)
     assert edit(mut e, history, tab) is .Complete

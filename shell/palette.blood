@@ -1,16 +1,38 @@
 namespace blood_shell
 
+// The palette scans from the end. Rank only existing entries, never pull
+// arbitrary history arguments into a list of runnable commands.
+priv fn prioritize_palette(mut choices: Vec<str>, ranked: Vec<str>) {
+    let priority = Map.new<str,u64>()
+    for i in 0..ranked.len() {
+        let line = ranked[i]
+        let end = line.find(" ") ?? line.len()
+        priority.insert(line[0..end].clone(), i+1)
+        if line.starts_with("cd ") { priority.insert(line.clone(), i+1) }
+    }
+    choices.sort_by_key(|entry: str| -> u64 { priority.get(entry) ?? 0u64 })
+}
+
 priv fn open_palette(mut e: Editor, sh: Shell) needs { std.sys.Fs, std.os.Libc } {
     let names = bsh_tools.builtins()
     for dir in (sh.env.get("PATH") ?? "/usr/bin:/bin").split(":") {
         collect_files(mut names, if dir.is_empty() { "." } else { dir }, "", true, true, false, true)
     }
+    for name in e.aliases { names.push(name.clone()) }
     names.sort()
     names.dedup()
     let choices = Vec.new<str>()
     for name in names { choices.push(escape_suffix(name, 0)) }
-    for name in e.aliases { choices.push(name.clone()) }
-    for path in sh.visits { choices.push("cd ${escape_suffix(path, 0)}") }
+    let seen = Set.new<str>()
+    let dirs = Vec.new<str>()
+    let i = sh.visits.len()
+    while i > 0 {
+        i -= 1
+        let path = sh.visits[i]
+        if seen.insert(path.clone()) { dirs.push("cd ${escape_suffix(path, 0)}") }
+    }
+    while !dirs.is_empty() { choices.push(dirs.pop() ?? break) }
+    if e.ranked is .Some(lines) { prioritize_palette(mut choices, lines) }
     e.palette = move choices
     e.query.clear()
     e.searching = true
@@ -18,6 +40,10 @@ priv fn open_palette(mut e: Editor, sh: Shell) needs { std.sys.Fs, std.os.Libc }
 }
 
 priv fn choices_row(e: Editor, history: Vec<str>, cols: u64) -> str {
+    if !e.repair.is_empty() && cols > 16 {
+        let row = ui.tokens.fit("Tab to edit › ${e.repair}", cols-1, .Right)
+        return if e.color { "\x1b[36m$row$RESET" } else { row }
+    }
     if !e.searching { return menu_row(e.menu, cols, e.color) }
     if e.hits.is_empty() { return "" }
     let menu = Menu { selected: .Some(0) }
@@ -35,17 +61,11 @@ priv fn missing_command(e: Editor, env: std.sys.EnvMap) -> bool needs { std.os.L
     let text = e.line.text()
     let tokens = words(text)
     let first = tokens[0]
-    if !first.command || first.end == 0 { return false }
-    let name = text[0..first.end]
+    if !first.command || first.start == first.end { return false }
+    let name = text[first.start..first.end]
     if name.starts_with(":") || name.starts_with("=") || name.contains("=") || name.contains("$$") ||
         name.contains("'") || name.contains("\"") || name.contains("\\") || name.starts_with("~") ||
         bsh_tools.builtins().contains(name) || e.aliases.contains(name) { return false }
-    let dirs: Vec<str> = if name.contains("/") { [""] } else { (env.get("PATH") ?? "/usr/bin:/bin").split(":") }
-    for dir in dirs {
-        let path = if dir.is_empty() { name } else { "$dir/$name" }
-        let stat = std.os.stat_bytes(path) ?? continue
-        let mode = std.sys.stat_mode(stat)
-        if (mode & 0o170000) == 0o100000 && (mode & 0o111) != 0 { return false }
-    }
-    true
+    if executable(name, env) { return false }
+    !(text[first.end..text.len()].trim().is_empty() && auto_directory(name, env))
 }

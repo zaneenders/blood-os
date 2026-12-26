@@ -6,8 +6,11 @@ priv struct Predictor {
     priv accepted: u64 = 0,
     priv saved: u64 = 0,
     priv offered: u64 = 0,
-    priv program: Option<ane.Program> = .None,
-    priv ids: Vec<u64> = [],
+    priv scorer: Scorer = Scorer {},
+    priv inferences: u64 = 0,
+    priv cache_hits: u64 = 0,
+    priv applied: u64 = 0,
+    priv next_events: Option<Vec<bsh_tools.Observation>> = .None,
     priv updates: u64 = 0,
     priv retry_after: u64 = 0,
 }
@@ -17,6 +20,7 @@ priv fn learning(env: std.sys.EnvMap) -> bool {
 }
 
 priv fn learn(mut sh: Shell, line: str) needs { std.os.Libc } {
+    sh.predictor.next_events = .None
     let prev = std.mem.replace(mut sh.predictor.previous, 0)
     if !learning(sh.env) || !recordable(line) || !bsh_tools.eligible(line) { return }
     let id = bsh_tools.identity(line)
@@ -28,7 +32,8 @@ priv fn learn(mut sh: Shell, line: str) needs { std.os.Libc } {
         shown: offered != 0, saved: if accepted { sh.predictor.saved } else { 0 },
         reward: if sh.status != 0 { -1 } else if accepted { 2 } else { 1 }
     }
-    let _ = persist(sh.env, "learning", bsh_tools.encode(event)) ?? return
+    let rows = persist(sh.env, "learning", bsh_tools.encode(event)) ?? return
+    sh.predictor.next_events = .Some(move rows.events)
     sh.predictor.previous = id
     sh.predictor.updates += 1
     if sh.predictor.retry_after > 0 { sh.predictor.retry_after -= 1 }
@@ -52,52 +57,44 @@ priv fn ane_tools(env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-// Optional accelerator pass before entering raw mode. Never launch a child
-// while editing. The per-command journal still updates between model builds.
-priv fn accelerator(mut p: Predictor, bin: str, history: Vec<str>, events: Vec<bsh_tools.Observation>) -> Map<u64,i64>
-    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed }
+// Start the worker before drawing the prompt. Wait until the first edit to
+// choose the ranking, then freeze it for this line, including menu previews.
+priv fn prepare_predictions(mut sh: Shell) -> Vec<bsh_tools.Observation>
+    needs { Linux, std.sys.ProcSys, std.os.Libc, std.sys.Process, std.sys.Fs }
 {
-    if p.program is .None || p.updates >= 32 {
-        let model = bsh_tools.fit(history, events)
-        p.program = .Some(ane.compile(model.weights, bin)?)
-        p.ids = move model.ids
-        p.updates = 0
+    let events: Vec<bsh_tools.Observation> = []
+    let saved = std.mem.replace(mut sh.predictor.next_events, .None)
+    if learning(sh.env) && saved is .Some(snapshot) {
+        events = move snapshot
+    } else if learning(sh.env) && (try state_dir(sh.env)) is .Ok(dir) {
+        defer std.os.DirFd.close_quiet(move dir)
+        if (try load_records(dir, "learning")) is .Ok(rows) { events = move rows.events }
     }
-    let scores = Map.new<u64,i64>()
-    if p.program is .Some(program) {
-        let x: Vec<f16> = []
-        for _ in 0..ane.WIDTH { x.push(0.0) }
-        for col in bsh_tools.features(p.directory,p.previous) { x[col] = 1.0 }
-        let y = program.infer(x)?
-        for i in 0..p.ids.len() {
-            let v = y[i].to_f32()
-            if v > 0.0 && v <= 24.0 { scores.insert(p.ids[i], v.to_i64()*8) }
-        }
-    }
-    move scores
+    let bin = if events.is_empty() || sh.history.is_empty() { "" } else { ane_tools(sh.env) ?? "" }
+    schedule_scores(mut sh.predictor, bin, sh.history, events)
+    move events
 }
 
-priv fn predictions(mut sh: Shell) -> Option<Vec<str>> needs { std.os.Libc, std.sys.Process, std.sys.Fs } {
+priv fn predictions(mut sh: Shell, events: Vec<bsh_tools.Observation>) -> Option<Vec<str>> needs { std.os.Libc } {
     if !learning(sh.env) { return .None }
-    let events: Vec<bsh_tools.Observation> = []
-    if (try state_dir(sh.env)) is .Ok(dir) {
-        defer std.os.DirFd.close_quiet(move dir)
-        let rows = load_records(dir, "learning") ?? []
-        for row in rows {
-            if bsh_tools.decode(row) is .Some(event) { events.push(event) }
-        }
-    }
+    collect_scores(mut sh.predictor)
     let scores = Map.new<u64,i64>()
-    if !events.is_empty() && sh.predictor.retry_after == 0 && ane_tools(sh.env) is .Some(bin) {
-        let accelerated: Option<Map<u64,i64>> = try accelerator(mut sh.predictor,bin,sh.history,events)
-        if accelerated is .Some(result) {
-            scores = move result
-        } else {
-            sh.predictor.program = .None
-            sh.predictor.retry_after = 32
+    if current_scores(sh.predictor) is .Some(index) {
+        let s = sh.predictor.scorer
+        for i in 0..s.ids.len() {
+            let v = s.cache[index].scores[i].to_i64()-32
+            if v != 0 { scores.insert(s.ids[i], v*8) }
         }
+        sh.predictor.applied += 1
     }
     .Some(bsh_tools.ranked(sh.history, events, sh.predictor.directory, sh.predictor.previous, scores))
+}
+
+priv fn session_stats(p: Predictor) -> str {
+    let state = if p.retry_after != 0 { "CPU fallback, retry in ${p.retry_after} commands" }
+        else if p.scorer.pending.is_some() { "scoring" }
+        else if p.scorer.pid != 0 { "ready" } else { "idle" }
+    "Session ANE $state   Results ${p.inferences}   Cache hits ${p.cache_hits}   Rankings used ${p.applied}\n"
 }
 
 priv fn prediction_stats(env: std.sys.EnvMap) -> str needs { std.os.Libc, std.sys.Fs } {
@@ -108,13 +105,11 @@ priv fn prediction_stats(env: std.sys.EnvMap) -> str needs { std.os.Libc, std.sy
     let shown = 0u64
     let accepted = 0u64
     let chars = 0u64
-    for row in rows {
-        if bsh_tools.decode(row) is .Some(event) {
-            if event.shown { shown += 1 }
-            if event.saved > 0 { accepted += 1; chars += event.saved }
-        }
+    for event in rows.events {
+        if event.shown { shown += 1 }
+        if event.saved > 0 { accepted += 1; chars += event.saved }
     }
     let rate = if shown > 0 { "${100*accepted/shown}%" } else { "n/a" }
     let backend = if ane_tools(env) is .Some(_) { "ANE detected (CPU fallback)" } else { "CPU" }
-    "Prediction $backend\nCommands ${rows.len()}   With hint $shown   Accepted $accepted ($rate)   Characters completed $chars\n"
+    "Prediction $backend\nCommands ${rows.events.len()}   With hint $shown   Accepted $accepted ($rate)   Characters completed $chars\n"
 }

@@ -40,13 +40,14 @@ pub fn decode(line: str) -> Option<Observation> {
     })
 }
 
-// A sparse context vector activates a directory, previous command and pair.
-// Disjoint ranges keep the three kinds of feature separate.
-pub fn features(dir: u64, prev: u64) -> Vec<u64> {
+// Besides exact sequences, share evidence across argument variants of a
+// program (e.g. different git checkouts). Old journals still work unchanged.
+pub fn features(dir: u64, prev: u64, program: u64 = 0) -> Vec<u64> {
     let x: Vec<u64> = [dir%192]
     if prev != 0 {
-        x.push(192 + prev%192)
-        x.push(384 + ((dir ^ (prev >> 7))%128))
+        x.push(192 + prev%160)
+        x.push(352 + ((dir ^ (prev >> 7))%96))
+        if program != 0 { x.push(448 + program%64) }
     }
     move x
 }
@@ -54,33 +55,44 @@ pub fn features(dir: u64, prev: u64) -> Vec<u64> {
 pub struct Model {
     pub ids: Vec<u64>,
     pub weights: Vec<f16>,
+    pub programs: Map<u64,u64>,
 }
 
-pub fn fit(history: Vec<str>, events: Vec<Observation>) -> Model {
+pub fn model_ids(history: Vec<str>) -> Vec<u64> {
     let ids: Vec<u64> = []
-    let rows = Map.new<u64,u64>()
     for line in history {
         if ids.len() >= 512 { break }
         if !eligible(line) { continue }
-        let id = identity(line)
-        rows.insert(id, ids.len())
-        ids.push(id)
+        ids.push(identity(line))
+    }
+    move ids
+}
+
+pub fn fit(history: Vec<str>, events: Vec<Observation>) -> Model {
+    let ids = model_ids(history)
+    let rows = Map.new<u64,u64>()
+    for i in 0..ids.len() { rows.insert(ids[i], i) }
+    let programs = Map.new<u64,u64>()
+    for line in history {
+        let end = line.find(" ") ?? continue
+        if eligible(line) { programs.insert(identity(line), identity(line[0..end])) }
     }
     let w: Vec<f16> = []
     for _ in 0..262144 { w.push(0.0) }
     for o in events {
+        let columns = features(o.directory, o.previous, programs.get(o.previous) ?? 0u64)
         for id in [o.command,o.rejected] {
             if id == 0 { continue }
             let row = rows.get(id) ?? continue
             let delta = if id == o.command { o.reward } else { -1i32 }
-            for col in features(o.directory,o.previous) {
+            for col in columns {
                 let i = row*512+col
                 let v = w[i].to_f32()+delta.to_f32()
                 w[i] = (if v > 8.0 { 8.0 } else if v < -8.0 { -8.0 } else { v }).to_f16()
             }
         }
     }
-    Model { ids: move ids, weights: move w }
+    Model { ids: move ids, weights: move w, programs: move programs }
 }
 
 @derive(Copy)
