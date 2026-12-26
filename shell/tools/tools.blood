@@ -88,25 +88,15 @@ priv fn section(mut p: Prompt, text: str, style: str) {
 
 pub fn prompt(path: str, host: str, git: str, seconds: u64, status: u8, theme: str = "") -> Prompt {
     let p = Prompt {}
-    if !host.is_empty() { section(mut p, host, "\x1b[38;2;149;209;201m") }
-    if path != "~" {
-        if !p.text.is_empty() { p.text.push("  ") }
-        let slash = std.bytes.rfind(path, "/") ?? 0u64
-        let base = if slash > 0 { slash+1 } else { 0u64 }
-        if base > 0 { section(mut p, path[0..base], "\x1b[38;2;158;151;177m") }
-        section(mut p, path[base..path.len()], accent(theme))
-    }
-    if !git.is_empty() { section(mut p, if p.text.is_empty() { git } else { "  · $git" }, "\x1b[38;2;188;171;226m") }
-    if seconds >= 2 {
-        if !p.text.is_empty() { p.text.push("  ") }
-        section(mut p, "${seconds}s", "\x1b[38;2;234;198;150m")
-    }
-    if status != 0 {
-        if !p.text.is_empty() { p.text.push("  ") }
-        section(mut p, "[$status]", "\x1b[38;2;255;130;135m")
-    }
-    if !p.text.is_empty() { p.text.push(" ") }
-    p.text.push("🩸 ")
+    if !host.is_empty() { section(mut p, "$host  ", "\x1b[38;2;149;209;201m") }
+    let slash = std.bytes.rfind(path, "/") ?? 0u64
+    let base = if slash > 0 { slash+1 } else { 0u64 }
+    if base > 0 { section(mut p, path[0..base], "\x1b[38;2;158;151;177m") }
+    section(mut p, path[base..path.len()], accent(theme))
+    if !git.is_empty() { section(mut p, "  · $git", "\x1b[38;2;188;171;226m") }
+    if seconds >= 2 { section(mut p, "  ${seconds}s", "\x1b[38;2;234;198;150m") }
+    if status != 0 { section(mut p, "  [$status]", "\x1b[38;2;255;130;135m") }
+    p.text.push(" 🩸 ")
     move p
 }
 

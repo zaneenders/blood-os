@@ -65,7 +65,7 @@ test "multiline rows follow the caret and clear before returning to a single lin
     let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT })
     assert e.line.line_count() == 2
     let first = render_input(mut layout, mut e, [], 30, 3)
-    assert first.starts_with("\r🩸 echo") && first.contains("› ")
+    assert first.starts_with("\r~ 🩸 echo") && first.contains("› ")
     paste(mut e, [], "hello")
     let _ = edit(mut e, [], tui.KeyEvent { code: terminal.KEY_UP })
     assert render_input(mut layout, mut e, [], 30, 3).contains("› hello")

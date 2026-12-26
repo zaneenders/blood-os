@@ -4,8 +4,8 @@ test "compact prompt shows branch changes, errors, elapsed seconds and home boun
     assert home_path("/home/me/dev", "/home/me") == "~/dev"
     assert home_path("/home/me2", "/home/me") == "/home/me2"
     let git = git_label("# branch.head main\n1 M. file\n? new")
-    assert prompt("~", "", git, 3, 1).text == "main +2  3s  [1] 🩸 "
-    assert prompt("~", "", "", 0, 0).text == "🩸 "
+    assert prompt("~", "", git, 3, 1).text == "~  · main +2  3s  [1] 🩸 "
+    assert prompt("~", "", "", 0, 0).text == "~ 🩸 "
     assert git_label("# branch.oid abcdef1234\n# branch.head (detached)") == "abcdef1"
 }
 
