@@ -1,0 +1,199 @@
+namespace desktop
+
+priv fn in_settings(w: Workspace) -> bool {
+    w.launcher.open && w.launcher.settings && w.launcher.control == .None && w.launcher.query.is_empty()
+}
+
+priv fn section_name(i: u64) -> str {
+    ["Display", "Appearance", "Trackpad", "Connections", "General", "About"][i].clone()
+}
+
+priv fn section_for(action: LaunchAction) -> u64 {
+    match action {
+        .Preference(.Screen) | .Preference(.Keyboard) | .Preference(.Scale) => 0,
+        .Preference(.Accent) | .Preference(.Wallpaper) => 1,
+        .Preference(key) => if trackpad_setting(key) { 2 } else { 4 },
+        .Controls(_) => 3,
+        .Back => 6,
+        _ => 4,
+    }
+}
+
+priv fn open_section(mut w: Workspace, section: u64) {
+    let items = Vec.new<LaunchItem>()
+    if section == 5 {
+        items.push(LaunchItem { action: .Info, name: "Desktop", detail: "Blood OS" })
+        items.push(LaunchItem { action: .Info, name: "Resolution", detail: "${w.width} × ${w.height}" })
+        items.push(LaunchItem { action: .Info, name: "Session", detail: if w.native_desktop { "Native" } else { "Nested" } })
+        if w.rex { items.push(LaunchItem { action: .System(.Vitals), name: "Open Blood Vitals" }) }
+    } else {
+        // Keep brightness controls together ahead of the login-time scale choice.
+        let scale: Option<LaunchItem> = .None
+        for item in move launch_items(w, true, "") {
+            if section_for(item.action) != section { continue }
+            if item.action == .Preference(.Scale) { scale = .Some(move item); continue }
+            item.name = item.name.replace("Trackpad · ", "").replace("Appearance · ", "")
+            items.push(move item)
+        }
+        if (move scale) is .Some(item) { items.push(move item) }
+    }
+    w.launcher = Launcher { open: true, settings: true, section, items: move items }
+    w.redraw = true
+}
+
+priv fn settings_box(w: Workspace) -> Bounds {
+    let width = std.num.min(84u64, w.cols-2)*w.cell_width
+    let height = std.num.min(20u64, w.rows-2)*w.cell_height
+    box((w.width-width)/2, w.cell_height+(w.height-height)/2, width, height)
+}
+
+priv fn sidebar_width(w: Workspace) -> u64 {
+    if w.cols < 60 { 13*w.cell_width } else { 20*w.cell_width }
+}
+
+priv fn section_box(w: Workspace, i: u64) -> Bounds {
+    let b = settings_box(w)
+    let h = std.num.min(2*w.cell_height, (b.h-3*w.cell_height)/6)
+    box(b.x+w.cell_width/2, b.y+3*w.cell_height+i*h, sidebar_width(w)-w.cell_width, h)
+}
+
+priv fn settings_rows(w: Workspace) -> u64 { (settings_box(w).h/w.cell_height-5)/3 }
+
+priv fn setting_box(w: Workspace, i: u64) -> Bounds {
+    let b = settings_box(w)
+    let left = sidebar_width(w)+w.cell_width
+    box(b.x+left, b.y+(3+3*(i-w.launcher.first))*w.cell_height, b.w-left-w.cell_width, 3*w.cell_height)
+}
+
+priv fn settings_close(w: Workspace) -> Bounds {
+    let b = settings_box(w)
+    box(b.x+b.w-4*w.cell_width, b.y+w.cell_height/2, 3*w.cell_width, 2*w.cell_height)
+}
+
+priv fn system_hit(w: Workspace) -> Option<u64> {
+    if w.launcher.menu {
+        for i in 0..w.launcher.items.len() { if over_bounds(w, menu_row(w, i)) { return .Some(i) } }
+    } else {
+        for i in w.launcher.first..std.num.min(w.launcher.items.len(), w.launcher.first+settings_rows(w)) {
+            if over_bounds(w, setting_box(w, i)) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn slider_box(w: Workspace, i: u64) -> Bounds {
+    let r = setting_box(w, i)
+    box(r.x+2*w.cell_width, r.y+3*w.cell_height/2, r.w-4*w.cell_width, w.cell_height)
+}
+
+priv fn slider_range(w: Workspace, key: Preference) -> (u64, u64, u64, u64) {
+    let p = w.status.prefs
+    match key {
+        .Sensitivity => (5, 100, 5, p.sensitivity),
+        .Boost => (0, 100, 5, p.boost),
+        .Threshold => (100, 1500, 100, p.threshold),
+        .Pause => (10, 150, 10, p.pause_ms),
+        .Screen => (5, 100, 1, percent(w.status.lights.screen)),
+        .Keyboard => (0, 100, 1, percent(w.status.lights.keyboard)),
+        _ => (0, 100, 1, 0),
+    }
+}
+
+priv fn slide_to_pointer(mut w: Workspace) {
+    let i = w.launcher.selected
+    if !in_settings(w) || i >= w.launcher.items.len() { return }
+    let .Preference(key) = w.launcher.items[i].action else { return }
+    let track = slider_box(w, i)
+    let (low, high, step, current) = slider_range(w, key)
+    let x = std.num.clamp(w.px.to_u64(), track.x, track.x+track.w)-track.x
+    let value = low+((x*((high-low)/step)+track.w/2)/track.w)*step
+    if value == current { return }
+    if key == .Screen || key == .Keyboard {
+        if key == .Screen { request_level(mut w.status.lights.screen, value) }
+        else { request_level(mut w.status.lights.keyboard, value) }
+        refresh_light_rows(mut w)
+        return
+    }
+    match key {
+        .Sensitivity => w.status.prefs.sensitivity = value,
+        .Boost => w.status.prefs.boost = value,
+        .Threshold => w.status.prefs.threshold = value,
+        .Pause => w.status.prefs.pause_ms = value,
+        _ => return,
+    }
+    w.launcher.items[i].detail = trackpad_detail(key, w.status.prefs)
+    w.scroll_us = 0
+    w.scroll = 0.0
+    w.way.finger_delta = 0.0
+    w.status.save_prefs = true
+    w.redraw = true
+}
+
+priv fn settings_click(mut w: Workspace) -> bool {
+    if over_bounds(w, settings_close(w)) { close_launcher(mut w); return true }
+    for i in 0..6 {
+        if over_bounds(w, section_box(w, i)) { open_section(mut w, i); return true }
+    }
+    let i = system_hit(w) ?? return false
+    if w.launcher.items[i].action == .Info { return true }
+    if w.launcher.items[i].action is .Preference(key) && adjustable(key) {
+        if w.launcher.items[i].detail == "Unavailable" || w.py.to_u64() < setting_box(w, i).y+w.cell_height { return true }
+        w.launcher.selected = i
+        w.launcher.sliding = true
+        slide_to_pointer(mut w)
+        w.redraw = true
+        return true
+    }
+    false
+}
+
+priv fn draw_settings(mut c: Canvas, w: Workspace) needs { Display } {
+    let b = settings_box(w)
+    let cw = c.cw
+    let ch = c.ch
+    let side = sidebar_width(w)
+    let ink = accent(w)
+    for p in mut c.pixels { p = mix(p, 0xff090812, 112) }
+    pill(mut c, b, ch, 0xff1b1926, 0xff60576f, std.num.max(1u64, cw/8))
+    rect(mut c, b.x+side, b.y+ch, 1, b.h-2*ch, 0xff40394d)
+    interface_label(mut c, w, b.x+cw, b.y+ch, side/cw-2, if w.cols < 60 { "Settings" } else { "System Settings" }, SESSION_INK, true)
+    for i in 0..6 {
+        let r = section_box(w, i)
+        let active = i == w.launcher.section
+        if active { rounded(mut c, r, ch/3, mix(0xff221e30, ink, 52), mix(0xff221e30, ink, 36)) }
+        interface_label(mut c, w, r.x+cw/2, r.y+(r.h-ch)/2, r.w/cw-1, section_name(i), if active { ink } else { SESSION_MUTED }, active)
+    }
+    let left = b.x+side+2*cw
+    let cols = (b.w-side)/cw-4
+    interface_label(mut c, w, left, b.y+ch, cols-4, section_name(w.launcher.section), SESSION_INK, true)
+    let close = settings_close(w)
+    label(mut c, close.x+cw, b.y+ch, "×", if over_bounds(w, close) { ink } else { SESSION_MUTED }, 1)
+    let panel = w.launcher
+    let rows = settings_rows(w)
+    for i in panel.first..std.num.min(panel.first+rows, panel.items.len()) {
+        let item = panel.items[i]
+        let r = setting_box(w, i)
+        let active = i == panel.selected && item.action != .Info
+        let bg = if active { mix(0xff272334, ink, 26) } else { 0xff252231 }
+        rounded(mut c, box(r.x,r.y,r.w,r.h-ch/6), ch/3, bg, bg)
+        let detail = if item.detail.is_empty() { "›" } else { item.detail.clone() }
+        let n = std.num.min(cols-3, std.text.char_count(detail)+1)
+        let y = r.y+ch/3
+        if item.action is .Preference(key) && adjustable(key) && item.detail != "Unavailable" {
+            let (low, high, _, current) = slider_range(w, key)
+            let track = slider_box(w, i)
+            let end = track.x+track.w*(std.num.clamp(current, low, high)-low)/(high-low)
+            let mid = track.y+ch/2
+            let h = std.num.max(2u64, ch/5)
+            rect(mut c, track.x, mid-h/2, track.w, h, 0xff524c62)
+            rect(mut c, track.x, mid-h/2, end-track.x, h, ink)
+            rounded(mut c, box(end-ch/3,mid-ch/3,2*(ch/3),2*(ch/3)), ch/3, SESSION_INK, 0xffded9e8)
+        } else { y = r.y+ch*9/10 }
+        interface_label(mut c, w, left, y, cols-n-1, item.name, SESSION_INK, active)
+        interface_label(mut c, w, r.x+r.w-(n+1)*cw, y, n, detail, if active { ink } else { SESSION_MUTED }, false)
+    }
+    let hint = if panel.items.len() > rows { "↑↓ More   Tab Next" }
+        else if panel.items[panel.selected].action == .Preference(.Scale) { "Applies at next login" }
+        else if cols >= 44 { "Tab  Sections    Type to search    Esc  Close" } else { "Tab Next · Esc Close" }
+    interface_label(mut c, w, left, b.y+b.h-3*ch/2, cols, hint, SESSION_MUTED, false)
+}

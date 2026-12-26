@@ -202,7 +202,7 @@ priv fn index_done(mut job: IndexJob, now: u64) -> Option<bool> {
 }
 
 priv fn search_open(w: Workspace) -> bool {
-    w.launcher.open && !w.launcher.settings && !w.launcher.zones && w.launcher.control == .None
+    w.launcher.open && !w.launcher.menu && !w.launcher.settings && !w.launcher.zones && w.launcher.control == .None
 }
 
 priv fn apply_index(mut w: Workspace, raw: str, now: u64) {

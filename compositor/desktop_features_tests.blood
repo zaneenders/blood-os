@@ -72,12 +72,51 @@ test "launcher finds visible files, windows, sessions and apps and dispatches th
     }
 }
 
+test "trackpad controls adjust live for Rex, Ladybird and continuous Wayland scrolling" {
+    let w = sample()
+    launch_search(mut w, "trackpad", true)
+    assert w.launcher.items.len() == 4
+    launch_key(mut w, terminal.KEY_LEFT, 0, terminal.KEY_PRESS, .None)
+    assert w.status.prefs.sensitivity == 20 && w.status.save_prefs
+    launch_key(mut w, terminal.KEY_RIGHT, 0, terminal.KEY_PRESS, .None)
+    launch_selected(mut w)
+    assert w.status.prefs.sensitivity == 30
+    close_launcher(mut w)
+    w.home = false
+    w.px = (w.frame.x+w.frame.w/2).to_f64()
+    w.py = (w.frame.y+w.frame.h/2).to_f64()
+    pointer_report(mut w, .Scroll { value: 20.0, finger: true, us: 0 }, 0)
+    assert w.scroll == 0.5
+    show_way(mut w, true)
+    w.way.browser = true
+    pointer_report(mut w, .Scroll { value: 20.0, finger: true, us: 0 }, 0)
+    assert w.way.finger_delta == 6.0
+    pointer_report(mut w, .Scroll { value: 20.0, finger: true, us: 0 }, 0)
+    assert w.way.events[0] is .Scroll { source: 0, steps: 120, .. }
+    w.way.browser = false
+    pointer_report(mut w, .Scroll { value: 20.0, finger: true, us: 0 }, 0)
+    assert w.way.events[1] is .Scroll { source: 1, value: 1536, .. }
+    pointer_report(mut w, .Scroll { value: 20.0, finger: false, us: 0 }, 0)
+    assert w.way.events[2] is .Scroll { source: 2, value: 5120, .. }
+}
+
+test "trackpad boost follows the selected speed and timeout" {
+    let w = sample()
+    w.status.prefs.boost = 50
+    w.status.prefs.threshold = 1000
+    w.status.prefs.pause_ms = 20
+    assert trackpad_delta(mut w, 10.0, 10000) == 2.5
+    assert trackpad_delta(mut w, 10.0, 20000) == 5.0
+    assert trackpad_delta(mut w, 30.0, 50000) == 7.5
+}
+
 test "desktop preferences cycle in place and survive a reload" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.test.TempDir.new_in("/tmp", "desktop-settings")?
         defer std.test.TempDir.close_quiet(move tmp)
         let w = sample()
-        for query in ["accent", "wallpaper", "display scale", "launcher shortcut", "default browser", "open files"] {
+        for query in ["accent", "wallpaper", "display scale", "launcher shortcut", "default browser", "open files",
+            "sensitivity", "swipe boost", "half boost", "gesture timeout"] {
             launch_search(mut w, query, true)
             assert w.launcher.items.len() == 1
             launch_selected(mut w)
@@ -85,6 +124,7 @@ test "desktop preferences cycle in place and survive a reload" {
         }
         let p = w.status.prefs
         assert p.accent == 1 && p.wallpaper == 1 && p.scale == 125 && p.alt_space && p.chromium && p.files
+        assert p.sensitivity == 30 && p.boost == 35 && p.threshold == 600 && p.pause_ms == 60
         assert save_preferences(tmp.path(), p) && read_preferences(tmp.path()) == p
         assert desktop_shortcut(w, ' ', terminal.MOD_ALT)
     }

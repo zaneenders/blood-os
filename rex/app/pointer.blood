@@ -122,7 +122,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
             let steps = scroll_steps(mut w.pointer.wheel, value, 120.0)
             console_scroll(mut w, steps, mods)
         },
-        .Scroll { value, finger } => {
+        .Scroll { value, finger, .. } => {
             let delta = if finger && w.pointer.natural { -value } else { value }
             let steps = scroll_steps(mut w.pointer.finger, delta, 12.0)
             console_scroll(mut w, steps, mods)

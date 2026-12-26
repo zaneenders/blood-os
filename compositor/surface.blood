@@ -48,6 +48,7 @@ priv struct Workspace {
     priv drag: Option<(u64, u64)> = .None,
     priv held: Option<vt.MouseButton> = .None,
     priv scroll: f64 = 0.0,
+    priv scroll_us: u64 = 0,
     priv pointer_dirty: bool = true,
 }
 
@@ -142,6 +143,7 @@ priv fn desktop_paste(mut w: Workspace, text: str) {
         return
     }
     if w.launcher.open {
+        if w.launcher.confirm_system.is_some() { return }
         if w.launcher.control != .None {
             if w.launcher.secured && text.len() <= 128 && !text.contains("\n") && !text.contains("\r") {
                 let value = blood_rex.append_query(w.launcher.password, text)
@@ -237,7 +239,10 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
         } else if (mods & terminal.MOD_SHIFT) != 0 {
             close_launcher(mut w)
             if w.way.shown { show_way(mut w, false) } else { switch_view(mut w) }
-        } else { toggle_launcher(mut w) }
+        } else {
+            if w.launcher.menu || in_settings(w) { close_launcher(mut w) }
+            toggle_launcher(mut w)
+        }
         return
     }
     if (w.launcher.open || (w.picker.open && !w.way.shown)) && way_edit(code, mods) && (code == 'v' || code == 'V') {
@@ -345,6 +350,7 @@ priv fn mouse(mut w: Workspace, button: vt.MouseButton, action: vt.MouseAction, 
 
 priv fn reset_pointer(mut w: Workspace, released: bool = false) {
     w.way.finger_delta = 0.0
+    w.scroll_us = 0
     if w.way.shown { w.way.events.push(.Leave); w.way.held = false }
     if w.held is .Some(button) {
         if !released || !over_bounds(w, client_bounds(w)) { w.client.cancel_sidebar_drag() }
@@ -413,6 +419,21 @@ priv fn wheel(mut w: Workspace, delta: f64, mods: u8) {
     }
 }
 
+// Scale finger motion before converting it to pixels or terminal/wheel steps.
+// At the configured speed (libinput units/s), half the extra boost applies.
+priv fn trackpad_delta(mut w: Workspace, delta: f64, us: u64) -> f64 {
+    let last = w.scroll_us
+    let p = w.status.prefs
+    w.scroll_us = if delta == 0.0 || !std.f64.is_finite(delta) || w.capture == .Toolbar { 0u64 } else { us }
+    let gain = p.sensitivity.to_f64() / 100.0
+    if us > last && last != 0 && us - last <= p.pause_ms * 1000 {
+        let speed = std.num.clamp(std.f64.abs(delta), 0.0, 3840.0) * 1000000.0 / (us - last).to_f64()
+        let half = p.threshold.to_f64()
+        gain += (p.boost.to_f64() / 100.0) * speed * speed / (half * half + speed * speed)
+    }
+    delta * gain
+}
+
 priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8) {
     if w.next_space != 0 { return }
     let f = w.frame
@@ -420,10 +441,11 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
     match event {
         .Reset => reset_pointer(mut w),
         .Wheel(value) => wheel(mut w, value / 120.0, mods),
-        .Scroll { value, finger } => {
-            if !w.way.shown || w.launcher.open || w.min_menu.is_some() { wheel(mut w, value / 12.0, mods) }
-            else if finger && w.way.browser { browser_scroll(mut w, value) }
-            else { way_scroll(mut w, if finger { 1 } else { 2 }, value) }
+        .Scroll { value, finger, us } => {
+            let delta = if finger { trackpad_delta(mut w, value, us) } else { value }
+            if !w.way.shown || w.launcher.open || w.min_menu.is_some() { wheel(mut w, delta / 12.0, mods) }
+            else if finger && w.way.browser { browser_scroll(mut w, delta) }
+            else { way_scroll(mut w, if finger { 1 } else { 2 }, delta, us) }
         },
         .Motion { x, y, absolute } => {
             if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
@@ -448,6 +470,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
                 }
                 return
             }
+            if w.launcher.sliding { slide_to_pointer(mut w); return }
             if hover_tray != tray_hit(w) { w.redraw = true }
             if w.launcher.open {
                 if launch_hit(w) is .Some(index) && index != w.launcher.selected {
@@ -484,7 +507,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
         .Button { code, down } => {
             if code == 0x110 {
                 let owned = std.mem.replace(mut w.desktop_press, false)
-                if !down && owned { return }
+                if !down { w.launcher.sliding = false; if owned { return } }
             }
             if min_menu_button(mut w, code, down) { return }
             if down && code == 0x110 && w.switcher.until != 0 {
@@ -510,6 +533,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
             if w.launcher.open {
                 if down && code == 0x110 {
                     w.desktop_press = true
+                    if in_settings(w) && settings_click(mut w) { return }
                     if launch_hit(w) is .Some(i) { w.launcher.selected = i; launch_selected(mut w) }
                     else if !over_bounds(w, launch_bounds(w)) { close_launcher(mut w) }
                 }
@@ -522,7 +546,7 @@ priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8)
             if down && code == 0x110 && !w.way.dedicated && w.capture != .Toolbar &&
                 w.py.to_u64() < bar && w.px.to_u64() < 5*w.cell_width {
                 w.desktop_press = true
-                toggle_launcher(mut w)
+                open_system_menu(mut w)
                 return
             }
             if down && code == 0x110 && !w.way.dedicated && w.capture != .Toolbar &&

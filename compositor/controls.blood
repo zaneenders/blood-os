@@ -160,7 +160,7 @@ priv fn control_cancel(mut w: Workspace) {
     let settings = w.launcher.settings
     if kind == .Bluetooth && !w.status.radios.code.is_empty() { w.status.radios.answer = .Some(false) }
     if w.launcher.confirm != .Idle { show_controls(mut w, kind, settings) }
-    else if w.launcher.settings { launch_search(mut w, "", true) }
+    else if w.launcher.settings { open_section(mut w, 3) }
     else { close_launcher(mut w) }
 }
 

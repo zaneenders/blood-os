@@ -137,7 +137,7 @@ priv fn nested_loop(mut w: Workspace, mut transport: blood_rex.Transport, mut ho
         }
         way_turn(mut wl, mut w, host.now())
         refresh_catalog(mut w, mut transport, wl, spaces, mut indexes, host.now())
-        preference_turn(mut w, mut wall)
+        preference_turn(mut w, mut wall, host.now())
         let title = minimized_rex_title(w)
         publish_space(mut w, wl, w.space, transport.active() || w.way.front != 0, title)
         clipboard_turn(mut clips, mut w, mut wl, host.now())

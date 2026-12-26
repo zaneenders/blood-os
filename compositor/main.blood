@@ -2,6 +2,9 @@ namespace desktop
 
 priv const HELP: str = """
 blood-os                          Open the desktop
+blood-os settings brightness      Read or adjust screen and keyboard backlights
+blood-os settings trackpad        Read scroll settings as JSON. Add --help for changes.
+blood-os __agent_prompt           Print guidance for local desktop agents
 blood-os -s LABEL                 Attach to a Rex session
 blood-os --standalone             Use Blood Rex's local shells
 blood-os --nested [--standalone]  Run inside a Kitty graphics terminal (F12 exits)
@@ -12,6 +15,8 @@ blood-os --preview-session-menu FILE.png Show the session header menu
 blood-os --preview-tab-menu FILE.png Show the sidebar tab menu
 blood-os --preview-palette FILE.png  Show the Rex command palette over a split
 blood-os --preview-launcher FILE.png Show the desktop launcher over Rex
+blood-os --preview-system-menu FILE.png Show the Blood menu
+blood-os --preview-settings FILE.png Show System Settings
 blood-os --desktop-preview FILE.png Render the configured desktop background
 blood-os --gpu-preview FILE.png   Render the desktop on the GPU without a VT
 blood-os --wayland-info           Query the current display from a new local shell
@@ -93,6 +98,10 @@ priv fn live(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, 
     defer close_indexes(move indexes)
     let radios = Vec.new_linear<RadioJob>()
     defer close_radios(move radios)
+    let power = Vec.new_linear<std.sys.IoChild>()
+    defer { for child in move power { std.sys.IoChild.abort(move child) } }
+    let lights = Vec.new_linear<std.sys.IoChild>()
+    defer { for child in move lights { std.sys.IoChild.abort(move child) } }
     let movie: Option<Movie> = .None
     defer finish_recording(move movie)
     while !w.done && host.is_tty() {
@@ -114,7 +123,9 @@ priv fn live(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, 
         let painted = host.now()
         refresh_catalog(mut w, mut transport, wl, spaces, mut indexes, painted)
         let indexed = host.now()
-        preference_turn(mut w, mut wall)
+        preference_turn(mut w, mut wall, indexed)
+        power_turn(mut w, mut power)
+        light_turn(mut w, mut lights, indexed)
         let title = minimized_rex_title(w)
         publish_space(mut w, wl, w.space, transport.active() || w.way.front != 0, title)
         clipboard_turn(mut clips, mut w, mut wl, rendered)
@@ -294,6 +305,17 @@ priv fn run() -> u8
     fails { std.sys.IoError, image.Error }
 {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "__agent_prompt" {
+        std.sys.Stdio.write_out(AGENT_PROMPT)?
+        std.sys.Stdio.write_out(BRIGHTNESS_HELP)?
+        std.sys.Stdio.write_out(TRACKPAD_HELP)?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "settings" {
+        if args.len() >= 2 && args[1] == "brightness" { return brightness_cli(args)? }
+        if args.len() == 2 && args[1] == "--help" { std.sys.Stdio.write_out(BRIGHTNESS_HELP)? }
+        return settings_cli(args)?
+    }
     if args.len() == 2 && args[0] == "--launcher-index" { return write_index(args[1])? }
     if args.len() == 1 && (args[0] == "--copy" || args[0] == "--paste") { return clipboard_cli(args[0] == "--copy")? }
     if args.len() == 1 && args[0] == "--logs" { return show_logs()? }
@@ -314,7 +336,7 @@ priv fn run() -> u8
     if args.len() == 2 && (args[0] == "--preview" || args[0] == "--preview-panes" ||
         args[0] == "--preview-activity" || args[0] == "--preview-session-menu" || args[0] == "--preview-tab-menu" ||
         args[0] == "--preview-palette" || args[0] == "--preview-launcher" || args[0] == "--desktop-preview" ||
-        args[0] == "--gpu-preview" || args[0] == "--wayland-preview") {
+        args[0] == "--preview-settings" || args[0] == "--preview-system-menu" || args[0] == "--gpu-preview" || args[0] == "--wayland-preview") {
         if std.sys.Fs.exists(args[1])? { std.sys.Stdio.eprintln("Choose a new preview filename."); return 2 }
         let grid: [u32; 4] = [0u32; 4]
         if Display.open(mut grid, 1) != 1 { fail std.sys.io(.Invalid, "monospace font") }
@@ -331,14 +353,20 @@ priv fn run() -> u8
             defer flush_diagnostics(mut w.diagnostics)
             return way_preview(mut w, args[1])?
         }
-        if args[0] == "--gpu-preview" || args[0] == "--desktop-preview" {
+        if args[0] == "--preview-settings" || args[0] == "--preview-system-menu" || args[0] == "--gpu-preview" || args[0] == "--desktop-preview" {
             w.home = true
             w.way.enabled = true
             let wall = canvas(w)
             let frame = canvas(w)
-            if args[0] == "--desktop-preview" { software_wallpaper(mut wall); preference_turn(mut w, mut wall) }
+            if args[0] != "--gpu-preview" { software_wallpaper(mut wall); preference_turn(mut w, mut wall) }
             else if !gpu_wallpaper(mut wall, true) { return 1 }
             compose(mut frame, wall, w)
+            if args[0] == "--preview-settings" || args[0] == "--preview-system-menu" {
+                w.status.lights = read_lights()
+                open_system_menu(mut w)
+                if args[0] == "--preview-settings" { open_section(mut w, 0) }
+                draw_launcher(mut frame, w)
+            }
             save(frame, args[1])?
             return 0
         }

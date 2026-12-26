@@ -1,0 +1,30 @@
+namespace desktop
+
+test "trackpad CLI validates before saving and refreshes open settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new_in("/tmp", "trackpad-cli")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let query: Vec<str> = ["settings", "trackpad"]
+        assert update_trackpad(dir, query)? == .Some(Preferences {})
+        assert !std.sys.Fs.exists("$dir/desktop.conf")?
+        let initial = "accent=2\nscroll_boost=40\ncustom=keep\n"
+        std.sys.write_text("$dir/desktop.conf", initial)?
+        let bad: Vec<str> = ["settings", "trackpad", "--sensitivity", "20", "--boost", "101"]
+        assert update_trackpad(dir, bad)? == .None
+        assert std.sys.Fs.read_text("$dir/desktop.conf")? == initial
+        let w = sample()
+        launch_search(mut w, "trackpad", true)
+        launch_move(mut w, true)
+        let change: Vec<str> = ["settings", "trackpad", "--sensitivity", "20", "--threshold", "300", "--timeout-ms", "70"]
+        let saved = update_trackpad(dir, change)? ?? fail std.sys.io(.Invalid, "settings")
+        assert saved.sensitivity == 20 && saved.boost == 40 && saved.threshold == 300 && saved.pause_ms == 70
+        assert saved.accent == 2 && std.sys.Fs.read_text("$dir/desktop.conf")?.contains("custom=keep")
+        assert update_trackpad(dir, query)? == .Some(saved)
+        reload_trackpad(mut w, dir)
+        assert w.status.prefs.sensitivity == 20 && w.status.prefs.boost == 40 && w.status.prefs.accent == 0
+        assert !w.status.save_prefs && w.launcher.selected == 1
+        assert w.launcher.items[0].detail == "20%" && w.launcher.items[1].detail == "+40%"
+        assert w.launcher.items[2].detail == "300 units/s" && w.launcher.items[3].detail == "70 ms"
+    }
+}

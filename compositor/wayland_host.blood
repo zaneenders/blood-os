@@ -360,7 +360,7 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
             .Key { evdev, mods } => h.servers[0].press(evdev, mods),
             .Physical { evdev, down, mods, locked } => h.servers[0].key_state(evdev, down, mods, locked),
             .ReleaseKeys => h.servers[0].release_keys(),
-            .Scroll { x, y, source, value, steps } => h.servers[0].scroll(x, y, source, value, steps),
+            .Scroll { x, y, source, value, steps, us } => h.servers[0].scroll(x, y, source, value, steps, us),
             .Mouse { x, y, button, down } => h.servers[0].mouse(x, y, button, down),
             .Window { target, action } => {
                 h.servers[0].window_action(target, action)
@@ -378,6 +378,7 @@ priv fn way_turn(mut h: WayHost, mut w: Workspace, now: u64)
     w.way.front = h.servers[0].external_window()
     if front != w.way.generation {
         w.way.finger_delta = 0.0
+        w.scroll_us = 0
         w.way.generation = front
         let external = front != 0 && !h.servers[0].local_active()
         if external { w.way.refresh = true; w.way.opening = false }

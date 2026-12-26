@@ -8,7 +8,7 @@ priv fn desktop_shortcut(w: Workspace, code: u32, mods: u8) -> bool {
 
 @derive(Copy, Eq)
 priv enum LaunchAction {
-    Preference(Preference), App(u64), File, Session, Focus(u64, u64, bool), Browser, Chromium, Rex, Settings, TimeZone, SelectZone, Mark, Capture, Size, Tabs, Sidebar, New,
+    System(SystemAction), Preference(Preference), App(u64), File, Session, Focus(u64, u64, bool), Browser, Chromium, Rex, Settings, TimeZone, SelectZone, Mark, Capture, Size, Tabs, Sidebar, New,
     Tool(blood_rex.TitleTool), Desktop, Back, Controls(Control), Radio(RadioOp), Cancel, Confirm, Info,
 }
 
@@ -17,6 +17,8 @@ priv struct LaunchItem {
 }
 
 priv struct Launcher {
+    priv menu: bool = false, priv confirm_system: Option<SystemAction> = .None,
+    priv section: u64 = 0, priv sliding: bool = false,
     priv zones: bool = false,
     priv control: Control = .None, priv confirm: RadioOp = .Idle, priv target: str = "",
     priv subject: str = "", priv secured: bool = false, priv password: str = "",
@@ -34,7 +36,7 @@ priv fn launch_items(w: Workspace, settings: bool, query: str) -> Vec<LaunchItem
         all.push(LaunchItem { action: .Chromium, name: "Chromium", detail: move detail, terms: "chrome internet browser web" })
         if w.status.prefs.chromium { all.swap(0, 1) }
         all.push(LaunchItem { action: .Rex, name: "Rex", detail: "Terminal", terms: "shell sessions" })
-        all.push(LaunchItem { action: .Settings, name: "Settings", detail: "Desktop", terms: "preferences" })
+        all.push(LaunchItem { action: .Settings, name: "System Settings", detail: "Desktop", terms: "preferences" })
         for item in w.status.catalog.windows {
             all.push(LaunchItem { action: item.action, name: item.name.clone(), detail: item.detail.clone(), terms: item.terms.clone() })
         }
@@ -60,7 +62,7 @@ priv fn launch_items(w: Workspace, settings: bool, query: str) -> Vec<LaunchItem
         all.push(LaunchItem { action: .Desktop, name: "Show desktop", detail: "⌘Shift Space" })
     }
     if settings || !query.is_empty() {
-        if settings { preference_items(mut all, w.status.prefs) }
+        if settings { preference_items(mut all, w.status.prefs, w.status.lights) }
         let current = if w.status.zone_name.is_empty() { "System" } else { w.status.zone_name.clone() }
         all.push(LaunchItem { action: .TimeZone, name: "Time zone", detail: ui_zone_label(current), terms: "clock timezone date" })
         all.push(LaunchItem { action: .Controls(.Wifi), name: "Wi-Fi", terms: "wifi wireless network internet" })
@@ -76,7 +78,7 @@ priv fn launch_items(w: Workspace, settings: bool, query: str) -> Vec<LaunchItem
             all.push(LaunchItem { action: .Sidebar, name: if w.client.sidebar_open() { "Hide Rex sidebar" } else { "Show Rex sidebar" }, detail: "⌘/" })
         }
     }
-    if !settings && !query.is_empty() { preference_items(mut all, w.status.prefs) }
+    if !settings && !query.is_empty() { preference_items(mut all, w.status.prefs, w.status.lights) }
     all.push(LaunchItem { action: .Capture, name: if w.capture == .Recording { "Stop recording" } else { "Screen capture" }, detail: "⌘Shift 5", terms: "screenshot record" })
     if settings { all.push(LaunchItem { action: .Back, name: "Back to launcher", detail: "Esc" }) }
     let needle = std.text.lower(query.trim())
@@ -133,8 +135,10 @@ priv fn zone_search(mut w: Workspace, query: str) {
 }
 
 priv fn launch_search(mut w: Workspace, query: str, settings: bool) {
+    if settings && query.is_empty() { let section = w.launcher.section; open_section(mut w, section); return }
     let items = launch_items(w, settings, query)
-    w.launcher = Launcher { open: true, settings, query: query.clone(), items: move items }
+    let section = w.launcher.section
+    w.launcher = Launcher { open: true, settings, section, query: query.clone(), items: move items }
     w.redraw = true
 }
 
@@ -176,6 +180,8 @@ priv fn launch_selected(mut w: Workspace) {
     if w.launcher.selected >= w.launcher.items.len() { return }
     if w.launcher.control != .None { control_select(mut w); return }
     let action = w.launcher.items[w.launcher.selected].action
+    if action == .Info { return }
+    if action is .System(op) { select_system(mut w, op); return }
     if action is .Preference(key) { change_preference(mut w, key); return }
     if action is .Controls(kind) { let settings = w.launcher.settings; show_controls(mut w, kind, settings); return }
     if action == .Settings || action == .Back { launch_search(mut w, "", action == .Settings); return }
@@ -238,13 +244,15 @@ priv fn launch_selected(mut w: Workspace) {
         .Sidebar => { launch_rex(mut w); w.client.key('/', terminal.MOD_SUPER, terminal.KEY_PRESS, .None) },
         .Rex => launch_rex(mut w),
         .Tool(tool) => { launch_rex(mut w); w.client.title_command(tool) },
-        .Preference(_) | .Settings | .Back | .TimeZone | .SelectZone | .Controls(_) | .Radio(_) | .Cancel | .Confirm | .Info => (),
+        .System(_) | .Preference(_) | .Settings | .Back | .TimeZone | .SelectZone | .Controls(_) | .Radio(_) | .Cancel | .Confirm | .Info => (),
     }
 }
 
 priv fn launch_rows(w: Workspace) -> u64 { std.num.clamp((w.rows-9)/2, 1u64, 8u64) }
 
 priv fn launch_bounds(w: Workspace) -> Bounds {
+    if w.launcher.menu { return menu_box(w) }
+    if in_settings(w) { return settings_box(w) }
     if w.launcher.control != .None { return control_bounds(w) }
     let width = std.num.min(60u64, w.cols-4)*w.cell_width
     let height = (6+2*launch_rows(w))*w.cell_height
@@ -254,6 +262,7 @@ priv fn launch_bounds(w: Workspace) -> Bounds {
 priv fn launch_hit(w: Workspace) -> Option<u64> {
     let b = launch_bounds(w)
     if !over_bounds(w, b) { return .None }
+    if w.launcher.menu || in_settings(w) { return system_hit(w) }
     let row = (w.py.to_u64()-b.y)/w.cell_height
     let start = control_start(w)
     if row < start || row >= start+2*launch_rows(w) { return .None }
@@ -262,7 +271,8 @@ priv fn launch_hit(w: Workspace) -> Option<u64> {
 }
 
 priv fn launch_move(mut w: Workspace, down: bool) {
-    let rows = launch_rows(w)
+    if w.launcher.sliding { return }
+    let rows = if w.launcher.menu { w.launcher.items.len() } else if in_settings(w) { settings_rows(w) } else { launch_rows(w) }
     if down && w.launcher.selected+1 < w.launcher.items.len() { w.launcher.selected += 1 }
     if !down && w.launcher.selected > 0 { w.launcher.selected -= 1 }
     if w.launcher.selected < w.launcher.first { w.launcher.first = w.launcher.selected }
@@ -273,18 +283,33 @@ priv fn launch_move(mut w: Workspace, down: bool) {
 priv fn launch_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
     if kind == terminal.KEY_RELEASE { return }
     if w.launcher.control != .None { control_key(mut w, code, mods, kind, shifted); return }
+    if w.launcher.sliding && code != terminal.KEY_ESCAPE { return }
+    if w.launcher.menu && code == terminal.KEY_ESCAPE { close_launcher(mut w); return }
+    if w.launcher.menu && w.launcher.confirm_system.is_some() && code != terminal.KEY_ENTER && code != terminal.KEY_UP && code != terminal.KEY_DOWN { return }
+    if in_settings(w) && code == terminal.KEY_TAB && kind == terminal.KEY_PRESS {
+        let next = (w.launcher.section + if mods == terminal.MOD_SHIFT { 5 } else { 1 })%6
+        open_section(mut w, next)
+        return
+    }
     let settings = w.launcher.settings
     if code == terminal.KEY_ESCAPE && kind == terminal.KEY_PRESS {
         if w.launcher.zones { launch_search(mut w, "", true) }
-        else if settings { launch_search(mut w, "", false) } else { close_launcher(mut w) }
+        else if settings && !w.launcher.query.is_empty() { launch_search(mut w, "", true) } else { close_launcher(mut w) }
     } else if code == terminal.KEY_ENTER && mods == 0 && kind == terminal.KEY_PRESS { launch_selected(mut w) }
     else if code == terminal.KEY_UP || code == terminal.KEY_DOWN { launch_move(mut w, code == terminal.KEY_DOWN) }
+    else if mods == 0 && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) && w.launcher.selected < w.launcher.items.len() {
+        if w.launcher.items[w.launcher.selected].action is .Preference(key) && adjustable(key) {
+            change_preference(mut w, key, code)
+        }
+    }
     else if blood_rex.edit_query(w.launcher.query, code, mods, shifted) is .Some(query) {
         if w.launcher.zones { zone_search(mut w, query) } else { launch_search(mut w, query, settings) }
     }
 }
 
 priv fn draw_launcher(mut c: Canvas, w: Workspace) needs { Display } {
+    if w.launcher.menu { draw_system_menu(mut c, w); return }
+    if in_settings(w) { draw_settings(mut c, w); return }
     if w.launcher.control != .None { draw_controls(mut c, w); return }
     for p in mut c.pixels { p = mix(p, 0xff090812, 132) }
     let b = launch_bounds(w)
@@ -321,6 +346,7 @@ priv fn draw_launcher(mut c: Canvas, w: Workspace) needs { Display } {
     let count = panel.items.len()
     let footer = b.y+b.h-3*ch/2
     let help = if panel.selected < count && panel.items[panel.selected].action == .Preference(.Scale) { "Enter Cycle · Next login" }
+        else if panel.selected < count && panel.items[panel.selected].action is .Preference(key) && adjustable(key) { "← → Adjust   Enter Cycle   Esc Back" }
         else if panel.selected < count && panel.items[panel.selected].action is .Preference(_) { "Enter Cycle   Esc Back" }
         else { "↑↓ Select   Enter Open   Esc" }
     label(mut c, left, footer, help, SESSION_MUTED, 0)

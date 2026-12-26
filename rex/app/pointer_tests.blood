@@ -176,7 +176,7 @@ test "disabled pointer ignores all native reports and terminal-emulator mice kee
     w.mouse = false
     pointer_motion(mut w, 3.0, 1.0, false, 0)
     pointer_button(mut w, 0x110, true, 0)
-    pointer_report(mut w, .Scroll { value: -24.0, finger: true }, 0)
+    pointer_report(mut w, .Scroll { value: -24.0, finger: true, us: 0 }, 0)
     assert !w.pointer.visible && !w.pointer.placed && w.views[0].term.viewport_offset() == 0
     w.mouse = true
     let k = Keyboard {}

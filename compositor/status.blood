@@ -10,6 +10,9 @@ priv struct Battery {
 }
 
 priv struct DesktopStatus {
+    priv power_request: Option<SystemAction> = .None,
+    priv lights: Lights = Lights {},
+    priv next_preferences: u64 = 0,
     priv minimized: MinimizedApps = MinimizedApps {},
     priv prefs: Preferences = Preferences {}, priv save_prefs: bool = false, priv wallpaper: u64 = 0,
     priv focus_after_switch: Option<(u64, bool)> = .None,

@@ -4,7 +4,7 @@ priv enum WayEvent {
     Paste(str),
     Key { evdev: u32, mods: u32 },
     Physical { evdev: u32, down: bool, mods: u32, locked: u32 },
-    Scroll { x: i64, y: i64, source: u32, value: i64, steps: i64 },
+    Scroll { x: i64, y: i64, source: u32, value: i64, steps: i64, us: u64 },
     ReleaseKeys,
     Mouse { x: i64, y: i64, button: u32, down: bool },
     CloseMinimized { target: u64, quit: bool },
@@ -147,13 +147,13 @@ priv fn browser_scroll(mut w: Workspace, delta: f64) {
     way_scroll(mut w, 0, steps.to_f64() * 120.0)
 }
 
-priv fn way_scroll(mut w: Workspace, source: u32, delta: f64) {
+priv fn way_scroll(mut w: Workspace, source: u32, delta: f64, us: u64 = 0) {
     if !std.f64.is_finite(delta) || w.capture == .Toolbar { return }
     let amount = std.num.clamp(delta, -3840.0, 3840.0)
     let steps = if source == 0 { amount.to_i64() } else { 0i64 }
     let value = (amount * (if source == 0 { 32.0 } else { 256.0 })).to_i64()
     if value == 0 && delta != 0.0 { return }
-    w.way.events.push(.Scroll { x: w.px.to_i64(), y: w.py.to_i64() - (2*w.cell_height).to_i64(), source, value, steps })
+    w.way.events.push(.Scroll { x: w.px.to_i64(), y: w.py.to_i64() - (2*w.cell_height).to_i64(), source, value, steps, us })
 }
 
 // The shared console decoder tracks modifiers, LEDs and extended sequences.

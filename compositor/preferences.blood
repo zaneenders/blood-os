@@ -1,12 +1,24 @@
 namespace desktop
 
 @derive(Copy, Eq)
-priv enum Preference { Accent, Wallpaper, Scale, Shortcut, Browser, Files }
+priv enum Preference { Accent, Wallpaper, Scale, Shortcut, Browser, Files, Sensitivity, Boost, Threshold, Pause, Screen, Keyboard }
 
 @derive(Copy, Eq)
 priv struct Preferences {
     priv accent: u64 = 0, priv wallpaper: u64 = 0, priv scale: u64 = 100,
     priv alt_space: bool = false, priv chromium: bool = false, priv files: bool = false,
+    priv sensitivity: u64 = 25, priv boost: u64 = 30,
+    priv threshold: u64 = 500, priv pause_ms: u64 = 50,
+}
+
+priv fn trackpad_setting(key: Preference) -> bool {
+    key == .Sensitivity || key == .Boost || key == .Threshold || key == .Pause
+}
+
+priv fn read_level(line: str, prefix: str, current: u64, low: u64, high: u64) -> u64 {
+    if !line.starts_with(prefix) { return current }
+    let n = std.num.parse_u64(line[prefix.len()..line.len()]) ?? return current
+    if n >= low && n <= high { n } else { current }
 }
 
 priv fn accent(w: Workspace) -> u32 {
@@ -18,6 +30,11 @@ priv fn read_preferences(dir: str) -> Preferences needs { std.sys.Fs } {
     if dir.is_empty() { return p }
     let data = std.sys.Fs.read_regular_bounded("$dir/desktop.conf", 4096) ?? return p
     let text = data.to_str() ?? return p
+    parse_preferences(text)
+}
+
+priv fn parse_preferences(text: str) -> Preferences {
+    let p = Preferences {}
     for line in text.lines() {
         if line == "accent=1" { p.accent = 1 }
         if line == "accent=2" { p.accent = 2 }
@@ -29,6 +46,10 @@ priv fn read_preferences(dir: str) -> Preferences needs { std.sys.Fs } {
         p.alt_space = p.alt_space || line == "alt_space=true"
         p.chromium = p.chromium || line == "chromium=true"
         p.files = p.files || line == "browser_files=true"
+        p.sensitivity = read_level(line, "scroll_sensitivity=", p.sensitivity, 5, 100)
+        p.boost = read_level(line, "scroll_boost=", p.boost, 0, 100)
+        p.threshold = read_level(line, "scroll_threshold=", p.threshold, 100, 1500)
+        p.pause_ms = read_level(line, "scroll_pause_ms=", p.pause_ms, 10, 150)
     }
     p
 }
@@ -37,28 +58,64 @@ priv fn save_preferences(dir: str, p: Preferences) -> bool needs { std.sys.Fs } 
     if dir.is_empty() { return false }
     std.sys.Fs.make_dir_all(dir) ?? return false
     let data = "accent=${p.accent}\nwallpaper=${p.wallpaper}\nscale=${p.scale}\nalt_space=${p.alt_space}\nchromium=${p.chromium}\nbrowser_files=${p.files}\n"
+    data.push(trackpad_config(p))
     std.sys.Fs.write_atomic("$dir/desktop.conf", data) ?? return false
     true
 }
 
-priv fn preference_items(mut items: Vec<LaunchItem>, p: Preferences) {
+priv fn trackpad_detail(key: Preference, p: Preferences) -> str {
+    match key {
+        .Sensitivity => "${p.sensitivity}%",
+        .Boost => "+${p.boost}%",
+        .Threshold => "${p.threshold} units/s",
+        .Pause => "${p.pause_ms} ms",
+        _ => "",
+    }
+}
+
+priv fn preference_items(mut items: Vec<LaunchItem>, p: Preferences, lights: Lights) {
     items.push(LaunchItem { action: .Preference(.Accent), name: "Appearance · Accent", terms: "color theme", detail: ["Rose","Mint","Blue"][p.accent].clone() })
     items.push(LaunchItem { action: .Preference(.Wallpaper), name: "Wallpaper", terms: "background appearance", detail: ["Photo","Gradient","Midnight"][p.wallpaper].clone() })
     items.push(LaunchItem { action: .Preference(.Scale), name: "Display scale", terms: "size font monospace", detail: "${p.scale}%" })
     items.push(LaunchItem { action: .Preference(.Shortcut), name: "Launcher shortcut", terms: "keyboard hotkey", detail: if p.alt_space { "⌘ / Alt Space" } else { "⌘Space" } })
     items.push(LaunchItem { action: .Preference(.Browser), name: "Default browser", terms: "web default apps", detail: if p.chromium { "Chromium" } else { "Ladybird" } })
     items.push(LaunchItem { action: .Preference(.Files), name: "Open files with", terms: "default apps", detail: if p.files { "Browser" } else { "System" } })
+    items.push(LaunchItem { action: .Preference(.Sensitivity), name: "Trackpad · Sensitivity", terms: "scroll speed touchpad", detail: trackpad_detail(.Sensitivity, p) })
+    items.push(LaunchItem { action: .Preference(.Boost), name: "Trackpad · Swipe boost", terms: "scroll acceleration touchpad", detail: trackpad_detail(.Boost, p) })
+    items.push(LaunchItem { action: .Preference(.Threshold), name: "Trackpad · Half boost speed", terms: "scroll threshold touchpad", detail: trackpad_detail(.Threshold, p) })
+    items.push(LaunchItem { action: .Preference(.Pause), name: "Trackpad · Gesture timeout", terms: "scroll pause touchpad", detail: trackpad_detail(.Pause, p) })
+    items.push(LaunchItem { action: .Preference(.Screen), name: "Screen brightness", terms: "display backlight", detail: light_detail(lights.screen) })
+    items.push(LaunchItem { action: .Preference(.Keyboard), name: "Keyboard brightness", terms: "backlight keys", detail: light_detail(lights.keyboard) })
 }
 
-priv fn change_preference(mut w: Workspace, key: Preference) {
+// Arrow keys stop at the ends. Enter and clicks cycle like other preferences.
+priv fn adjust_level(n: u64, low: u64, high: u64, step: u64, arrow: u32) -> u64 {
+    if arrow == terminal.KEY_LEFT { return if n < low+step { low } else { n-step } }
+    if n == high && arrow == 0 { return low }
+    std.num.min(high, n+step)
+}
+
+priv fn change_preference(mut w: Workspace, key: Preference, arrow: u32 = 0) {
     let p = w.status.prefs
     match key {
+        .Screen => { adjust_light(mut w.status.lights.screen, 5, arrow); refresh_light_rows(mut w); return },
+        .Keyboard => { adjust_light(mut w.status.lights.keyboard, 0, arrow); refresh_light_rows(mut w); return },
         .Accent => p.accent = (p.accent+1)%3,
         .Wallpaper => p.wallpaper = (p.wallpaper+1)%3,
         .Scale => p.scale = match p.scale { 100 => 125, 125 => 150, 150 => 85, _ => 100 },
         .Shortcut => p.alt_space = !p.alt_space,
         .Browser => p.chromium = !p.chromium,
         .Files => p.files = !p.files,
+        .Sensitivity => p.sensitivity = adjust_level(p.sensitivity, 5, 100, 5, arrow),
+        .Boost => p.boost = adjust_level(p.boost, 0, 100, 5, arrow),
+        .Threshold => p.threshold = adjust_level(p.threshold, 100, 1500, 100, arrow),
+        .Pause => p.pause_ms = adjust_level(p.pause_ms, 10, 150, 10, arrow),
+    }
+    if p == w.status.prefs { return }
+    if trackpad_setting(key) {
+        w.scroll_us = 0
+        w.scroll = 0.0
+        w.way.finger_delta = 0.0
     }
     w.status.prefs = p
     w.status.save_prefs = true
@@ -89,7 +146,34 @@ priv fn save_host_order(dir: str, ids: Vec<str>) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn preference_turn(mut w: Workspace, mut wall: Canvas) needs { std.sys.Env, std.sys.Fs } {
+priv fn reload_trackpad(mut w: Workspace, dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() || w.status.save_prefs { return }
+    let data = std.sys.Fs.read_regular_bounded("$dir/desktop.conf", 4096) ?? return
+    let text = data.to_str() ?? return
+    let saved = parse_preferences(text)
+    let p = w.status.prefs
+    p.sensitivity = saved.sensitivity
+    p.boost = saved.boost
+    p.threshold = saved.threshold
+    p.pause_ms = saved.pause_ms
+    if p == w.status.prefs { return }
+    w.status.prefs = p
+    w.scroll_us = 0
+    w.scroll = 0.0
+    w.way.finger_delta = 0.0
+    for item in mut w.launcher.items {
+        if item.action is .Preference(key) && trackpad_setting(key) {
+            item.detail = trackpad_detail(key, p)
+            w.redraw = true
+        }
+    }
+}
+
+priv fn preference_turn(mut w: Workspace, mut wall: Canvas, now: u64 = 0) needs { std.sys.Env, std.sys.Fs } {
+    if now != 0 && now >= w.status.next_preferences {
+        w.status.next_preferences = now + 1_000_000_000
+        reload_trackpad(mut w, desktop_config_directory())
+    }
     if !w.client.host_order_loaded() { w.client.restore_host_order(read_host_order(desktop_config_directory())) }
     if w.client.take_host_order() is .Some(ids) && !save_host_order(desktop_config_directory(), ids) {
         capture_notice(mut w, "Rex host order could not be saved")

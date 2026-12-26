@@ -25,7 +25,7 @@ pub layer VirtualPointer: PointerSys needs { std.os.Libc, std.sys.Env } {
                 'Y' => .Motion { x: frame.x, y: (buf[1].to_u64() * frame.cell_height).to_f64(), absolute: true },
                 'd' | 'u' => .Button { code: 0x110 + buf[1].to_u32(), down: buf[0] == 'd' },
                 'w' => .Wheel(delta),
-                'f' => .Scroll { value: delta, finger: true },
+                'f' => .Scroll { value: delta, finger: true, us: 0 },
                 'r' => .Reset,
                 _ => continue,
             }

@@ -37,7 +37,7 @@ test "minimized icons stay with their space and target individual windows" {
     w.way.events.clear()
     desktop_paste(mut w,"invisible")
     handle_key(mut w,'q',terminal.MOD_SUPER,terminal.KEY_PRESS,.None)
-    pointer_report(mut w,.Scroll { value: 12.0, finger: true },0)
+    pointer_report(mut w,.Scroll { value: 12.0, finger: true, us: 0 },0)
     assert w.way.events.is_empty()
     let close = min_row(w,menu,1)
     click_at(mut w,close.x+1,close.y+1)

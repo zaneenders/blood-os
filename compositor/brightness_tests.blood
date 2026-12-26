@@ -1,0 +1,48 @@
+namespace desktop
+
+test "brightness settings adjust each backlight independently in place" {
+    let w = sample()
+    w.status.lights.screen = Light { maximum: 420, raw: 420 }
+    w.status.lights.keyboard = Light { maximum: 3 }
+    launch_search(mut w, "brightness", true)
+    assert w.launcher.items.len() == 2 && w.launcher.items[0].detail == "100%"
+    launch_selected(mut w)
+    assert w.status.lights.screen.raw == 21 && w.launcher.items[0].detail == "5%"
+    launch_key(mut w, terminal.KEY_LEFT, 0, terminal.KEY_PRESS, .None)
+    assert w.status.lights.screen.raw == 21 && !w.status.lights.keyboard.pending
+    launch_move(mut w, true)
+    launch_key(mut w, terminal.KEY_RIGHT, 0, terminal.KEY_PRESS, .None)
+    assert w.status.lights.keyboard.raw == 1 && w.launcher.items[1].detail == "33%"
+    launch_key(mut w, terminal.KEY_LEFT, 0, terminal.KEY_PRESS, .None)
+    assert w.status.lights.keyboard.raw == 0 && w.status.lights.screen.raw == 21
+    assert w.launcher.selected == 1 && !w.status.save_prefs
+    launch_search(mut w, "backlight", false)
+    assert w.launcher.items.len() >= 2
+}
+
+test "brightness CLI validates ranges and rounds to native levels" {
+    let lights = Lights { screen: Light { maximum: 420 }, keyboard: Light { maximum: 255 } }
+    assert !brightness_args(mut lights, ["settings", "brightness", "--screen", "0"])
+    assert !brightness_args(mut lights, ["settings", "brightness", "--keyboard", "101"])
+    assert !brightness_args(mut lights, ["settings", "brightness", "--screen"])
+    assert brightness_args(mut lights, ["settings", "brightness", "--screen", "75", "--keyboard", "50"])
+    assert lights.screen.raw == 315 && lights.keyboard.raw == 128
+    assert light_json(lights.keyboard) == "50" && light_json(Light {}) == "null"
+}
+
+test "brightness discovery ignores keyboard indicators and malformed devices" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "desktop-lights")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for name in ["input::capslock", "apple::kbd_backlight"] {
+            std.sys.Fs.make_dir_all("$dir/$name")?
+            std.sys.write_text("$dir/$name/max_brightness", "0\n")?
+            std.sys.write_text("$dir/$name/brightness", "0\n")?
+        }
+        std.sys.write_text("$dir/input::capslock/max_brightness", "1\n")?
+        assert light_detail(read_light(dir, true)) == "Unavailable"
+        std.sys.write_text("$dir/apple::kbd_backlight/max_brightness", "255\n")?
+        assert light_detail(read_light(dir, true)) == "0%"
+    }
+}

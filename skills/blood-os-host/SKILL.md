@@ -1,9 +1,17 @@
 ---
 name: blood-os-host
-description: Orient an agent working on a Blood OS machine, even outside its source tree. Use for local desktop or terminal bugs, finding the user's latest screenshot or recording, locating the source behind a running app, and checking bsh, embedded Blood Rex, Blood Vitals or M1 ANE activity.
+description: Orient an agent working on a Blood OS machine, even outside its source tree. Use for desktop settings, trackpad sensitivity and scrolling, local desktop or terminal bugs, finding the user's latest screenshot or recording, locating the source behind a running app, and checking bsh, embedded Blood Rex, Blood Vitals or M1 ANE activity.
 ---
 
 # Working on a Blood OS host
+
+Start with `blood-os __agent_prompt` on the target host for the installed version's commands and guidance. If the command is unavailable, check `blood-os --help` for supported operations.
+
+The top-left blood drop opens **System Settings** through the Blood menu. **Command+Space** opens launcher search.
+
+For screen or keyboard brightness, inspect `blood-os settings brightness` first. Change only the requested device with `--screen N` or `--keyboard N`, then verify the live values. The Display pane shows hardware levels. A null value indicates an unavailable backlight.
+
+For two-finger scrolling, inspect `blood-os settings trackpad` first. Use `blood-os settings trackpad --help` for supported flags and ranges. When asked to adjust a value, change only the requested fields and read back the JSON. For example, `blood-os settings trackpad --sensitivity 20` sets the base speed to 20%. The desktop shows these values under **System Settings → Trackpad**.
 
 The user may be looking at a Blood OS desktop while the agent runs in a background Bash process. On the M1 development machine, Blood OS is the desktop on Arch Linux ARM. Check which machine and session the request concerns before applying these local defaults to a remote host.
 

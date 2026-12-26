@@ -28,6 +28,7 @@ pub extern service LibInput {
     priv fn has_axis(event: u64, axis: i32) -> i32 = "libinput_event_pointer_has_axis";
     priv fn wheel(event: u64, axis: i32) -> f64 = "libinput_event_pointer_get_scroll_value_v120";
     priv fn scroll(event: u64, axis: i32) -> f64 = "libinput_event_pointer_get_scroll_value";
+    priv fn time_us(event: u64) -> u64 = "libinput_event_pointer_get_time_usec";
 }
 
 priv fn decode_pointer(event: u64, width: u32, height: u32) -> Option<PointerReport> needs { LibInput } {
@@ -51,7 +52,7 @@ priv fn decode_pointer(event: u64, width: u32, height: u32) -> Option<PointerRep
         _ => {
             if LibInput.has_axis(p, 0) == 0 { return .None }
             if kind == 404 { .Some(.Wheel(LibInput.wheel(p, 0))) }
-            else { .Some(.Scroll { value: LibInput.scroll(p, 0), finger: kind == 405 }) }
+            else { .Some(.Scroll { value: LibInput.scroll(p, 0), finger: kind == 405, us: LibInput.time_us(p) }) }
         },
     }
 }
@@ -61,6 +62,6 @@ pub enum PointerReport {
     Motion { x: f64, y: f64, absolute: bool },
     Button { code: u32, down: bool },
     Wheel(f64),
-    Scroll { value: f64, finger: bool },
+    Scroll { value: f64, finger: bool, us: u64 },
     Reset,
 }

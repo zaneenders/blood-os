@@ -1,0 +1,94 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum SystemAction { About, Vitals, Sleep, Restart, Shutdown, Logout, Cancel }
+
+priv fn open_system_menu(mut w: Workspace) {
+    if !w.launcher.open { toggle_launcher(mut w) }
+    let items = Vec.new<LaunchItem>()
+    items.push(LaunchItem { action: .Settings, name: "System Settings..." })
+    items.push(LaunchItem { action: .System(.About), name: "About Blood OS" })
+    if w.rex { items.push(LaunchItem { action: .System(.Vitals), name: "Blood Vitals" }) }
+    if w.native_desktop {
+        items.push(LaunchItem { action: .System(.Sleep), name: "Sleep..." })
+        items.push(LaunchItem { action: .System(.Restart), name: "Restart..." })
+        items.push(LaunchItem { action: .System(.Shutdown), name: "Shut Down..." })
+    }
+    items.push(LaunchItem { action: .System(.Logout), name: "Log Out..." })
+    w.launcher = Launcher { open: true, menu: true, items: move items }
+    w.redraw = true
+}
+
+priv fn select_system(mut w: Workspace, op: SystemAction) {
+    if op == .About { open_section(mut w, 5); return }
+    if op == .Cancel { open_system_menu(mut w); return }
+    if op == .Vitals {
+        close_launcher(mut w)
+        w.target = .Some(SessionRequest { name: "Blood Vitals", mode: .Create, argv: ["vitals", "top"] })
+        show_way(mut w, false)
+        return
+    }
+    if w.launcher.confirm_system != .Some(op) {
+        let name = w.launcher.items[w.launcher.selected].name.replace("...", "")
+        let items: Vec<LaunchItem> = [
+            LaunchItem { action: .System(.Cancel), name: "Cancel" },
+            LaunchItem { action: .System(op), name: move name },
+        ]
+        w.launcher = Launcher { open: true, menu: true, confirm_system: .Some(op), items: move items }
+        w.redraw = true
+        return
+    }
+    close_launcher(mut w)
+    if op == .Logout { w.done = true }
+    else if w.native_desktop { w.status.power_request = .Some(op) }
+}
+
+priv fn power_turn(mut w: Workspace, mut jobs: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    if !jobs.is_empty() {
+        let .Some(status) = jobs[0].try_wait() ?? .Some(.Unknown) else { return }
+        let child = jobs.pop_linear() ?? return
+        let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+        if !(status is .Code { code: 0 }) { capture_notice(mut w, "Power action failed") }
+    }
+    let op = std.mem.replace(mut w.status.power_request, .None) ?? return
+    let arg = match op { .Sleep => "suspend", .Restart => "reboot", .Shutdown => "poweroff", _ => return }
+    let cmd = std.sys.command("/usr/bin/systemctl")
+    cmd.args = ["--no-ask-password", move arg]
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    if (try std.sys.spawn_io(cmd, opts)) is .Ok(child) { jobs.push_linear(move child) }
+    else { capture_notice(mut w, "Power controls unavailable") }
+}
+
+priv fn menu_box(w: Workspace) -> Bounds {
+    let h = w.cell_height
+    let count = w.launcher.items.len()
+    let height = if w.launcher.confirm_system.is_some() { 7*h } else { (2*count+1)*h }
+    box(w.cell_width, 2*h, 25*w.cell_width, std.num.min(height, w.height-2*h))
+}
+
+priv fn menu_row(w: Workspace, index: u64) -> Bounds {
+    let b = menu_box(w)
+    let offset = if w.launcher.confirm_system.is_some() { 2*w.cell_height } else { 0u64 }
+    let step = (b.h-offset-w.cell_height)/w.launcher.items.len()
+    box(b.x+w.cell_width/2, b.y+w.cell_height/2+offset+index*step, b.w-w.cell_width, step)
+}
+
+priv fn draw_system_menu(mut c: Canvas, w: Workspace) needs { Display } {
+    let b = menu_box(w)
+    pill(mut c, b, c.ch/2, 0xff201d2c, 0xff564d65, 1)
+    if w.launcher.confirm_system is .Some(op) {
+        let hint = if op == .Sleep { "Sleep without locking?" } else { "Unsaved work may be lost" }
+        label(mut c, b.x+c.cw/2, b.y+c.ch, hint, SESSION_MUTED, 0)
+    }
+    for i in 0..w.launcher.items.len() {
+        let r = menu_row(w, i)
+        let item = w.launcher.items[i]
+        if item.action == .System(.Sleep) || (item.action == .System(.Logout) && w.launcher.confirm_system.is_none()) {
+            rect(mut c, r.x+c.cw, r.y, r.w-2*c.cw, 1, 0xff514559)
+        }
+        let active = i == w.launcher.selected
+        if active { rounded(mut c, r, c.ch/3, 0xff503950, 0xff402e48) }
+        interface_label(mut c, w, r.x+c.cw, r.y+(r.h-c.ch)/2, 22, item.name,
+            if active { accent(w) } else { SESSION_INK }, active)
+    }
+}

@@ -1,0 +1,90 @@
+namespace desktop
+
+priv const AGENT_PROMPT: str = """
+Blood OS desktop agent guide
+Run commands as the desktop user on the intended host. Settings use XDG_CONFIG_HOME or ~/.config.
+Use blood-os --help for desktop commands, blood-os --logs for recent desktop events
+and blood-os --wayland-info to inspect a local display.
+Open the Blood menu → System Settings for Display and Trackpad sliders. Command+Space searches settings.
+Read blood-os settings brightness before changing backlights. Change only requested devices and verify the live levels.
+For trackpad requests, read the current settings first. Change only requested values.
+For a requested 20% sensitivity, run blood-os settings trackpad --sensitivity 20
+Verify with blood-os settings trackpad. Report the old and new values.
+Settings refresh in a compatible running desktop within about one second.
+The JSON reports saved preferences and does not confirm which binary is running.
+Two-finger scrolling is shared by Wayland apps and embedded Rex (including Codex).
+Ladybird and terminal programs use whole steps. Mouse wheels are separate.
+
+"""
+
+priv const TRACKPAD_HELP: str = """
+blood-os settings trackpad [--sensitivity N] [--boost N] [--threshold N] [--timeout-ms N]
+Read saved settings as JSON with no options. Supply one or more integer values to update.
+  --sensitivity N   Base scroll percentage, 5 to 100 (default 25)
+  --boost N         Extra percentage points on fast swipes, 0 to 100 (default 30)
+  --threshold N     Input units per second at half boost, 100 to 1500 (default 500)
+  --timeout-ms N    Pause that resets acceleration, 10 to 150 ms (default 50)
+Use 100 sensitivity and 0 boost for unscaled movement.
+
+"""
+
+priv fn trackpad_config(p: Preferences) -> str {
+    "scroll_sensitivity=${p.sensitivity}\nscroll_boost=${p.boost}\nscroll_threshold=${p.threshold}\nscroll_pause_ms=${p.pause_ms}\n"
+}
+
+priv fn trackpad_args(args: Vec<str>, current: Preferences) -> Option<Preferences> {
+    let p = current
+    let i = 2u64
+    while i < args.len() {
+        if i+1 >= args.len() { return .None }
+        let flag = args[i]
+        let n = std.num.parse_u64(args[i+1]) ?? return .None
+        if flag == "--sensitivity" && n >= 5 && n <= 100 { p.sensitivity = n }
+        else if flag == "--boost" && n <= 100 { p.boost = n }
+        else if flag == "--threshold" && n >= 100 && n <= 1500 { p.threshold = n }
+        else if flag == "--timeout-ms" && n >= 10 && n <= 150 { p.pause_ms = n }
+        else { return .None }
+        i += 2
+    }
+    .Some(p)
+}
+
+priv fn update_trackpad(dir: str, args: Vec<str>) -> Option<Preferences> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.Invalid, "No desktop configuration directory") }
+    let path = "$dir/desktop.conf"
+    let text = ""
+    if std.sys.Fs.exists(path)? {
+        let data = std.sys.Fs.read_regular_bounded(path, 4096)?
+        text = data.to_str() ?? fail std.sys.io(.Invalid, "Invalid desktop.conf encoding")
+    }
+    let p = trackpad_args(args, parse_preferences(text)) ?? return .None
+    if args.len() > 2 {
+        let out = ""
+        for line in text.lines() {
+            if line.starts_with("scroll_sensitivity=") || line.starts_with("scroll_boost=") ||
+                line.starts_with("scroll_threshold=") || line.starts_with("scroll_pause_ms=") { continue }
+            out.push("$line\n")
+        }
+        out.push(trackpad_config(p))
+        if out.len() > 4096 { fail std.sys.io(.Invalid, "desktop.conf would exceed 4096 bytes") }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, out)?
+    }
+    .Some(p)
+}
+
+priv fn settings_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() == 2 && args[1] == "--help") ||
+        (args.len() == 3 && args[1] == "trackpad" && args[2] == "--help") {
+        std.sys.Stdio.write_out(TRACKPAD_HELP)?
+        return 0
+    }
+    if args.len() >= 2 && args[1] == "trackpad" {
+        if update_trackpad(desktop_config_directory(), args)? is .Some(p) {
+            std.sys.Stdio.write_out("{\"sensitivity\":${p.sensitivity},\"boost\":${p.boost},\"threshold\":${p.threshold},\"timeout_ms\":${p.pause_ms}}\n")?
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln("Invalid settings arguments.\n$TRACKPAD_HELP")
+    2
+}

@@ -57,13 +57,17 @@ The login screen, other virtual consoles and the separate `blood-rex` program ke
 
 ## Launcher and spaces
 
-Press **Command+Space** or click the blood drop in the top bar. Type to filter results, use **↑/↓** to select, then press **Enter** or click a result. **Esc** goes back or dismisses the launcher. Results include installed applications, open windows across spaces, local Rex sessions, files, commands and settings. Select a window to focus it in its original space. Select a session to attach it in the current space.
+Press **Command+Space** to open the launcher. Type to filter results, use **↑/↓** to select, then press **Enter** or click a result. **Esc** goes back or dismisses the launcher. Results include installed applications, open windows across spaces, local Rex sessions, files, commands and settings. Select a window to focus it in its original space. Select a session to attach it in the current space.
+
+Click the **blood drop** at the top left for System Settings, About Blood OS and Log Out. Rex sessions also offer Blood Vitals, which opens the installed `vitals` dashboard in a new session. The native desktop includes Sleep, Restart and Shut Down. These actions and Log Out ask for confirmation with Cancel selected. Sleep leaves the session unlocked.
 
 The launcher checks the user and system XDG applications directories when opened. It reads visible `.desktop` entries with an executable `Exec` command. Terminal applications open in a new Rex session and require Rex mode. Files appear after two characters. Search covers visible filenames in your home directory and below Desktop, Documents, Downloads, Pictures, Videos and Music. It checks up to 48 folders and 4,096 files and shows up to 40 file matches. It never searches file contents.
 
 ### Desktop settings
 
-Open **Command+Space → Settings** or search directly for a setting. Press **Enter** or click to cycle a value. Blood OS saves these choices in `$XDG_CONFIG_HOME/blood-os/desktop.conf` (normally `~/.config/blood-os/desktop.conf`).
+Open **Blood menu → System Settings** or search for **System Settings** with **Command+Space**. Select a section in the sidebar or use **Tab** and **Shift+Tab**. Drag sliders in Display and Trackpad, or select a row with **↑/↓** and adjust with **←/→**. **Enter** cycles a value or opens a panel. Type to search across settings. **Esc** returns from search or closes the panel.
+
+Blood OS saves desktop preferences in `$XDG_CONFIG_HOME/blood-os/desktop.conf` (normally `~/.config/blood-os/desktop.conf`). Brightness controls use the live hardware levels.
 
 | Setting | Choices |
 | --- | --- |
@@ -73,8 +77,24 @@ Open **Command+Space → Settings** or search directly for a setting. Press **En
 | Launcher shortcut | Command+Space, optionally also Alt+Space |
 | Default browser | Ladybird or Chromium for Command+B when no app is open |
 | Open files with | System associations through `xdg-open` or the chosen browser |
+| Trackpad · Sensitivity | Base two-finger scroll speed, initially 25% |
+| Trackpad · Swipe boost | Extra speed for fast gestures, initially up to 30 percentage points |
+| Trackpad · Half boost speed | Speed at which half the boost applies, initially 500 input units per second |
+| Trackpad · Gesture timeout | Pause that resets acceleration, initially 50 ms |
+| Screen brightness | 5–100% on the built-in display |
+| Keyboard brightness | 0–100%, with 0 turning off the backlight |
+
+Search for **brightness**, select a row with **↑/↓** and adjust it with **←/→**. Each press changes the level by five percentage points or one hardware step on keyboards with fewer levels. The native desktop uses systemd-logind through `busctl`. A missing backlight appears as **Unavailable**.
+
+Run `blood-os settings brightness` to read both percentages as JSON. Use `blood-os settings brightness --screen 75 --keyboard 25` to change both, or omit either flag to leave that device alone.
 
 The browser and file choices apply to Blood OS. Rex window size, tab numbers and sidebar state are per space. Settings also includes the clock, Wi-Fi, Bluetooth, battery, Tailnet and screen capture.
+
+Press **Command+Space**, type **trackpad**, then use **↑/↓** to select a setting and **←/→** to adjust it. Changes apply immediately across spaces. Lower sensitivity for finer movement or reduce swipe boost if flicks travel too far. For a linear response, set boost to zero. At 100% sensitivity with zero boost, the desktop forwards the original movement.
+
+These controls affect two-finger scrolling in Wayland apps and the embedded Rex terminal, including Codex. Chromium receives continuous movement. Ladybird and terminal programs scroll in whole steps, so small movements can accumulate before the page moves. Physical mouse wheels use their existing speed.
+
+Run `blood-os settings trackpad` to inspect the saved settings as JSON. For example, `blood-os settings trackpad --sensitivity 20 --boost 25` changes two values and prints the result. Use `--help` for ranges and units. The running desktop picks up changes in about one second, including in an open Settings panel. Agents can run `blood-os __agent_prompt` for guidance from the installed version.
 
 ### Spaces and windows
 
@@ -310,6 +330,8 @@ bin/blood-os --preview-session-menu session-menu.png
 bin/blood-os --preview-tab-menu tab-menu.png
 bin/blood-os --preview-palette palette.png
 bin/blood-os --preview-launcher launcher.png
+bin/blood-os --preview-system-menu menu.png
+bin/blood-os --preview-settings settings.png
 ```
 
 Use new filenames. Each command connects the embedded client to a temporary Rex server and saves the rendered pixels. The panes, palette and launcher scenes show a nested split. The temporary server has its own home, socket and state. It does not attach to your existing sessions.

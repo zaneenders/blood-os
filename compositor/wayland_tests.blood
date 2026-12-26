@@ -263,23 +263,44 @@ test "an idle Wayland display leaves Alt+B with the shell" {
     assert owns_shortcut(w, 'b', terminal.MOD_SUPER)
 }
 
+test "Chromium scales two-finger speed and preserves sample timing and lift" {
+    let w = sample()
+    show_way(mut w, true)
+    pointer_report(mut w, .Scroll { value: 1.0, finger: true, us: 10000 }, 0)
+    pointer_report(mut w, .Scroll { value: 1.0, finger: true, us: 20000 }, 0)
+    pointer_report(mut w, .Scroll { value: 10.0, finger: true, us: 30000 }, 0)
+    pointer_report(mut w, .Scroll { value: -5.0, finger: true, us: 35000 }, 0)
+    pointer_report(mut w, .Scroll { value: 0.0, finger: true, us: 40000 }, 0)
+    pointer_report(mut w, .Scroll { value: 1.0, finger: true, us: 45000 }, 0)
+    pointer_report(mut w, .Wheel(120.0), 0)
+    assert w.way.events.len() == 7
+    assert w.way.events[0] is .Scroll { value: 64, .. }
+    assert w.way.events[1] is .Scroll { value: 66, us: 20000, .. }
+    assert w.way.events[2] is .Scroll { value: 1254, us: 30000, .. }
+    assert w.way.events[3] is .Scroll { value: -627, us: 35000, .. }
+    assert w.way.events[4] is .Scroll { source: 1, value: 0, steps: 0, us: 40000, .. }
+    assert w.way.events[5] is .Scroll { value: 64, .. }
+    assert w.way.events[6] is .Scroll { source: 0, value: 3840, steps: 120, .. }
+}
+
 test "Ladybird converts two-finger gestures to wheel steps without leaking across gestures" {
     let w = sample()
     show_way(mut w, true)
     w.way.browser = true
+    w.status.prefs.sensitivity = 100
     for value in [4.5f64, 9.5, 10.0, -9.0, 0.0, -3.0, 11.0, -1.0] {
-        pointer_report(mut w, .Scroll { value, finger: true }, 0)
+        pointer_report(mut w, .Scroll { value, finger: true, us: 0 }, 0)
     }
     assert w.way.events.len() == 2
     assert w.way.events[0] is .Scroll { source: 0, value: 3840, steps: 120, .. }
     assert w.way.events[1] is .Scroll { source: 0, value: 3840, steps: 120, .. }
-    pointer_report(mut w, .Scroll { value: -23.0, finger: true }, 0)
+    pointer_report(mut w, .Scroll { value: -23.0, finger: true, us: 0 }, 0)
     assert w.way.events[2] is .Scroll { source: 0, value: -7680, steps: -240, .. }
     pointer_report(mut w, .Wheel(30.0), 0)
     assert w.way.events[3] is .Scroll { source: 0, value: 960, steps: 30, .. }
     w.way.browser = false
-    pointer_report(mut w, .Scroll { value: 0.25, finger: true }, 0)
-    pointer_report(mut w, .Scroll { value: 0.0, finger: true }, 0)
+    pointer_report(mut w, .Scroll { value: 0.25, finger: true, us: 0 }, 0)
+    pointer_report(mut w, .Scroll { value: 0.0, finger: true, us: 0 }, 0)
     assert w.way.events[4] is .Scroll { source: 1, value: 64, steps: 0, .. }
     assert w.way.events[5] is .Scroll { source: 1, value: 0, steps: 0, .. }
 }

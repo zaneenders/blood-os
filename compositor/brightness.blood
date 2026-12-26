@@ -1,0 +1,161 @@
+namespace desktop
+
+priv struct Light {
+    priv name: str = "", priv maximum: u64 = 0, priv raw: u64 = 0,
+    priv pending: bool = false,
+}
+
+priv struct Lights {
+    priv screen: Light = Light {}, priv keyboard: Light = Light {},
+    priv next_read: u64 = 0,
+}
+
+priv fn adjustable(key: Preference) -> bool {
+    trackpad_setting(key) || key == .Screen || key == .Keyboard
+}
+
+priv fn read_light(root: str, keyboard: bool) -> Light needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) ?? []
+    for entry in entries {
+        if keyboard && !entry.name.ends_with("kbd_backlight") { continue }
+        let path = "$root/${entry.name}"
+        let maximum = power_value(path, "max_brightness") ?? continue
+        let raw = power_value(path, "brightness") ?? continue
+        if maximum > 0 && raw <= maximum {
+            return Light { name: entry.name.clone(), maximum, raw }
+        }
+    }
+    Light {}
+}
+
+priv fn read_lights() -> Lights needs { std.sys.Fs } {
+    Lights { screen: read_light("/sys/class/backlight", false), keyboard: read_light("/sys/class/leds", true) }
+}
+
+priv fn percent(light: Light) -> u64 {
+    if light.maximum == 0 { return 0 }
+    (100*light.raw+light.maximum/2)/light.maximum
+}
+
+priv fn light_detail(light: Light) -> str {
+    if light.maximum == 0 { "Unavailable" } else { "${percent(light)}%" }
+}
+
+priv fn light_raw(maximum: u64, value: u64) -> u64 {
+    if value == 0 { 0 } else { std.num.max(1u64, (maximum*value+50)/100) }
+}
+
+priv fn request_level(mut light: Light, value: u64) {
+    if light.maximum == 0 { return }
+    let raw = light_raw(light.maximum, value)
+    if raw != light.raw { light.raw = raw; light.pending = true }
+}
+
+priv fn adjust_light(mut light: Light, low: u64, arrow: u32) {
+    if light.maximum == 0 { return }
+    let value = adjust_level(percent(light), low, 100, 5, arrow)
+    let raw = light_raw(light.maximum, value)
+    // Some keyboards expose only a handful of discrete levels.
+    if arrow == terminal.KEY_LEFT && light.raw > light_raw(light.maximum, low) {
+        raw = std.num.min(raw, light.raw-1)
+    } else if arrow != terminal.KEY_LEFT && light.raw < light.maximum {
+        raw = std.num.max(raw, light.raw+1)
+    }
+    if raw != light.raw { light.raw = raw; light.pending = true }
+}
+
+priv fn light_command(light: Light, class_name: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/busctl")
+    cmd.args = ["--system", "--timeout=2s", "call", "org.freedesktop.login1",
+        "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session",
+        "SetBrightness", "ssu", class_name.clone(), light.name.clone(), "${light.raw}"]
+    cmd
+}
+
+priv fn refresh_light_rows(mut w: Workspace) {
+    for item in mut w.launcher.items {
+        let detail = match item.action {
+            .Preference(.Screen) => light_detail(w.status.lights.screen),
+            .Preference(.Keyboard) => light_detail(w.status.lights.keyboard),
+            _ => continue,
+        }
+        if item.detail != detail { item.detail = move detail; w.redraw = true }
+    }
+}
+
+// Serialize writes and coalesce repeats without blocking frame presentation.
+priv fn light_turn(mut w: Workspace, mut jobs: Vec<std.sys.IoChild>, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    if !jobs.is_empty() {
+        let .Some(status) = jobs[0].try_wait() ?? .Some(.Unknown) else { return }
+        let child = jobs.pop_linear() ?? return
+        let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+        if !(status is .Code { code: 0 }) { capture_notice(mut w, "Brightness change failed") }
+        w.status.lights.next_read = 0
+    }
+    if w.status.lights.screen.pending || w.status.lights.keyboard.pending {
+        let screen = w.status.lights.screen.pending
+        let cmd = if screen { light_command(w.status.lights.screen, "backlight") }
+            else { light_command(w.status.lights.keyboard, "leds") }
+        if screen { w.status.lights.screen.pending = false } else { w.status.lights.keyboard.pending = false }
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        if (try std.sys.spawn_io(cmd, opts)) is .Ok(child) {
+            jobs.push_linear(move child)
+            return
+        }
+        capture_notice(mut w, "Brightness control unavailable")
+        w.status.lights.next_read = 0
+    }
+    if w.launcher.open && now >= w.status.lights.next_read {
+        w.status.lights = read_lights()
+        w.status.lights.next_read = now + 1_000_000_000
+        refresh_light_rows(mut w)
+    }
+}
+
+priv const BRIGHTNESS_HELP: str = """
+blood-os settings brightness [--screen N] [--keyboard N]
+Read live levels as JSON (null if unavailable). Screen 5–100%, keyboard 0–100%.
+
+"""
+
+priv fn light_json(light: Light) -> str {
+    if light.maximum == 0 { "null" } else { "${percent(light)}" }
+}
+
+priv fn brightness_args(mut lights: Lights, args: Vec<str>) -> bool {
+    let i = 2u64
+    while i < args.len() {
+        if i+1 >= args.len() { return false }
+        let n = std.num.parse_u64(args[i+1]) ?? return false
+        if n > 100 { return false }
+        if args[i] == "--screen" && n >= 5 {
+            lights.screen.raw = light_raw(lights.screen.maximum, n)
+            lights.screen.pending = true
+        } else if args[i] == "--keyboard" {
+            lights.keyboard.raw = light_raw(lights.keyboard.maximum, n)
+            lights.keyboard.pending = true
+        } else { return false }
+        i += 2
+    }
+    true
+}
+
+priv fn brightness_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 3 && args[2] == "--help" { std.sys.Stdio.write_out(BRIGHTNESS_HELP)?; return 0 }
+    let lights = read_lights()
+    if !brightness_args(mut lights, args) { std.sys.Stdio.eprintln(BRIGHTNESS_HELP); return 2 }
+    if (lights.screen.pending && lights.screen.maximum == 0) || (lights.keyboard.pending && lights.keyboard.maximum == 0) {
+        std.sys.Stdio.eprintln("Requested backlight unavailable")
+        return 1
+    }
+    for screen in [true, false] {
+        let light = if screen { lights.screen } else { lights.keyboard }
+        if !light.pending { continue }
+        let cmd = light_command(light, if screen { "backlight" } else { "leds" })
+        let result = std.sys.Process.run_status(cmd)?
+        if !(result.status is .Code { code: 0 }) { std.sys.Stdio.eprintln("Brightness change failed"); return 1 }
+    }
+    if args.len() > 2 { lights = read_lights() }
+    std.sys.Stdio.write_out("{\"screen\":${light_json(lights.screen)},\"keyboard\":${light_json(lights.keyboard)}}\n")?
+    0
+}

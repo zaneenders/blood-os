@@ -1,0 +1,114 @@
+namespace desktop
+
+test "Blood menu opens settings and leaves Command Space for search" {
+    let w = sample()
+    click_at(mut w, 5, 4)
+    assert w.launcher.menu && !search_open(w)
+    let first = menu_row(w, 0)
+    click_at(mut w, first.x+10, first.y+10)
+    assert in_settings(w) && w.launcher.items[0].action == .Preference(.Screen)
+    w.status.lights.screen = Light { maximum: 420, raw: 400 }
+    w.status.lights.keyboard = Light { maximum: 255 }
+    refresh_light_rows(mut w)
+    let track = slider_box(w, 0)
+    click_at(mut w, track.x+track.w, track.y)
+    assert w.status.lights.screen.raw == 420 && !w.status.lights.keyboard.pending
+    let keys = slider_box(w, 1)
+    click_at(mut w, keys.x+keys.w/2, keys.y)
+    assert w.status.lights.keyboard.raw == 128 && !w.status.save_prefs
+    handle_key(mut w, ' ', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+    assert search_open(w)
+    desktop_paste(mut w, "system settings")
+    launch_selected(mut w)
+    assert in_settings(w)
+    let close = settings_close(w)
+    click_at(mut w, close.x+1, close.y+1)
+    assert !w.launcher.open
+}
+
+test "Trackpad pane responds to drag and live CLI reload without losing selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new_in("/tmp", "desktop-pane")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let w = sample()
+        open_section(mut w, 0)
+        let tab = section_box(w, 2)
+        click_at(mut w, tab.x+2, tab.y+2)
+        assert w.launcher.section == 2
+        let track = slider_box(w, 1)
+        pointer_report(mut w, .Motion { x: track.x.to_f64(), y: track.y.to_f64(), absolute: true }, 0)
+        pointer_report(mut w, .Button { code: 0x110, down: true }, 0)
+        assert w.launcher.sliding && w.status.prefs.boost == 0
+        pointer_report(mut w, .Motion { x: (track.x+track.w).to_f64(), y: 0.0, absolute: true }, 0)
+        pointer_report(mut w, .Button { code: 0x110, down: false }, 0)
+        assert !w.launcher.sliding && w.status.prefs.boost == 100
+        assert save_preferences(tmp.path(), w.status.prefs)
+        w.status.save_prefs = false
+        let _ = update_trackpad(tmp.path(), ["settings", "trackpad", "--boost", "20", "--sensitivity", "15"])?
+        reload_trackpad(mut w, tmp.path())
+        assert w.launcher.section == 2 && w.launcher.selected == 1
+        assert w.launcher.items[0].detail == "15%" && w.launcher.items[1].detail == "+20%"
+        launch_key(mut w, terminal.KEY_RIGHT, 0, terminal.KEY_PRESS, .None)
+        assert w.status.prefs.boost == 25 && w.launcher.section == 2
+    }
+}
+
+test "system power actions require explicit confirmation with cancel selected" {
+    let w = sample()
+    w.native_desktop = true
+    for op in [SystemAction.Sleep, SystemAction.Restart, SystemAction.Shutdown, SystemAction.Logout] {
+        open_system_menu(mut w)
+        for i in 0..w.launcher.items.len() {
+            if w.launcher.items[i].action == .System(op) { w.launcher.selected = i }
+        }
+        launch_selected(mut w)
+        assert w.launcher.confirm_system == .Some(op) && !w.done && w.status.power_request.is_none()
+        launch_selected(mut w)
+        assert w.launcher.confirm_system.is_none() && !w.done && w.status.power_request.is_none()
+    }
+}
+
+test "all System Settings sections and menu rows fit compact and wide screens" {
+    provide { linuxvt.Native, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.Unsafe, std.mem.Arena } {
+        provide { linuxvt.Driver } {
+            provide { NativeScreen } {
+                let grid = [0u32; 4]
+                assert Display.open(mut grid, 1) == 1
+                defer Display.close()
+                let cw = grid[2].to_u64()
+                let ch = grid[3].to_u64()
+                for cols in [40u64, 128u64] {
+                    let rows = if cols == 40 { 15u64 } else { 36u64 }
+                    let w = layout(cols*cw, rows*ch, cw, ch, true)
+                    w.native_desktop = true
+                    load_interface_font(mut w.client)
+                    let frame = canvas(w)
+                    open_system_menu(mut w)
+                    draw_launcher(mut frame, w)
+                    let last = menu_row(w, w.launcher.items.len()-1)
+                    assert last.y+last.h <= w.height
+                    for section in 0..6 {
+                        open_section(mut w, section)
+                        let b = settings_box(w)
+                        assert b.x+b.w <= w.width && b.y+b.h <= w.height
+                        assert !w.launcher.items.is_empty()
+                        draw_launcher(mut frame, w)
+                        for i in 0..w.launcher.items.len() { launch_move(mut w, true) }
+                        let r = setting_box(w, w.launcher.selected)
+                        assert r.y+r.h <= b.y+b.h
+                        draw_launcher(mut frame, w)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Connections returns from the Wi-Fi panel to System Settings" {
+    let w = sample()
+    open_section(mut w, 3)
+    launch_selected(mut w)
+    assert w.launcher.control == .Wifi
+    control_cancel(mut w)
+    assert in_settings(w) && w.launcher.section == 3
+}

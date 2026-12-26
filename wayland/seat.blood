@@ -229,8 +229,10 @@ priv fn axis(mut io: Stream, id: u32, version: u32, ms: u32, source: u32, value:
     if value != 0 { event(mut io, id, 4, [ms, 0, bits(value)]) }
 }
 
-pub fn Server.scroll(mut s: Server, x: i64, y: i64, source: u32, value: i64, steps: i64) {
+pub fn Server.scroll(mut s: Server, x: i64, y: i64, source: u32, value: i64, steps: i64, us: u64 = 0) {
     if !s.visible || s.active == 0 || source > 2 || (source == 0 && value == 0) { return }
+    // Several samples can arrive in one turn. Keep their spacing for fling velocity.
+    let ms = if us == 0 { s.ms } else { ((us / 1000) & 0xffffffff).to_u32() }
     s.location = .Some((x, y))
     for c in mut s.peers {
         rehit(mut c, s.active, x, y, s.ms)
@@ -238,7 +240,7 @@ pub fn Server.scroll(mut s: Server, x: i64, y: i64, source: u32, value: i64, ste
         for id in c.objects.keys_view() {
             let obj = c.objects.get(id) ?? continue
             if obj.kind != .Pointer || (obj.version < 5 && value == 0) { continue }
-            axis(mut c.io, id, obj.version, s.ms, source, value, steps)
+            axis(mut c.io, id, obj.version, ms, source, value, steps)
             if obj.version >= 5 { event(mut c.io, id, 5, []) }
         }
     }
