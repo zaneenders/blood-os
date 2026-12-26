@@ -40,6 +40,27 @@ pub extern service Tty {
     fn journal(priority: i32, format: std.ffi.CStr, ...message: std.ffi.CStr) -> i32 = "sd_journal_print";
 }
 
+/// Only the keyboard ioctls vary between a text VT and a private test PTY.
+pub service KeyDevice {
+    fn query(request: u64, mut word: u64) -> i32;
+    fn mode(value: u64) -> i32 fails { std.os.Errno };
+    fn set(request: u64, value: u64) -> i32;
+}
+
+pub layer KernelKeys: KeyDevice needs { Tty } {
+    fn query(request: u64, mut word: u64) -> i32 {
+        Tty.query(0, request, mut word)
+    }
+    fn mode(value: u64) -> i32 fails { std.os.Errno } {
+        Tty.keyboard(0, KDSKBMODE, value)?
+    }
+    fn set(request: u64, value: u64) -> i32 {
+        Tty.set(0, request, value)
+    }
+}
+
+pub layer Native = { Tty, KernelKeys }
+
 pub struct Keyboard {
     priv mode: u64 = 0, priv tty: [u32; 32] = [0u32; 32],
     priv stop: std.os.LinuxSigaction = std.os.LinuxSigaction {
@@ -48,7 +69,7 @@ pub struct Keyboard {
     priv channel: i32 = -1, priv guard: i32 = -1,
 }
 
-priv fn prepare_keys(mut k: Keyboard, mut layout: [u16]) -> i32 needs { Tty } {
+priv fn prepare_keys(mut k: Keyboard, mut layout: [u16]) -> i32 needs { Tty, KeyDevice } {
     if k.channel >= 0 { return -1 }
     // Commit the saved mode only after a complete, supported layout was read.
     k.mode = 0
@@ -56,13 +77,13 @@ priv fn prepare_keys(mut k: Keyboard, mut layout: [u16]) -> i32 needs { Tty } {
     let screen = 0u64
     let leds = 0u64
     if layout.len != 512 || Tty.foreground(0) != Tty.group() ||
-        Tty.query(0, KDGETMODE, mut screen) != 0 || screen != KD_TEXT ||
-        Tty.query(0, KDGKBMODE, mut mode) != 0 || (mode != K_XLATE && mode != K_UNICODE) ||
-        Tty.query(0, KDGKBLED, mut leds) != 0 || Tty.attributes(0, mut k.tty) != 0 { return -1 }
+        KeyDevice.query(KDGETMODE, mut screen) != 0 || screen != KD_TEXT ||
+        KeyDevice.query(KDGKBMODE, mut mode) != 0 || (mode != K_XLATE && mode != K_UNICODE) ||
+        KeyDevice.query(KDGKBLED, mut leds) != 0 || Tty.attributes(0, mut k.tty) != 0 { return -1 }
     for i in 0..512u64 {
         // kbentry is a table byte, an index byte and a little-endian u16.
         let entry = (i / 128) | ((i % 128) << 8)
-        if Tty.query(0, KDGKBENT, mut entry) != 0 { return -1 }
+        if KeyDevice.query(KDGKBENT, mut entry) != 0 { return -1 }
         let value = (entry >> 16).to_u16()
         let kind = value >> 8
         if kind == 4 || kind == 13 { return -1 } // Requires the kernel compose engine.
@@ -72,9 +93,9 @@ priv fn prepare_keys(mut k: Keyboard, mut layout: [u16]) -> i32 needs { Tty } {
     leds.to_i32()
 }
 
-priv fn keyboard_mode(mode: u64) -> bool needs { Tty } {
+priv fn keyboard_mode(mode: u64) -> bool needs { KeyDevice } {
     loop {
-        let result = try { Tty.keyboard(0, KDSKBMODE, mode)? } catch {
+        let result = try { KeyDevice.mode(mode)? } catch {
             std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false },
         }
         return result == 0
@@ -93,9 +114,9 @@ priv fn needs_recovery(fd: i32) -> bool needs { std.os.Libc } {
     }
 }
 
-pub fn Keyboard.restore(k: Keyboard) -> i32 needs { Tty } {
+pub fn Keyboard.restore(k: Keyboard) -> i32 needs { Tty, KeyDevice } {
     let current = 0u64
-    let ok = Tty.query(0, KDGKBMODE, mut current) == 0 &&
+    let ok = KeyDevice.query(KDGKBMODE, mut current) == 0 &&
         ((current != K_MEDIUMRAW && current != K_OFF) || keyboard_mode(k.mode))
     let restored = Tty.apply(0, 0, k.tty) == 0
     if ok && restored { 0 } else { 1 }
@@ -129,7 +150,7 @@ priv fn finish_guard(mut k: Keyboard, normal: bool) -> bool needs { Tty, std.os.
 @derive(Copy)
 pub enum KeyStart { Ready, Failed, Recover }
 
-pub fn Keyboard.start(mut k: Keyboard) -> KeyStart needs { Tty, std.os.Libc } {
+pub fn Keyboard.start(mut k: Keyboard) -> KeyStart needs { Tty, KeyDevice, std.os.Libc } {
     let current = [0u32; 32]
     // c_lflag must have ISIG, ICANON and ECHO cleared by the host.
     if k.channel >= 0 || (k.mode != K_XLATE && k.mode != K_UNICODE) || Tty.foreground(0) != Tty.group() ||
@@ -166,7 +187,7 @@ pub fn Keyboard.start(mut k: Keyboard) -> KeyStart needs { Tty, std.os.Libc } {
     .Failed
 }
 
-pub fn Keyboard.leave(mut k: Keyboard) -> bool needs { Tty, std.os.Libc } {
+pub fn Keyboard.leave(mut k: Keyboard) -> bool needs { Tty, KeyDevice, std.os.Libc } {
     if k.channel < 0 { return true }
     let ok = keyboard_mode(k.mode)
     let recovered = finish_guard(mut k, ok)
@@ -174,7 +195,7 @@ pub fn Keyboard.leave(mut k: Keyboard) -> bool needs { Tty, std.os.Libc } {
     ok || recovered
 }
 
-pub fn Keyboard.prepare(mut k: Keyboard) -> (i32, [u16; 512]) needs { Tty } {
+pub fn Keyboard.prepare(mut k: Keyboard) -> (i32, [u16; 512]) needs { Tty, KeyDevice } {
     let table = [0u16; 512]
     let flags = prepare_keys(mut k, mut table)
     (flags, table)
@@ -182,6 +203,6 @@ pub fn Keyboard.prepare(mut k: Keyboard) -> (i32, [u16; 512]) needs { Tty } {
 
 pub fn Keyboard.active(k: Keyboard) -> bool { k.channel >= 0 }
 
-pub fn activate(number: u32) -> i32 needs { Tty } { Tty.set(0, VT_ACTIVATE, number.to_u64()) }
-pub fn leds(flags: u8) -> i32 needs { Tty } { Tty.set(0, KDSKBLED, flags.to_u64()) }
+pub fn activate(number: u32) -> i32 needs { KeyDevice } { KeyDevice.set(VT_ACTIVATE, number.to_u64()) }
+pub fn leds(flags: u8) -> i32 needs { KeyDevice } { KeyDevice.set(KDSKBLED, flags.to_u64()) }
 pub fn journal(message: std.ffi.CStr) needs { Tty } { let _ = Tty.journal(5, c"%s", message) }

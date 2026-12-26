@@ -1,61 +1,15 @@
-/// Keep the actual compositor, console guard and PTYs. In a temporary build
-/// redirect VT requests and scanout to the test fixtures.
 namespace desktop
 
-priv fn checked(cmd: std.sys.Command) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let result = std.sys.Process.run_status(cmd)?
-    if !(result.status is .Code { code: 0 }) {
-        std.sys.Stdio.eprintln(result.stdout)
-        std.sys.Stdio.eprintln(result.stderr)
-        fail std.sys.io(.Invalid, cmd.program)
+test "the desktop and greeter exclude simulator devices and private PAM setup" {
+    provide { std.sys.SystemFs } {
+        for program in ["bin/blood-os", "bin/blood-greeter"] {
+            let binary = std.sys.Fs.read(program)?
+            for marker in ["BLOOD_OS_TEST_DISPLAY_FAILURE", "BLOOD_OS_TEST_COLD_PANEL",
+                "BLOOD_REX_TEST_DENY", "BLOOD_REX_TEST_POINTER", "pam_start_confdir"] {
+                assert std.bytes.find(binary.view_of(), 0, binary.len(), marker) == binary.len()
+            }
+        }
     }
-}
-
-priv fn prepare_simulator(home: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
-{
-    let dest = "$home/compositor"
-    let copy = std.sys.command("cp")
-    copy.args = ["-R", "compositor", "graphics", "login", "rex", "linuxvt", "shell", "bsh_tools", "wayland", "tailnet", "workspace.blood", "pkg", home.clone()]
-    checked(copy)?
-    let keys = std.sys.command("loadkeys")
-    keys.args = ["-b", "defkeymap"]
-    keys.stdout = .File { path: "$home/layout" }
-    checked(keys)?
-    let tests = "rex/tests"
-    let _ = std.sys.Fs.copy_file("platform/desktop/virtual_display.blood", "$dest/virtual_display.blood")?
-    for file in ["virtual_console.blood", "virtual_pointer.blood"] {
-        let source = std.sys.Fs.read_text("$tests/fixtures/$file")?
-        let text = source.replace("namespace blood_rex", "namespace desktop")
-            .replace("w.pointer.x", "w.px").replace("w.pointer.y", "w.py")
-        std.sys.write_text("$dest/$file", text)?
-    }
-    let main = std.sys.Fs.read_text("$dest/main.blood")?
-    let client = main.replace("LinuxPointer, KeyboardDriver, NativeScreen", "VirtualPointer, KeyboardDriver, VirtualScreen")
-    // A simulated console has no physical radios. Keep status deterministic
-    // for its pixel-for-pixel screenshot and isolate it from the system bus.
-    let simulated = client.replace("radio_turn(mut radios, mut w, rendered)",
-        "radio_turn(mut radios, mut w, rendered, \"./mock-radio\", false)")
-    if client == main || simulated == client { fail std.sys.io(.Invalid, "console fixture") }
-    std.sys.write_text("$dest/main.blood", simulated)?
-    for file in ["keyboard.blood", "package.blood"] {
-        let path = "$home/linuxvt/input/$file"
-        let source = std.sys.Fs.read_text(path)?
-        let fixture = source.replace("\"ioctl\"", "\"blood_rex_console_test_ioctl\"")
-        if source == fixture { fail std.sys.io(.Invalid, path) }
-        std.sys.write_text(path, fixture)?
-    }
-}
-
-priv fn build_simulator(home: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
-{
-    prepare_simulator(home)?
-    let build = std.sys.command("blood")
-    build.args = ["build", "--dev", "desktop.main", "-o", "simulator"]
-    build.cwd = home.clone()
-    build.timeout_ns = 120_000_000_000
-    checked(build)?
 }
 
 priv fn wait_path(path: str) needs { std.sys.Fs, std.sys.SleepSys } fails { std.sys.IoError } {
@@ -182,7 +136,7 @@ priv fn exercise_console(home: str, failure: str)
     assert !std.sys.Fs.exists(display)?
     assert std.sys.Fs.read("$home/mode")?[0] == 3
     let tty = std.os.SockValue { bytes: [0; 128] }
-    let _ = std.os.Libc.ioctl(job.wait_handle().as_raw_fd() ?? -1, 0x5401, mut tty)?
+    let _ = std.os.Libc.ioctl(job.raw_fd(), 0x5401, mut tty)?
     assert (tty.load_u32_le(12) & 11) == 11
 }
 
@@ -222,7 +176,7 @@ test "simulated console restores the keyboard on startup failures and after live
         defer std.test.TempDir.close_quiet(move dir)
         let home = dir.path()
         try {
-            build_simulator(home)?
+            simulator.build(home, .Desktop)?
             exercise_index(home)?
             for stage in ["open", "start", ""] { exercise_console(home, stage)? }
             if std.sys.Env.var("BLOOD_TEST_LADYBIRD") == .Some("1") { exercise_wayland_console(home)? }

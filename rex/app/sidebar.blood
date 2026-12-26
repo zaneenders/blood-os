@@ -391,7 +391,7 @@ priv fn new_sidebar_session(mut w: Workspace, keep_open: bool, group: bool = fal
 }
 
 priv fn sidebar_key(mut w: Workspace, code: u32, mods: u8, kind: u8) {
-    if !w.sidebar.entries.is_empty() && window_modifier(mods) &&
+    if !w.sidebar.entries.is_empty() && console.window_modifier(mods) &&
         code >= '1' && code <= '9' && kind == terminal.KEY_PRESS {
         browse_slot(mut w, code.to_u64() - 48)
         return

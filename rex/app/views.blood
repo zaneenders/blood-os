@@ -55,7 +55,7 @@ priv struct Workspace {
     priv console: bool = false,
     priv cell_width: u64 = 8,
     priv cell_height: u64 = 16,
-    priv local_images: Option<ui.terminal.KittyTransferLimits> = .None,
+    priv local_images: Option<kitty.policy.Limits> = .None,
     priv native_images: bool = false,
     priv graphics: Graphics = Graphics {},
     priv mouse: bool = true,

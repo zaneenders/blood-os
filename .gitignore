@@ -1,7 +1,5 @@
 **/.blood/
 /bin/
-/pkg/
-/compositor/platform/
 
 # Local previews can display the login name and live terminal contents.
 /*.png

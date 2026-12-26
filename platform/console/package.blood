@@ -1,0 +1,12 @@
+Package {
+    name: "console"
+    src: "."
+    deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "blood_rex_console_*", "libinput_*", "udev_*", "sd_bus_*", "sd_pid_get_session",
+            "sd_session_*", "getpgrp", "tcgetpgrp", "ioctl", "stat", "calloc", "free", "strcmp"
+        ]
+        linux: Link { libs: ["input", "udev", "systemd"] }
+    }
+}

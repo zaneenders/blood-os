@@ -22,10 +22,10 @@ If your existing `/etc/systemd/system/getty@tty1.service.d/80-blood-graphical.co
 
 ### Build and test
 
-From the Blood OS root, run the [bootstrap](../GUIDE.md#build-and-verify). The greeter uses the same graphics and input libraries as Blood Rex plus the system’s Linux-PAM library. The [Figtree](https://github.com/erikdkennedy/figtree) typeface and its [OFL license](assets/OFL.txt) are bundled as private assets.
+From the Blood OS root, follow the [build instructions](../GUIDE.md#build-and-verify). The greeter uses the same graphics and input libraries as Blood Rex plus the system’s Linux-PAM library. The [Figtree](https://github.com/erikdkennedy/figtree) typeface and its [OFL license](assets/OFL.txt) are bundled as private assets.
 
 ```console
-(cd bootstrap && blood run main.blood)
+blood pkg fetch
 blood build --release blood_rex.main -o bin/blood-rex
 blood build --release desktop.main -o bin/blood-os
 blood build --release desktop.greeter_main -o bin/blood-greeter

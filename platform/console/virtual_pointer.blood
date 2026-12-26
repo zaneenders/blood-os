@@ -1,8 +1,8 @@
 /// Only linked by the private VT tests. Read two-byte input records from a
 /// pipe in place of logind. All pointer motion and scrolling run in the client.
-namespace blood_rex
+namespace console
 
-priv layer VirtualPointer: PointerSys needs { std.os.Libc, std.sys.Env } {
+pub layer VirtualPointer: PointerSys needs { std.os.Libc, std.sys.Env } {
     fn open(mut s: PointerSeat) -> bool {
         let .Some(source) = std.sys.Env.var("BLOOD_REX_TEST_POINTER") else { return true }
         let fd = std.num.parse_i32(source) ?? -1
@@ -12,23 +12,25 @@ priv layer VirtualPointer: PointerSys needs { std.os.Libc, std.sys.Env } {
     }
     fn close(mut s: PointerSeat) { s.input = 0 }
     fn fd(s: PointerSeat) -> i32 { if s.input == 0 { -1 } else { s.input.to_i32() } }
-    fn read(mut s: PointerSeat, mut w: Workspace, mods: u8) {
-        if s.input == 0 { return }
+    fn dispatch(mut s: PointerSeat) -> bool { true }
+    fn next(s: PointerSeat, frame: PointerFrame) -> Option<PointerReport> {
+        if s.input == 0 { return .None }
         let buf = [0u8; 2]
         while (std.os.Libc.read(s.input.to_i32(), mut buf) ?? 0) == 2 {
             let delta = buf[1].to_i8().to_f64()
             let event: PointerReport = match buf[0] {
                 'x' => .Motion { x: delta, y: 0.0, absolute: false },
                 'y' => .Motion { x: 0.0, y: delta, absolute: false },
-                'X' => .Motion { x: (buf[1].to_u64() * w.cell_width).to_f64(), y: w.pointer.y, absolute: true },
-                'Y' => .Motion { x: w.pointer.x, y: (buf[1].to_u64() * w.cell_height).to_f64(), absolute: true },
+                'X' => .Motion { x: (buf[1].to_u64() * frame.cell_width).to_f64(), y: frame.y, absolute: true },
+                'Y' => .Motion { x: frame.x, y: (buf[1].to_u64() * frame.cell_height).to_f64(), absolute: true },
                 'd' | 'u' => .Button { code: 0x110 + buf[1].to_u32(), down: buf[0] == 'd' },
                 'w' => .Wheel(delta),
                 'f' => .Scroll { value: delta, finger: true },
                 'r' => .Reset,
                 _ => continue,
             }
-            pointer_report(mut w, event, mods)
+            return .Some(event)
         }
+        .None
     }
 }

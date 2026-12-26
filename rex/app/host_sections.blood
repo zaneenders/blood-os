@@ -321,8 +321,9 @@ priv fn finish_section(mut panel: Sidebar, job: DirectoryJob, ok: bool, current:
     build_directory(mut panel, current)
     // A background reply can add rows beneath the pointer. Retain controls
     // only if it still points at the same saved host.
-    if panel.hover is .Some(at) && at < panel.entries.len() && panel.entries[at].kind is .Host &&
-        panel.entries[at].id == panel.hover_block { return }
+    if panel.hover is .Some(at) {
+        if at < panel.entries.len() && panel.entries[at].kind is .Host && panel.entries[at].id == panel.hover_block { return }
+    }
     panel.hover = .None
     panel.part = .None
 }

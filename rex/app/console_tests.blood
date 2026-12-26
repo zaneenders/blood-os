@@ -1,7 +1,7 @@
 namespace blood_rex
 
-priv fn test_console() -> ConsoleKeys {
-    let k = ConsoleKeys { active: true }
+priv fn test_console() -> console.Keys {
+    let k = console.Keys { active: true }
     for i in 0..10u64 {
         k.layout[2 + i] = "1234567890".byte(i).to_u16()
         k.layout[130 + i] = "!@#$%^&*()".byte(i).to_u16()
@@ -15,23 +15,23 @@ priv fn test_console() -> ConsoleKeys {
     k
 }
 
-priv fn console_bytes(mut k: ConsoleKeys, mut w: Workspace, data: [u8]) {
+priv fn console_bytes(mut k: console.Keys, mut w: Workspace, data: [u8]) {
     for byte in data {
-        if console_event(mut k, byte) is .Key { code, mods, kind, shifted } {
+        if console.event(mut k, byte) is .Key { code, mods, kind, shifted } {
             handle_key(mut w, code, mods, kind, shifted)
         }
     }
 }
 
 test "native detach preserves earlier keys and ignores the rest of the read" {
-    provide { vtinput.Tty, std.os.Libc } {
+    provide { vtinput.Native, std.os.Libc } {
         provide { KeyboardDriver } {
             let k = test_console()
             k.layout[27] = ']'
             let w = pair()
             w.rex = true
             // A, Ctrl+], B, Enter. Only the first keystroke belongs to the shell.
-            console_input(mut k, mut w, b"\x1e\x9e\x1d\x1b\x9b\x9d\x30\xb0\x1c\x9c")
+            console.input(mut k, mut w, b"\x1e\x9e\x1d\x1b\x9b\x9d\x30\xb0\x1c\x9c")
             assert w.done && w.detach_requested
             assert (w.views[0].tx.to_str() ?? "") == "a"
         }
@@ -53,17 +53,17 @@ test "physical Command+0 toggles once in a Kitty application, leaving plain zero
 }
 
 test "physical Command slash consumes repeats until slash is released" {
-    provide { vtinput.Tty, std.os.Libc } {
+    provide { vtinput.Native, std.os.Libc } {
         provide { KeyboardDriver } {
             let k = test_console()
             k.layout[53] = '/'
             let w = pair()
             w.rex = true
-            console_input(mut k, mut w, b"\x7d\x35\x35\xfd\x35\xb5")
+            console.input(mut k, mut w, b"\x7d\x35\x35\xfd\x35\xb5")
             assert w.sidebar.open
-            console_input(mut k, mut w, b"\x7e\x35\xfe\x35\xb5")
+            console.input(mut k, mut w, b"\x7e\x35\xfe\x35\xb5")
             assert !w.sidebar.open && w.views[0].tx.is_empty()
-            console_input(mut k, mut w, b"\x35\xb5")
+            console.input(mut k, mut w, b"\x35\xb5")
             assert (w.views[0].tx.to_str() ?? "") == "/"
         }
     }
@@ -108,9 +108,9 @@ test "extended keycode fragments never act as Command releases" {
 
 test "Alt+Fn still selects a virtual console and releases tracked modifiers" {
     let k = test_console()
-    let _ = console_event(mut k, 56)
-    let _ = console_event(mut k, 29)
-    assert console_event(mut k, 60) is .Activate(2)
-    assert console_mods(k) == 0
-    assert console_event(mut k, 2) is .Key { code: '1', mods: 0, .. }
+    let _ = console.event(mut k, 56)
+    let _ = console.event(mut k, 29)
+    assert console.event(mut k, 60) is .Activate(2)
+    assert console.mods(k) == 0
+    assert console.event(mut k, 2) is .Key { code: '1', mods: 0, .. }
 }

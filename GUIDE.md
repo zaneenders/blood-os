@@ -6,11 +6,10 @@ Blood OS is a Linux desktop prototype written in Blood. Graphical sign-in on tty
 
 Blood OS runs on an existing Linux installation. You can try the GUI without changing how your machine boots or signs in.
 
-1. Install [Blood](https://github.com/anomalyco/blood#get-started) and the [build dependencies](#build-and-verify). Run the following commands from the root of your Blood OS checkout as your regular user. Skip the clone if you already have the Blood source at `../blood` or have set `BLOOD_SOURCE`.
+1. Install [Blood](https://github.com/anomalyco/blood#get-started) 0.0.23 and the [build dependencies](#build-and-verify). Run these commands as your regular user from the Blood OS root.
 
    ```console
-   git clone https://github.com/anomalyco/blood.git ../blood
-   (cd bootstrap && blood run main.blood)
+   blood pkg fetch
    blood build --release desktop.main -o bin/blood-os
    ```
 
@@ -34,10 +33,12 @@ Blood OS runs on an existing Linux installation. You can try the GUI without cha
 
 ### Update an existing desktop
 
-After updating your checkout, rerun bootstrap and rebuild the desktop. The last command updates a copied installation and skips a link that already points to this build. Start a new desktop session to use the update. The greeter can stay installed.
+If you used the old bootstrap, move the generated `compositor/platform/` and `pkg/` directories outside this checkout once. Keep any local edits for comparison. Old files under `compositor/platform/` would otherwise load alongside the new sources.
+
+After updating the checkout, fetch the locked dependencies and rebuild. The last command updates a copied installation and skips a link that already points to this build. Start a new desktop session to use the update. The greeter can stay installed.
 
 ```console
-(cd bootstrap && blood run main.blood)
+blood pkg fetch
 blood build --release desktop.main -o bin/blood-os
 test bin/blood-os -ef "$HOME/.local/bin/blood-os" || install -Dm755 bin/blood-os "$HOME/.local/bin/blood-os"
 ```
@@ -287,7 +288,7 @@ bin/blood-os --gpu-preview wallpaper.png
 
 The [Blood graphics package](graphics/gpu.blood) opens a DRM render node through GBM and creates a surfaceless EGL context for OpenGL ES 3. When no photo loads, the shader draws the mountain background once at startup. The desktop reads the result into the CPU canvas and releases the GPU context. The CPU composites the window, controls and pointer for DRM/KMS output. If GPU rendering fails, the desktop draws the wallpaper on the CPU. The GPU preview reports the renderer and requires hardware rendering.
 
-Blood OS and the greeter use [linuxvt](linuxvt/) for display ownership, VT switching and font rendering. The desktop supplies glyphs to the embedded Rex window. The separate `blood-rex` executable draws through a terminal and shares only the [VT input driver](linuxvt/input/) with the desktop. It needs no DRM device or display privileges.
+Blood OS and the greeter use [linuxvt](linuxvt/) for display ownership, VT switching and font rendering. The desktop supplies glyphs to the embedded Rex window. The separate `blood-rex` executable draws through a terminal and shares the [VT input driver](linuxvt/input/) and [console package](platform/console/) with the desktop. It needs no DRM device or display privileges.
 
 ## Reproduce the preview
 
@@ -372,11 +373,25 @@ BLOOD_REX_HOST_AGENT="$ui" BLOOD_NO_VERDICT_CACHE=1 \
 runner=$!
 ```
 
+## Project layout
+
+[workspace.blood](workspace.blood) lists the local packages. Each package declares its dependencies in `package.blood`. The compositor has separate entry points for the desktop, greeter and simulators.
+
+| Area | Where to work |
+| --- | --- |
+| Desktop and sign-in | [compositor/](compositor/) owns the desktop, display and [greeter](compositor/signin/). [login/](login/) starts the login session. |
+| Applications | [rex/app/](rex/app/) provides the embedded and standalone Rex client. [shell/](shell/) contains Blood Shell and its [prompt and search tools](shell/tools/). |
+| Display and input | [graphics/](graphics/), [linuxvt/](linuxvt/) and [wayland/](wayland/) handle rendering, Linux virtual terminals and the Wayland server. |
+| Shared Linux code | [platform/](platform/README.md) contains the console, PTY and Kitty graphics packages. Its [simulator](platform/simulator/) supports desktop and [Rex integration tests](rex/tests/). |
+| Networking | [tailnet/](tailnet/GUIDE.md) builds the desktop helper. [tailnet/wireguard/](tailnet/wireguard/) has its own workspace and lockfile. |
+
+Declare libraries from Blood with `source: .Blood`. After changing dependencies, run `blood pkg lock` and commit [package.lock](package.lock) with the manifests. Use `blood pkg why vt` to see which packages depend on `vt` and which revision they use.
+
 ## Build and verify
 
-Build on little-endian 64-bit Linux with Blood 0.0.21, Git, tar and Clang. The Blood Rex client, console driver and fixtures live in this repository. Install the separate [Rex](https://www.superlogical.com/rex/docs) CLI and server for persistent sessions, the live desktop preview and integration tests.
+Build on little-endian 64-bit Linux with Blood 0.0.23, Git and Clang. The Blood Rex client, console driver and fixtures live in this repository. Install the separate [Rex](https://www.superlogical.com/rex/docs) CLI and server for persistent sessions, the live desktop preview and integration tests.
 
-Bootstrap reads the packages pinned in [bootstrap/main.blood](bootstrap/main.blood) from a local [Blood](https://github.com/anomalyco/blood) Git checkout. From the Blood OS root, run `git clone https://github.com/anomalyco/blood.git ../blood` once, or set `BLOOD_SOURCE` to the absolute path of an existing checkout containing the pinned commit. A shallow clone may lack that commit.
+[workspace.blood](workspace.blood) pins the compiler. If you have another version installed, run `blood toolchain install 0.0.23`. The first `blood pkg fetch` downloads the libraries in [package.lock](package.lock) to Blood’s cache. You can skip cloning the Blood source repository. Once the cache is populated, `blood pkg fetch --offline` verifies the dependencies without network access.
 
 Install the development files for libdrm, GBM, EGL, GLESv2 with ES 3 support, FreeType, Fontconfig, libinput, libudev, libsystemd and PAM. The desktop needs a monospace font. The [Blood Shell](shell/README.md) editor uses Blood's terminal and TUI packages. The [Linux PTY backend](platform/README.md) uses glibc 2.36 or newer for pidfds. The console tests also use kbd's `loadkeys`.
 
@@ -386,23 +401,15 @@ On Arch Linux with a working graphics stack, these packages cover the common bui
 sudo pacman -S --needed git tar clang bash kbd libdrm libglvnd freetype2 fontconfig harfbuzz noto-fonts-emoji libinput systemd-libs pam
 ```
 
-For the full build and test suite, run these commands from the repository root.
+For the full build and test suite, run [the verification script](tools/verify.blood) from the repository root.
 
 ```console
-(cd bootstrap && blood run main.blood)
-blood build --release desktop.main -o bin/blood-os
-blood build --release desktop.greeter_main -o bin/blood-greeter
-blood build --release blood_login.main -o bin/blood-login
-blood build --release blood_rex.main -o bin/blood-rex
-blood build --release blood_rex_pty.main -o bin/blood-rex-probe
-blood build --release blood_shell.main -o bin/bsh
-blood test --release pkg/time pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app --timeout 180
-BLOOD_NO_VERDICT_CACHE=1 blood test --release rex/tests --timeout 180
-blood check pkg/time pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app rex/tests
-blood lint pkg/time pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app rex/tests
+blood run tools/verify.blood
 ```
 
-Bootstrap stages the pinned libraries and the [Blood platform adapters](platform/README.md) in `pkg/`. It also stages shared input files from `rex/app/` and desktop display files from `platform/desktop/` into `compositor/platform/`. Both generated directories are ignored. Rerun bootstrap after editing an adapter. The tests exercise the release binaries with private PTYs and Rex servers and build separate simulators with fake displays and input devices.
+The script fetches dependencies, builds all seven release binaries in `bin/`, runs the release tests with cached verdicts disabled, then runs `blood check` and `blood lint`. It prints each command and stops on the first failure. If you linked installed commands to `bin/`, the next launch uses the new build.
+
+The tests exercise the release binaries with private PTYs and Rex servers. The [console simulators](platform/simulator/) build separate executables with virtual input and display devices.
 
 Set `BLOOD_TEST_CHROMIUM=1` to test Chromium launch, focus, tiling and previews with an isolated profile. To exercise the installed Ladybird through both the Wayland display and the terminal renderer, set `BLOOD_TEST_LADYBIRD=1` and `BLOOD_NO_VERDICT_CACHE=1` for the compositor and Rex tests. Both use local pages and temporary browser profiles.
 

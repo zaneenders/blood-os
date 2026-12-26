@@ -454,7 +454,7 @@ priv fn native_sidebar(mut c: Canvas, panel: Sidebar, cols: u64, rows: u64, firs
         }
         if desktop && heading && item.group.is_empty() && (item.label == "SESSIONS" || item.label == "Local") {
             let local = item.label == "Local" || !attached
-            let name = if local { "Local" } else { title.clone() }
+            let name = if local { "Local" } else { title }
             rail_icon(mut c, if local { .Computer } else { .Globe }, x+width*27/218, mid, RAIL_MUTED, pitch*9/16)
             rail_line(mut c, x+width*46/218, mid-c.ch/2, cols-6, name, "", RAIL_MUTED, true)
             if local && panel.hover == .Some(index) && panel.query.is_empty() && !panel.activity_view {

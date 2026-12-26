@@ -1,8 +1,12 @@
 Workspace {
+    toolchain: "0.0.23"
     members: [
-        "compositor", "graphics", "login", "linuxvt", "linuxvt/input", "rex/app", "rex/tests", "shell", "wayland", "tailnet",
-        "pkg/pty", "pkg/vt", "pkg/ui/tokens", "pkg/ansi", "pkg/terminal", "pkg/image", "pkg/verify",
-        "pkg/ui/terminal", "pkg/http", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/tar",
-        "pkg/tui", "pkg/ui/doc", "pkg/fuzzy", "pkg/kitty", "pkg/time", "bsh_tools"
+        "compositor", "graphics", "linuxvt", "linuxvt/input", "login",
+        "platform/console", "platform/kitty", "platform/kitty/policy", "platform/pty", "platform/simulator",
+        "rex/app", "rex/tests", "shell", "shell/tools", "tailnet", "wayland"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

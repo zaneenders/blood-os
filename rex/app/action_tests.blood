@@ -46,7 +46,7 @@ test "keymap preserves priorities, prefixes, physical keys and one-shot exclusiv
 }
 
 test "VT positions survive a non-US layout, modifier release and deferred Lua keys" {
-    provide { vtinput.Tty, std.os.Libc } {
+    provide { vtinput.Native, std.os.Libc } {
         provide { KeyboardDriver } {
             let k = test_console()
             // The Q and A positions produce a and q on this layout.
@@ -58,11 +58,11 @@ test "VT positions survive a non-US layout, modifier release and deferred Lua ke
             w.actions.keys = parse_keymap(std.json.Value.parse(r#"{"bindings":[
                 {"keys":["cmd+[KeyQ]"],"action":"client.palette"},
                 {"keys":["ctrl+[KeyA]"],"action":"client.key.forward"}]}"#)?)
-            console_input(mut k, mut w, b"\x7d\x10\xfd\x10\x90")
+            console.input(mut k, mut w, b"\x7d\x10\xfd\x10\x90")
             assert actions_open(w) && w.actions.menu.query.is_empty()
-            console_input(mut k, mut w, b"\x01\x81")
+            console.input(mut k, mut w, b"\x01\x81")
             server_action(mut w, "test", .Null, "key")
-            console_input(mut k, mut w, b"\x1d\x1e\x9e\x9d")
+            console.input(mut k, mut w, b"\x1d\x1e\x9e\x9d")
             assert has_deferred(w.actions.deferred)
             w.actions.waiting = false
             replay_action_input(mut w)

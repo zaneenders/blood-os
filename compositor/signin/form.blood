@@ -177,7 +177,7 @@ priv fn form_key(mut s: SignIn, mut field: [u8], code: u32, mods: u8, kind: u8, 
     }
 }
 
-priv fn form_pointer(mut s: SignIn, mut field: [u8], report: PointerReport) needs { PrivateInput } {
+priv fn form_pointer(mut s: SignIn, mut field: [u8], report: console.PointerReport) needs { PrivateInput } {
     match report {
         .Reset => { s.down = .None; s.redraw = true },
         .Motion { x, y, absolute } => {

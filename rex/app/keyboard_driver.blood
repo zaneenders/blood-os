@@ -1,12 +1,12 @@
 namespace blood_rex
 
-priv fn shutdown_keyboard(move state: std.sync.Mutex<vtinput.Keyboard>) needs { vtinput.Tty, std.os.Libc } {
+priv fn shutdown_keyboard(move state: std.sync.Mutex<vtinput.Keyboard>) needs { vtinput.Tty, vtinput.KeyDevice, std.os.Libc } {
     let k = std.sync.Mutex.into_inner(move state)
     let _ = k.leave()
 }
 
 /// A text client only needs keyboard recovery on guard EOF.
-priv layer KeyboardDriver: ConsoleSys needs { vtinput.Tty, std.os.Libc } {
+priv layer KeyboardDriver: console.Keyboard needs { vtinput.Tty, vtinput.KeyDevice, std.os.Libc } {
     let state: std.sync.Mutex<vtinput.Keyboard> = std.sync.Mutex.new(vtinput.Keyboard.new())
     defer shutdown_keyboard(move state)
     fn prepare(mut layout: [u16]) -> i32 {

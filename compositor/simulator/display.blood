@@ -3,15 +3,25 @@
 namespace desktop
 
 priv layer VirtualScreen: Display needs { linuxvt.Console, std.sys.Env, std.sys.Fs } {
+    let probes: std.sync.Mutex<u32> = std.sync.Mutex.new(0u32)
     fn open(mut grid: [u32], preview: u32) -> i32 {
         let failure = std.sys.Env.var("BLOOD_OS_TEST_DISPLAY_FAILURE") ?? ""
         if failure == "open" || preview != 0 { return 0 }
+        // A cold panel has no output on the first probe. The second reaches
+        // modesetting with a live keyboard guard, then fails once.
+        if std.sys.Env.var("BLOOD_OS_TEST_COLD_PANEL") == .Some("1") {
+            let attempt = probes.with { mut count => count += 1; count }
+            if attempt == 1 { return 0 }
+        }
         if !linuxvt.Console.offscreen(mut grid, 1280, 800, 20) { return 0 }
         grid[0] = grid[2] * 80
         grid[1] = grid[3] * 24
         1i32
     }
-    fn start() -> i32 { if (std.sys.Env.var("BLOOD_OS_TEST_DISPLAY_FAILURE") ?? "") == "start" { 0 } else { 1 } }
+    fn start() -> i32 {
+        if std.sys.Env.var("BLOOD_OS_TEST_DISPLAY_FAILURE") == .Some("start") { return 0 }
+        if (probes.with { mut count => count == 2 }) { 0i32 } else { 1i32 }
+    }
     fn poll() -> i32 { 0 }
     fn close() { linuxvt.Console.close() }
     fn glyph(mut pixels: [u32], stride: u32, x: u32, y: u32, cp: u32, fg: u32, style: u32) {
@@ -29,4 +39,14 @@ priv fn test_frame(pixels: [u32], stride: u32) needs { std.sys.Fs } {
     frame.push_u32_le((pixels.len / stride.to_u64() / 24).to_u32())
     for pixel in pixels { frame.push_u32_le(pixel) }
     let _ = std.sys.Fs.write_atomic("frame.rgb", frame.view_of()) ?? ()
+}
+
+pub fn desktop.simulator.main() -> u8 {
+    provide { DesktopHost, std.Unsafe, std.mem.Arena } {
+        provide { linuxvt.Simulated } {
+            provide { linuxvt.Driver } {
+                provide { console.VirtualPointer, KeyboardDriver, VirtualScreen } { start_desktop(.Disabled) }
+            }
+        }
+    }
 }

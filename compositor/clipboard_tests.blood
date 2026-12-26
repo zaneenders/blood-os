@@ -74,7 +74,7 @@ test "physical Command shortcuts translate for the focused Wayland app without l
                 let w = sample()
                 w.way.enabled = true
                 w.way.shown = true
-                let keys = ConsoleKeys {}
+                let keys = console.Keys {}
                 keys.layout[46] = 0x0b63
                 keys.layout[47] = 0x0b76
                 keys.layout[45] = 0x0b78
@@ -83,7 +83,7 @@ test "physical Command shortcuts translate for the focused Wayland app without l
                 assert w.way.events[1] is .Key { evdev: 46, mods: 4 }
                 assert w.way.events[2] is .Key { evdev: 47, mods: 4 }
                 assert w.way.events[3] is .Key { evdev: 45, mods: 4 }
-                assert console_mods(keys) == 0
+                assert console.mods(keys) == 0
             }
         }
     }

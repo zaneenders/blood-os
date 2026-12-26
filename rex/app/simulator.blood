@@ -1,0 +1,13 @@
+/// Separate build entry. It uses the real PTY, parser, client and console guard.
+namespace blood_rex
+
+pub fn blood_rex.simulator.main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, vtinput.Tty,
+        std.os.ExitCleanup, terminal.HostSys, pty.PtySys, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live,
+        std.sys.TlsRoots.Live, std.sys.SystemFs } {
+        std.sys.Process.ignore_sigpipe()
+        provide { vtinput.VirtualKeys, console.VirtualPointer } {
+            provide { KeyboardDriver } { run(std.os.args()) }
+        }
+    }
+}

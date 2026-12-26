@@ -1,21 +1,20 @@
-# Blood platform adapters
+# Blood OS platform packages
 
-Bootstrap copies the [desktop screen and pointer adapters](desktop/) and shared Rex input code into `compositor/platform/`. The virtual display in `desktop/` is used only by the compositor and greeter tests. The standalone Rex client uses the [VT keyboard driver](../linuxvt/input/) and writes to its host terminal.
+The desktop, Rex and their tests compile these packages directly. Edit the files here and run Blood from the repository root.
 
-The [bootstrap](../bootstrap/main.blood) reads a pinned Git revision from `../blood` or `BLOOD_SOURCE`. It extracts the needed Blood packages and their notices into the ignored `pkg/` directory. It never edits the source checkout. Run it from the Blood OS root after editing files here.
+| Package | Responsibility |
+| --- | --- |
+| [console](console/) | Decode keyboard events, manage logind device leases and deliver libinput pointer reports to the desktop and Rex. |
+| [pty](pty/) | Spawn a process with a controlling terminal, own its master descriptor and [reap the session](pty/session.blood). |
+| [kitty.policy](kitty/policy/) | Validate graphics transfer requests and [paths](kitty/policy/paths.blood) before file access. |
+| [kitty](kitty/) | Read approved Kitty graphics payloads from files and shared memory. |
+| [simulator](simulator/) | Prepare private test builds with virtual keyboards, pointers and displays. |
 
-```console
-(cd bootstrap && blood run main.blood)
-```
+The [desktop](../compositor/screen.blood) owns the display, keyboard guard and [cursor](../compositor/arrow.blood). Standalone Rex uses the [VT keyboard driver](../linuxvt/input/) and writes to its host terminal. The greeter supplies [restricted device callbacks](../compositor/signin/pointer.blood) for the period before a user session exists.
 
-| Component | Reused from Blood | Supplied by Blood OS |
-| --- | --- | --- |
-| [Shell prompt](../shell/prompt.blood) | `terminal` input decoding, `tui.TextInputState`, `ui.tokens` cell widths, `std.os` terminal restoration | History, search, completion, inline rendering and handoff to foreground commands |
-| [PTY](pty/spawn.blood) | `pkg/pty` handles, checks, read/write loops, exit state and tests, `std.sys` process actions and environments | Linux controlling terminals, child PATH lookup, resize, signal delivery and [session cleanup](pty/session.blood) |
-| [Kitty graphics](kitty/transfer.blood) | `vt.Terminal` parser, `ui.terminal.KittyTransferLimits`, path helpers and transfer tests | [Request validation](kitty/policy/paths.blood) and Linux file and shared-memory reads |
-| [Wayland server](../wayland/README.md) | `std.os` sockets and descriptor operations, Blood graphics and terminal packages | Wire protocol, object lifetimes, surfaces, xdg-shell, input, clipboard and rendering |
+The [simulator harness](simulator/build.blood) builds the [desktop](../compositor/simulator/display.blood), [greeter](../compositor/simulator/greeter.blood) and [Rex](../rex/app/simulator.blood) test programs directly from this workspace. Each test has its own compiler store and executable.
 
-The generated PTY package keeps the pinned public types and target-gated ConPTY declarations. The bootstrap replaces the POSIX implementation in the generated copy and separates Kitty policy in `pkg/ui/terminal` from file access in `pkg/kitty`. A matching, fully staged tree can refresh the local adapters offline. If a prior bootstrap left the pinned C helpers behind, only copies matching the known Git blobs are removed. A locally edited copy is left unused with a warning.
+The PTY handle, Kitty transfer policy and their tests were adapted from [Blood at ca411320](https://github.com/anomalyco/blood/tree/ca411320e0ed3ccc45752467c277865667a84e62/pkg) under its [MIT license](BLOOD-LICENSE.txt). Blood OS maintains the Linux implementations here. Upstream libraries such as `vt` and `terminal` are resolved through [package.lock](../package.lock).
 
 ## Linux interfaces
 
@@ -28,11 +27,12 @@ Local [Kitty graphics transfers](https://sw.kovidgoyal.net/kitty/graphics-protoc
 ## Verification
 
 ```console
+blood pkg fetch
 blood build --release blood_shell.main -o bin/bsh
-BLOOD_NO_VERDICT_CACHE=1 blood test --release pkg/pty pkg/ui/terminal pkg/kitty shell --timeout 180
+BLOOD_NO_VERDICT_CACHE=1 blood test --release platform shell --timeout 180
 ```
 
-For the desktop, use the [complete build commands](../GUIDE.md#build-and-verify) first. With Ladybird on `PATH`, run the browser tests in private test sessions.
+For the desktop, run [`blood run tools/verify.blood`](../GUIDE.md#build-and-verify) first. With Ladybird on `PATH`, run the browser tests in private test sessions.
 
 ```console
 BLOOD_TEST_LADYBIRD=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release compositor rex/tests --timeout 180

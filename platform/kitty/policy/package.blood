@@ -1,5 +1,5 @@
 Package {
-    name: "ui.terminal"
+    name: "kitty.policy"
     src: "."
-    deps: [Dep { name: "vt" }]
+    deps: [Dep { name: "vt", source: .Blood }]
 }

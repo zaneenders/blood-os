@@ -12,7 +12,7 @@ test "PTY exec preserves an intentional descriptor and closes private descriptor
         let pid = child.process_id().raw()
         let reader = pipe.read
         let writer = pipe.write
-        let master = require_posix_fd(child)
+        let master = child.raw_fd()
         let id = std.sys.Fs.read_link("/proc/self/fd/$reader")?
         assert std.sys.Fs.read_link("/proc/$pid/fd/$reader")? == id
         assert (std.sys.Fs.read_link("/proc/$pid/fd/$writer") ?? "") != id
@@ -43,7 +43,7 @@ test "graceful PTY close hangs up the child even while another master reference 
         let p = Pty.spawn("/usr/bin/sleep", ["10"], SpawnOptions {})?
         errdefer abort_quiet(move p)
         // Linux F_DUPFD_CLOEXEC keeps the kernel hangup from firing yet.
-        let copy = std.os.Libc.fcntl(require_posix_fd(p), 1030, 3)?
+        let copy = std.os.Libc.fcntl(p.raw_fd(), 1030, 3)?
         defer std.os.close_quiet(std.os.from_raw(copy))
         assert Pty.close(move p) == .Signaled(std.os.SIGHUP.to_u32())
     }

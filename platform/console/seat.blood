@@ -1,8 +1,8 @@
 /// An input context is owned by the foreground VT, outside the individual
 /// shells. The keyboard guard is already running before we contact logind.
-namespace blood_rex
+namespace console
 
-priv struct PointerSeat {
+pub struct PointerSeat {
     priv session: u64 = 0,
     priv vt: u32 = 0,
     priv bus: u64 = 0,
@@ -13,14 +13,15 @@ priv struct PointerSeat {
     priv suspended: bool = false,
 }
 
-priv service PointerSys {
+pub service PointerSys {
     fn open(mut seat: PointerSeat) -> bool;
     fn close(mut seat: PointerSeat);
     fn fd(seat: PointerSeat) -> i32;
-    fn read(mut seat: PointerSeat, mut w: Workspace, mods: u8);
+    fn dispatch(mut seat: PointerSeat) -> bool;
+    fn next(seat: PointerSeat, frame: PointerFrame) -> Option<PointerReport>;
 }
 
-priv fn close_seat(mut s: PointerSeat) needs { Login, LibInput } {
+pub fn close_seat(mut s: PointerSeat) needs { Login, LibInput } {
     // libinput synchronously releases its last device leases here.
     if s.input != 0 { let _ = LibInput.destroy(s.input) }
     if s.access != 0 { Login.free(s.access) }
@@ -32,12 +33,18 @@ priv fn close_seat(mut s: PointerSeat) needs { Login, LibInput } {
 }
 
 priv fn input_context(mut s: PointerSeat) -> bool needs { Login, LibInput, std.Unsafe } {
+    create_context(mut s, Login.opener(), Login.closer())
+}
+
+priv fn create_context(mut s: PointerSeat, open: std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>,
+    close: std.ffi.CFn<fn(i32, u64) -> ()>) -> bool needs { Login, LibInput, std.Unsafe }
+{
     s.udev = Login.udev()
     if s.udev == 0 { return false }
     s.access = Login.alloc(1, std.mem.size_of<DeviceAccess>())
     if s.access == 0 { return false }
     let access = DeviceAccess {
-        open: Login.opener(), close: Login.closer(), udev: s.udev, bus: s.bus, vt: s.vt,
+        open, close, udev: s.udev, bus: s.bus, vt: s.vt,
     }
     std.ffi.MutPtr.from_raw<DeviceAccess>(s.access).write(access)
     s.input = LibInput.create(s.access, s.access, s.udev)
@@ -97,7 +104,7 @@ priv fn seat_active(s: PointerSeat) -> bool needs { Login, std.os.Libc } {
     active
 }
 
-priv layer LinuxPointer: PointerSys needs { std.os.Libc, Login, LibInput, std.Unsafe } {
+pub layer LinuxPointer: PointerSys needs { std.os.Libc, Login, LibInput, std.Unsafe } {
     fn open(mut s: PointerSeat) -> bool {
         if claim_seat(mut s) { return true }
         let controlled = s.controlled
@@ -107,28 +114,82 @@ priv layer LinuxPointer: PointerSys needs { std.os.Libc, Login, LibInput, std.Un
         !controlled || Login.mode(0, 0x4b45, 2) == 0
     }
     fn close(mut s: PointerSeat) { close_seat(mut s) }
-    fn fd(s: PointerSeat) -> i32 {
-        if s.input == 0 || s.suspended { -1 } else { LibInput.fd(s.input) }
-    }
-    fn read(mut s: PointerSeat, mut w: Workspace, mods: u8) {
-        if s.input == 0 { return }
+    fn fd(s: PointerSeat) -> i32 { s.fd() }
+    fn dispatch(mut s: PointerSeat) -> bool {
+        if s.input == 0 { return true }
         if !seat_active(s) {
-            if !s.suspended {
-                LibInput.suspend(s.input)
-                s.suspended = true
-                reset_pointer(mut w)
-                loop {
-                    let event = LibInput.next(s.input)
-                    if event == 0 { break }
-                    LibInput.finish(event)
-                }
+            if s.suspended { return true }
+            LibInput.suspend(s.input)
+            s.suspended = true
+            loop {
+                let event = LibInput.next(s.input)
+                if event == 0 { break }
+                LibInput.finish(event)
             }
-            return
+            return false
         }
         if s.suspended {
-            if Login.active(s.session) <= 0 || LibInput.resume(s.input) != 0 { return }
+            if Login.active(s.session) <= 0 || LibInput.resume(s.input) != 0 { return true }
             s.suspended = false
         }
-        drain_input(s.input, mut w, mods)
+        s.dispatch()
+    }
+    fn next(s: PointerSeat, frame: PointerFrame) -> Option<PointerReport> {
+        s.next_report(frame.width, frame.height)
+    }
+}
+
+/// Pixel extent and current cell geometry for absolute pointer coordinates.
+@derive(Copy)
+pub struct PointerFrame {
+    pub width: u32, pub height: u32,
+    pub cell_width: u64, pub cell_height: u64,
+    pub x: f64, pub y: f64,
+}
+
+/// Before login there is no user session to lease devices from. The greeter
+/// provides its own restricted open and close callbacks for tty1.
+pub fn open_greeter(mut s: PointerSeat, open: std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>,
+    close: std.ffi.CFn<fn(i32, u64) -> ()>) -> bool needs { Login, LibInput, std.Unsafe }
+{
+    s.vt = 1
+    create_context(mut s, open, close) && LibInput.assign(s.input, c"seat0".as_ptr()) == 0
+}
+
+pub fn greeter_pointer(data: u64, number: u64) -> bool needs { Login, std.Unsafe } {
+    if data == 0 || device_major(number) != 13 { return false }
+    let access = std.ffi.Ptr.from_raw<DeviceAccess>(data).read()
+    pointer_device(access.udev, number)
+}
+
+pub fn PointerSeat.fd(s: PointerSeat) -> i32 needs { LibInput } {
+    if s.input == 0 || s.suspended { -1 } else { LibInput.fd(s.input) }
+}
+
+pub fn PointerSeat.dispatch(s: PointerSeat) -> bool needs { LibInput } {
+    s.input != 0 && !s.suspended && LibInput.dispatch(s.input) == 0
+}
+
+pub fn PointerSeat.next_report(s: PointerSeat, width: u32, height: u32) -> Option<PointerReport> needs { LibInput } {
+    if s.input == 0 || s.suspended { return .None }
+    loop {
+        let event = LibInput.next(s.input)
+        if event == 0 { return .None }
+        // Only the pre-login seat enables tap-to-click on newly added devices.
+        if s.session == 0 && LibInput.kind(event) == 1 { let _ = LibInput.tap(LibInput.device(event), 1) }
+        let report = decode_pointer(event, width, height)
+        LibInput.finish(event)
+        if report is .Some(_) { return report }
+    }
+}
+
+/// Re-read the current position after each report. An absolute axis update
+/// must retain the other axis from the preceding report in the same batch.
+pub fn read_pointer<T: Target>(mut keys: Keys, mut w: T) needs { PointerSys } {
+    if !PointerSys.dispatch(mut keys.seat) { w.pointer_lost(); return }
+    let flags = mods(keys)
+    loop {
+        let .Some(item) = PointerSys.next(keys.seat, w.pointer_frame()) else { break }
+        w.pointer_event(item, flags)
     }
 }

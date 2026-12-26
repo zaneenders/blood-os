@@ -1,6 +1,6 @@
 # Linux console graphics
 
-Blood OS and the graphical greeter use this display driver on little-endian LP64 Linux. The standalone Rex client uses only the separate [VT input package](input/).
+Blood OS and the graphical greeter use this display driver on little-endian LP64 Linux. Standalone Rex uses the separate [VT input driver](input/) and the shared [console package](../platform/console/) to handle input without opening a display.
 
 ## Keyboard and recovery
 

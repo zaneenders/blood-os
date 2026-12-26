@@ -104,6 +104,7 @@ blood test --release wayland
 blood check wayland compositor rex/app
 blood build --release blood_shell.main -o bin/bsh
 blood build --release desktop.main -o bin/blood-os
+blood build --release desktop.greeter_main -o bin/blood-greeter
 bin/blood-os --wayland-preview proof.png
 BLOOD_TEST_LADYBIRD=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release compositor --timeout 180
 ```

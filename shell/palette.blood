@@ -42,7 +42,7 @@ priv fn missing_command(e: Editor, env: std.sys.EnvMap) -> bool needs { std.os.L
         bsh_tools.builtins().contains(name) || e.aliases.contains(name) { return false }
     let dirs: Vec<str> = if name.contains("/") { [""] } else { (env.get("PATH") ?? "/usr/bin:/bin").split(":") }
     for dir in dirs {
-        let path = if dir.is_empty() { name.clone() } else { "$dir/$name" }
+        let path = if dir.is_empty() { name } else { "$dir/$name" }
         let stat = std.os.stat_bytes(path) ?? continue
         let mode = std.sys.stat_mode(stat)
         if (mode & 0o170000) == 0o100000 && (mode & 0o111) != 0 { return false }

@@ -193,7 +193,7 @@ test "session picker handles early cancellation, held keys and rapid creation" {
         provide { linuxvt.Driver } {
             provide { KeyboardDriver } {
                 let w = sample()
-                let keys = ConsoleKeys {}
+                let keys = console.Keys {}
                 keys.layout[49] = 'n'
                 open_picker(mut w)
                 desktop_paste(mut w, "discard")
@@ -202,7 +202,7 @@ test "session picker handles early cancellation, held keys and rapid creation" {
                 open_picker(mut w)
                 desktop_paste(mut w, "fresh")
                 // Command up before N up must not leak a repeat into the new shell.
-                console_input(mut keys, mut w, b"\x7d\x31\x31\xfd\x31\xb1")
+                console.input(mut keys, mut w, b"\x7d\x31\x31\xfd\x31\xb1")
                 w.picker.refresh_at = 100
                 w.picker.loaded = true
                 replay_waiting(mut w)
@@ -283,7 +283,7 @@ test "graphical login leaves sessions alone until a new shell is requested" {
             let panel_x = (w.client.cols() - w.client.sidebar_width()) * w.cell_width
             assert login.pixels[panel_x] != 0
             provide { KeyboardDriver } {
-                let keys = ConsoleKeys {}
+                let keys = console.Keys {}
                 keys.layout[53] = '/'
                 for filtered in [false, true] {
                     if filtered {
@@ -293,13 +293,13 @@ test "graphical login leaves sessions alone until a new shell is requested" {
                         desktop_turn(mut w, mut t, std.perf.now_ns())
                         assert w.client.search_focused() && w.client.search_query() == "work"
                     }
-                    console_input(mut keys, mut w, b"\x7d\x35\x35\xfd\x35\xb5")
+                    console.input(mut keys, mut w, b"\x7d\x35\x35\xfd\x35\xb5")
                     desktop_turn(mut w, mut t, std.perf.now_ns())
                     assert !w.client.sidebar_open() && !w.picker.open
                     if filtered {
                         let button = sidebar_button(w)
                         click_at(mut w, button.x + 2, button.y + 2)
-                    } else { console_input(mut keys, mut w, b"\x7d\x35\xb5\xfd") }
+                    } else { console.input(mut keys, mut w, b"\x7d\x35\xb5\xfd") }
                     desktop_turn(mut w, mut t, std.perf.now_ns())
                     assert w.client.sidebar_open() && !w.client.search_focused() && !w.picker.open
                     assert w.client.search_query().is_empty() && w.client.session() == fresh

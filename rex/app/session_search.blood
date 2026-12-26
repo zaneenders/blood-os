@@ -93,7 +93,7 @@ priv fn set_query(mut w: Workspace, query: str) {
 }
 
 priv fn search_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Option<u32>) {
-    if window_modifier(mods) && code >= '1' && code <= '9' {
+    if console.window_modifier(mods) && code >= '1' && code <= '9' {
         if kind == terminal.KEY_PRESS {
             choose(mut w, code.to_u64() - 48)
             focus_terminal(mut w)

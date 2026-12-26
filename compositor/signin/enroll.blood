@@ -1,6 +1,6 @@
 namespace desktop
 
-priv fn enrollment_account(user: str) -> bool needs { AccountSys, std.mem.Arena, Login, std.Unsafe } {
+priv fn enrollment_account(user: str) -> bool needs { AccountSys, std.mem.Arena, console.Login, std.Unsafe } {
     let name = std.ffi.CStr.from_str(user) ?? return false
     lookup_user(user, name) is .Some(_)
 }
@@ -29,8 +29,8 @@ priv fn enroll_progress(output: str, hand: str) -> str {
     "$hand index finger   ·   $count scans accepted"
 }
 
-priv fn cancel_enroll() -> bool needs { Login, std.os.Libc, PrivateInput } {
-    if !foreground_vt(1) { return true }
+priv fn cancel_enroll() -> bool needs { LoginDevices, std.os.Libc, PrivateInput } {
+    if !LoginDevices.foreground() { return true }
     let fds = std.os.poll_batch(0, std.os.POLLIN)
     let n = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) ?? return true
     if n == 0 { return false }
@@ -43,11 +43,10 @@ priv fn cancel_enroll() -> bool needs { Login, std.os.Libc, PrivateInput } {
 }
 
 priv fn enroll(mut s: SignIn, mut frame: Canvas, wall: Canvas, mut font: linuxvt.Typeface, clock: str) -> str
-    needs { std.sys.Process, Display, Login, std.os.Libc, PrivateInput, linuxvt.Fonts, std.Unsafe }
+    needs { std.sys.Process, Display, LoginDevices, std.os.Libc, PrivateInput, linuxvt.Fonts, std.Unsafe }
 {
     if cancel_enroll() { return "Setup canceled" }
-    let list = std.sys.command("/usr/bin/fprintd-list")
-    list.args = [s.user.clone()]
+    let list = LoginDevices.list_prints(s.user)
     list.env = .Some(["PATH=/usr/bin", "LC_ALL=C"])
     list.timeout_ns = 5_000_000_000
     let result = std.sys.Process.run_status(list) ?? return "Cannot read Touch ID status"
@@ -55,8 +54,7 @@ priv fn enroll(mut s: SignIn, mut frame: Canvas, wall: Canvas, mut font: linuxvt
     let finger = free_index(result.stdout, s.user)
     if finger.is_empty() { return "No available index finger or reader" }
     let hand = if finger == "right-index-finger" { "right" } else { "left" }
-    let cmd = std.sys.command("/usr/bin/stdbuf")
-    cmd.args = ["-oL", "/usr/bin/fprintd-enroll", "-f", finger, s.user.clone()]
+    let cmd = LoginDevices.scan(s.user, finger)
     cmd.env = .Some(["PATH=/usr/bin", "LC_ALL=C"])
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null,
         own_group: true, reset_sigpipe: true }

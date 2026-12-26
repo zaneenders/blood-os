@@ -234,14 +234,14 @@ test "VT keycodes and terminal queries produce child input, emergency exit stays
         provide { linuxvt.Driver } {
             provide { KeyboardDriver } {
                 let w = sample()
-                let k = ConsoleKeys {}
+                let k = console.Keys {}
                 k.layout[30] = 0x0b61
                 k.layout[158] = 'A'
-                console_input(mut k, mut w, b"\x1e\x9e\x1c\x9c")
+                console.input(mut k, mut w, b"\x1e\x9e\x1c\x9c")
                 assert (w.client.take_input().to_str() ?? "") == "a\r"
                 w.client.feed(b"\x1b[6n")
                 assert (w.client.take_input().to_str() ?? "") == "\x1b[1;1R"
-                console_input(mut k, mut w, b"\x1d\x38\x01")
+                console.input(mut k, mut w, b"\x1d\x38\x01")
                 assert w.done && w.client.take_input().is_empty()
             }
         }
@@ -253,16 +253,16 @@ test "Command slash requests Rex once and never reaches the shell" {
         provide { linuxvt.Driver } {
             provide { KeyboardDriver } {
                 let w = sample()
-                let k = ConsoleKeys {}
+                let k = console.Keys {}
                 k.layout[53] = '/'
                 w.client.feed(b"\x1b[>1u")
-                console_input(mut k, mut w, b"\x7d\x35\x35\xfd\x35\xb5\x35\xb5")
+                console.input(mut k, mut w, b"\x7d\x35\x35\xfd\x35\xb5\x35\xb5")
                 assert !w.picker.open && w.target is .Some(SessionRequest { mode: .Launch, .. }) && w.client.take_input().is_empty()
                 assert w.waiting.events.is_empty()
-                console_input(mut k, mut w, b"\x7e\x35\xb5\xfe")
+                console.input(mut k, mut w, b"\x7e\x35\xb5\xfe")
                 assert !w.picker.open && w.waiting.events.is_empty()
                 k.layout[38] = 'l'
-                console_input(mut k, mut w, b"\x7d\x26\xa6\xfd")
+                console.input(mut k, mut w, b"\x7d\x26\xa6\xfd")
                 assert !w.picker.open && !w.client.sidebar_open()
                 assert (w.client.take_input().to_str() ?? "") == "\x1b[108;9u"
             }

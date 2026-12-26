@@ -1,37 +1,37 @@
 /// Linux VT access. Only borrow a mouse or touchpad from the active login
 /// session. Never open an input node directly or take control from another client.
-namespace blood_rex
+namespace console
 
-priv extern service Login {
-    fn session(pid: i32, mut name: u64) -> i32 = "sd_pid_get_session";
-    fn vt(session: u64, mut number: u32) -> i32 = "sd_session_get_vt";
-    fn seat(session: u64, mut name: u64) -> i32 = "sd_session_get_seat";
-    fn active(session: u64) -> i32 = "sd_session_is_active";
-    fn connect(mut bus: u64) -> i32 = "sd_bus_open_system";
-    fn timeout(bus: u64, usecs: u64) -> i32 = "sd_bus_set_method_call_timeout";
-    fn call(bus: u64, dest: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr,
+pub extern service Login {
+    priv fn session(pid: i32, mut name: u64) -> i32 = "sd_pid_get_session";
+    priv fn vt(session: u64, mut number: u32) -> i32 = "sd_session_get_vt";
+    priv fn seat(session: u64, mut name: u64) -> i32 = "sd_session_get_seat";
+    priv fn active(session: u64) -> i32 = "sd_session_is_active";
+    priv fn connect(mut bus: u64) -> i32 = "sd_bus_open_system";
+    priv fn timeout(bus: u64, usecs: u64) -> i32 = "sd_bus_set_method_call_timeout";
+    priv fn call(bus: u64, dest: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr,
         member: std.ffi.CStr, err: u64, mut reply: u64, types: std.ffi.CStr,
         ...a: u32, b: u32) -> i32 = "sd_bus_call_method";
-    fn device_reply(msg: u64, types: std.ffi.CStr, ...mut fd: i32, mut paused: i32) -> i32 = "sd_bus_message_read";
-    fn pause_reply(msg: u64, types: std.ffi.CStr, ...mut major: u32, mut minor: u32, mut reason: u64) -> i32 = "sd_bus_message_read";
-    fn signal(msg: u64, iface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_is_signal";
-    fn process(bus: u64, mut msg: u64) -> i32 = "sd_bus_process";
-    fn unref(msg: u64) -> u64 = "sd_bus_message_unref";
-    fn disconnect(bus: u64) -> u64 = "sd_bus_flush_close_unref";
-    fn udev() -> u64 = "udev_new";
-    fn drop_udev(udev: u64) -> u64 = "udev_unref";
-    fn device(udev: u64, kind: u8, number: u64) -> u64 = "udev_device_new_from_devnum";
-    fn drop_device(device: u64) -> u64 = "udev_device_unref";
-    fn property(device: u64, name: std.ffi.CStr) -> u64 = "udev_device_get_property_value";
-    fn stat(path: std.ffi.CStr, mut data: std.sys.CStat) -> i32 = "stat";
-    fn pgrp() -> i32 = "getpgrp";
-    fn foreground(fd: i32) -> i32 = "tcgetpgrp";
-    fn mode(fd: i32, request: u64, ...value: u64) -> i32 = "ioctl";
-    fn same(a: u64, b: std.ffi.CStr) -> i32 = "strcmp";
-    fn alloc(count: u64, size: u64) -> u64 = "calloc";
-    fn free(ptr: u64) = "free";
-    @c_symbol("blood_rex_console_open_device") fn opener() -> std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>;
-    @c_symbol("blood_rex_console_close_device") fn closer() -> std.ffi.CFn<fn(i32, u64) -> ()>;
+    priv fn device_reply(msg: u64, types: std.ffi.CStr, ...mut fd: i32, mut paused: i32) -> i32 = "sd_bus_message_read";
+    priv fn pause_reply(msg: u64, types: std.ffi.CStr, ...mut major: u32, mut minor: u32, mut reason: u64) -> i32 = "sd_bus_message_read";
+    priv fn signal(msg: u64, iface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_is_signal";
+    priv fn process(bus: u64, mut msg: u64) -> i32 = "sd_bus_process";
+    priv fn unref(msg: u64) -> u64 = "sd_bus_message_unref";
+    priv fn disconnect(bus: u64) -> u64 = "sd_bus_flush_close_unref";
+    priv fn udev() -> u64 = "udev_new";
+    priv fn drop_udev(udev: u64) -> u64 = "udev_unref";
+    priv fn device(udev: u64, kind: u8, number: u64) -> u64 = "udev_device_new_from_devnum";
+    priv fn drop_device(device: u64) -> u64 = "udev_device_unref";
+    priv fn property(device: u64, name: std.ffi.CStr) -> u64 = "udev_device_get_property_value";
+    pub fn stat(path: std.ffi.CStr, mut data: std.sys.CStat) -> i32 = "stat";
+    priv fn pgrp() -> i32 = "getpgrp";
+    priv fn foreground(fd: i32) -> i32 = "tcgetpgrp";
+    priv fn mode(fd: i32, request: u64, ...value: u64) -> i32 = "ioctl";
+    pub fn same(a: u64, b: std.ffi.CStr) -> i32 = "strcmp";
+    pub fn alloc(count: u64, size: u64) -> u64 = "calloc";
+    pub fn free(ptr: u64) = "free";
+    @c_symbol("blood_rex_console_open_device") priv fn opener() -> std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>;
+    @c_symbol("blood_rex_console_close_device") priv fn closer() -> std.ffi.CFn<fn(i32, u64) -> ()>;
 }
 
 // The first two fields are libinput_interface. The callbacks share the
@@ -46,15 +46,15 @@ priv struct DeviceAccess {
     priv vt: u32,
 }
 
-priv fn foreground_vt(number: u32) -> bool needs { Login, std.os.Libc } {
+pub fn foreground_vt(number: u32) -> bool needs { Login, std.os.Libc } {
     if number == 0 || Login.foreground(0) != Login.pgrp() { return false }
     let state = std.os.SockValue { bytes: [0; 128] }
     if (std.os.Libc.ioctl(0, 0x5603, mut state) ?? -1) < 0 { return false } // VT_GETSTATE
     std.bytes.load_u16_le(state.bytes, 0).to_u32() == number
 }
 
-priv fn device_major(n: u64) -> u32 { (((n >> 8) & 0xfff) | ((n >> 32) & 0xfffff000)).to_u32() }
-priv fn device_minor(n: u64) -> u32 { ((n & 255) | ((n >> 12) & 0xffffff00)).to_u32() }
+pub fn device_major(n: u64) -> u32 { (((n >> 8) & 0xfff) | ((n >> 32) & 0xfffff000)).to_u32() }
+pub fn device_minor(n: u64) -> u32 { ((n & 255) | ((n >> 12) & 0xffffff00)).to_u32() }
 
 priv fn login_call(bus: u64, member: std.ffi.CStr, types: std.ffi.CStr, a: u32, b: u32) -> u64 needs { Login } {
     let reply = 0u64

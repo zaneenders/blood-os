@@ -64,13 +64,13 @@ priv fn open_screen(mut s: State, mut grid: [u32]) -> bool
     size_screen(mut s, mut grid, w, h, safe)
 }
 
-priv fn shutdown(move state: std.sync.Mutex<State>) needs { Fonts, vtinput.Tty, Drm, std.Unsafe, std.os.Libc } {
+priv fn shutdown(move state: std.sync.Mutex<State>) needs { Fonts, vtinput.Tty, vtinput.KeyDevice, Drm, std.Unsafe, std.os.Libc } {
     let s = std.sync.Mutex.into_inner(move state)
     close_screen(mut s)
     let _ = s.keyboard.leave()
 }
 
-pub layer Driver: Console needs { Fonts, vtinput.Tty, Drm, std.Unsafe, std.os.Libc } {
+pub layer Driver: Console needs { Fonts, vtinput.Tty, vtinput.KeyDevice, Drm, std.Unsafe, std.os.Libc } {
     let state: std.sync.Mutex<State> = std.sync.Mutex.new(State {})
     defer shutdown(move state)
     fn prepare(mut layout: [u16]) -> i32 {
@@ -145,4 +145,7 @@ pub layer Driver: Console needs { Fonts, vtinput.Tty, Drm, std.Unsafe, std.os.Li
     }
 }
 
-pub layer Native = { Fonts, vtinput.Tty, Drm }
+pub layer Native = { Fonts, vtinput.Native, Drm }
+
+/// The offscreen renderer still uses the normal console and its keyboard guard.
+pub layer Simulated = { Fonts, vtinput.Tty, vtinput.VirtualKeys, Drm }

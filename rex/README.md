@@ -6,7 +6,7 @@ Blood OS embeds the [client](app/) in its terminal window. The [desktop picker](
 
 A Rex tab shows one server window, including its tiled panes and floating layers. Use **Super+E** to split right, **Super+Shift+E** to split down, **Super+R** to rename the session, and **Super+P** to find any command. On Apple keyboards use **Command** for **Super**.
 
-The desktop opens a fresh shell alongside the [Rex sidebar](app/sidebar.blood) and provides [session search](../compositor/sessions.blood) and [window controls](../compositor/session_ui.blood). The [embedded client](app/embedded.blood) opens a replacement session before releasing the previous connection. The [integration tests](tests/suite/) use disposable servers and [simulated devices](tests/fixtures/).
+The desktop opens a fresh shell alongside the [Rex sidebar](app/sidebar.blood) and provides [session search](../compositor/sessions.blood) and [window controls](../compositor/session_ui.blood). The [embedded client](app/embedded.blood) opens a replacement session before releasing the previous connection. The [integration tests](tests/suite/) use disposable servers and [simulated devices](../platform/simulator/).
 
 ## Swatches
 

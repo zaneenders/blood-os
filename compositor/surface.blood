@@ -98,18 +98,13 @@ priv fn size_window(mut w: Workspace, maximize: bool) {
     w.redraw = true
 }
 
-// In nested mode Kitty may encode a desktop shortcut as Meta.
-priv fn window_modifier(mods: u8) -> bool { mods == terminal.MOD_SUPER || mods == terminal.MOD_ALT || mods == 32 }
-
-priv fn console_origin(evdev: u8) -> blood_rex.KeyOrigin { blood_rex.KeyOrigin { evdev } }
-
 priv fn owns_shortcut(w: Workspace, code: u32, mods: u8, origin: blood_rex.KeyOrigin = blood_rex.KeyOrigin {}) -> bool {
     if tile_shortcut(w, code, mods) || close_pane_shortcut(w, code, mods) { return true }
-    if window_shortcut(w, code, mods).is_some() || (w.minimized && code == terminal.KEY_TAB && window_modifier(mods)) { return true }
+    if window_shortcut(w, code, mods).is_some() || (w.minimized && code == terminal.KEY_TAB && console.window_modifier(mods)) { return true }
     if desktop_shortcut(w, code, mods) || w.launcher.open { return true }
     if way_toggle(w, code, mods) { return true }
-    if w.way.front != 0 && window_modifier(mods) && code == terminal.KEY_TAB { return true }
-    if w.rex && sidebar_shortcut(code, mods) { return true }
+    if w.way.front != 0 && console.window_modifier(mods) && code == terminal.KEY_TAB { return true }
+    if w.rex && console.sidebar_shortcut(code, mods) { return true }
     if w.rex && !w.home && (blood_rex.rename_shortcut(code, mods) || w.client.action_shortcut(code, mods, origin) ||
         blood_rex.pane_binding(code, mods)) { return true }
     if w.capture == .Toolbar || capture_shortcut(code, mods) { return true }
@@ -243,7 +238,7 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
         if kind != terminal.KEY_RELEASE { snap_window(mut w, code == terminal.KEY_RIGHT, (mods & terminal.MOD_SHIFT) != 0) }
         return
     }
-    if w.minimized && w.home && window_modifier(mods) && code == terminal.KEY_TAB {
+    if w.minimized && w.home && console.window_modifier(mods) && code == terminal.KEY_TAB {
         if kind == terminal.KEY_PRESS { launch_rex(mut w) }
         return
     }
@@ -260,7 +255,7 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
         w.client.key(code, mods, kind, shifted, origin)
         return
     }
-    let sidebar = w.rex && sidebar_shortcut(code, mods)
+    let sidebar = w.rex && console.sidebar_shortcut(code, mods)
     // A generic launch has no confirmed input destination yet.
     if w.target is .Some(request) && request.mode == .Launch {
         if kind == terminal.KEY_PRESS && (sidebar || code == terminal.KEY_ESCAPE) {
@@ -314,20 +309,11 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
         }
         return
     }
-    if code == '0' && window_modifier(mods) {
+    if code == '0' && console.window_modifier(mods) {
         if kind == terminal.KEY_PRESS { w.show_tabs = !w.show_tabs; w.redraw = true }
         return
     }
     w.client.key(code, mods, kind, shifted, origin)
-}
-
-@derive(Copy)
-priv enum PointerReport {
-    Motion { x: f64, y: f64, absolute: bool },
-    Button { code: u32, down: bool },
-    Wheel(f64),
-    Scroll { value: f64, finger: bool },
-    Reset,
 }
 
 priv fn mouse(mut w: Workspace, button: vt.MouseButton, action: vt.MouseAction, mods: u8, scroll_pixels: u64 = 0) {
@@ -409,7 +395,7 @@ priv fn wheel(mut w: Workspace, delta: f64, mods: u8) {
     }
 }
 
-priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
+priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8) {
     if w.next_space != 0 { return }
     let f = w.frame
     let bar = 2 * w.cell_height
@@ -568,4 +554,21 @@ priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
             mouse(mut w, button, .Press, mods)
         },
     }
+}
+
+impl console.Target for Workspace {
+    fn owns_key(w: Self, code: u32, mods: u8, evdev: u8) -> bool {
+        owns_shortcut(w, code, mods, blood_rex.KeyOrigin { evdev })
+    }
+    fn send_key(mut w: Self, code: u32, mods: u8, kind: u8, shifted: Option<u32>, evdev: u8) -> bool {
+        handle_key(mut w, code, mods, kind, shifted, blood_rex.KeyOrigin { evdev })
+        !w.done
+    }
+    fn switched(mut w: Self) { w.redraw = true }
+    fn pointer_frame(w: Self) -> console.PointerFrame {
+        console.PointerFrame { width: (w.cols * w.cell_width).to_u32(), height: (w.rows * w.cell_height).to_u32(),
+            cell_width: w.cell_width, cell_height: w.cell_height, x: w.px, y: w.py }
+    }
+    fn pointer_event(mut w: Self, report: console.PointerReport, mods: u8) { pointer_report(mut w, report, mods) }
+    fn pointer_lost(mut w: Self) { reset_pointer(mut w) }
 }

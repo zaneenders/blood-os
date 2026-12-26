@@ -1,0 +1,42 @@
+/// The private console process and its crash guard share the same mode file.
+/// Keep the real PTY, terminal settings, signals and recovery pipe.
+namespace vtinput
+
+pub layer VirtualKeys: KeyDevice needs { std.os.Libc, std.sys.Env } {
+    fn query(request: u64, mut word: u64) -> i32 {
+        read_key(request, mut word) ?? -1
+    }
+    fn mode(value: u64) -> i32 fails { std.os.Errno } {
+        if value > K_OFF || std.sys.Env.var("BLOOD_REX_TEST_DENY") is .Some(_) { return -1 }
+        let file = std.os.open("mode", std.os.O_WRONLY, 0)?
+        defer std.os.close_quiet(move file)
+        let bytes: [u8; 4] = [value.to_u8(), 0, 0, 0]
+        if std.os.Libc.write(file.borrow().raw_fd(), bytes)? == 4 { 0i32 } else { -1 }
+    }
+    fn set(request: u64, value: u64) -> i32 { -1 }
+}
+
+priv fn read_key(request: u64, mut word: u64) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if request == KDGETMODE { word = KD_TEXT; return 0 }
+    if request == KDGKBLED { word = 0; return 0 }
+    if request == KDGKBMODE {
+        let file = std.os.open("mode", std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move file)
+        let bytes = [0u8; 4]
+        if std.os.Libc.read(file.borrow().raw_fd(), mut bytes)? != 4 { return -1 }
+        word = bytes[0].to_u64()
+        return 0
+    }
+    if request != KDGKBENT { return -1 }
+    let table = (word & 255).to_i64()
+    let index = ((word >> 8) & 255).to_i64()
+    if table >= 4 || index >= 128 { return -1 }
+    let layout = std.os.open("layout", std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move layout)
+    // bkeymap has a seven-byte signature and 256 table-presence bytes.
+    let pair = [0u8; 2]
+    let offset = 263 + (table * 128 + index) * 2
+    if std.os.Libc.pread(layout.borrow().raw_fd(), mut pair, offset)? != 2 { return -1 }
+    word = (word & 65535) | (pair[0].to_u64() << 16) | (pair[1].to_u64() << 24)
+    0
+}

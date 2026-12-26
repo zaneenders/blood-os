@@ -1,4 +1,4 @@
-namespace blood_rex
+namespace console
 
 test "libinput context can be created, dispatched, suspended and freed without borrowing devices" {
     provide { std.os.Libc, Login, LibInput, std.Unsafe } {

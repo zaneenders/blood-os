@@ -1,27 +1,27 @@
-/// Session operations used by the pinned Blood PTY handle. A status consumed
-/// by waitpid is final. Never signal numeric PIDs after reaping the leader.
+/// A status consumed by waitpid is final. Never signal a numeric PID after
+/// reaping the session leader, even if the status is unknown.
 namespace pty
 
-priv fn linux_try_wait(pid: i32, mut kind: i32, mut value: u32) -> i32 needs { std.os.Libc } {
-    kind = 0
-    value = 0
-    if pid <= 1 { return 1 }
+priv const CLOSE_GRACE_MS: i32 = 2000
+priv const FORCE_REAP_MS: i32 = 500
+
+priv fn try_wait(pid: i32) -> Option<ExitStatus> needs { std.os.Libc } {
+    if pid <= 1 { return .Some(.Unknown) }
     let status = std.sys.SpawnStatus { value: 0 }
     provide { std.sys.ProcSys } {
         loop {
             let got = try { std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)? } catch {
                 std.os.Errno { code } => {
                     if code == std.os.EINTR { continue }
-                    return 1
+                    return .Some(.Unknown)
                 },
             }
-            if got == 0 { return 0 }
+            if got == 0 { return .None }
             match std.sys.wait_exit(status.value) {
-                .Code { code } => { kind = 1; value = code.to_u32() },
-                .Signal { number } => { kind = 2; value = number.to_u32() },
+                .Code { code } => return .Some(.Exited(code.to_u32())),
+                .Signal { number } => return .Some(.Signaled(number.to_u32())),
                 .Unknown => continue,
             }
-            return 1
         }
     }
 }
@@ -43,33 +43,33 @@ priv fn signal_jobs(pid: i32, number: i32) needs { PtySys, std.os.Libc } {
     }
 }
 
-priv fn linux_signal(pid: i32, tag: i32, mut exited: i32, mut kind: i32, mut value: u32)
+priv fn signal_session(pid: i32, signal: Signal, mut reaped: Option<ExitStatus>)
     -> i32 needs { PtySys, std.os.Libc }
 {
-    exited = 0
-    kind = 0
-    value = 0
-    if pid <= 1 || tag < 0 || tag > 4 { return std.os.EINVAL }
-    exited = linux_try_wait(pid, mut kind, mut value)
-    if exited != 0 { return std.os.ESRCH }
-    let sig = [std.os.SIGHUP, std.os.SIGINT, std.os.SIGQUIT, std.os.SIGTERM, std.sys.SIGKILL][tag.to_u64()]
-    if PtySys.session(pid) != pid { return std.os.ESRCH }
-    signal_jobs(pid, sig)
+    if pid <= 1 { return std.os.EINVAL }
+    if reaped is .None { reaped = try_wait(pid) }
+    if reaped is .Some(_) || PtySys.session(pid) != pid { return std.os.ESRCH }
+    let number = match signal {
+        .Hangup => std.os.SIGHUP,
+        .Interrupt => std.os.SIGINT,
+        .Quit => std.os.SIGQUIT,
+        .Terminate => std.os.SIGTERM,
+        .Kill => std.sys.SIGKILL,
+    }
+    signal_jobs(pid, number)
     try {
-        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.send_signal(-pid, sig)? }
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.send_signal(-pid, number)? }
         0
     } catch {
         std.os.Errno { code } => {
-            exited = linux_try_wait(pid, mut kind, mut value)
+            reaped = try_wait(pid)
             code
         },
     }
 }
 
-priv fn wait_until(pid: i32, ms: i32, mut kind: i32, mut value: u32) -> bool
-    needs { PtySys, std.os.Libc }
-{
-    if linux_try_wait(pid, mut kind, mut value) != 0 { return true }
+priv fn wait_until(pid: i32, ms: i32) -> Option<ExitStatus> needs { PtySys, std.os.Libc } {
+    if try_wait(pid) is .Some(status) { return .Some(status) }
     let until = std.perf.now_ns() + ms.to_u64() * 1_000_000
     // A pidfd becomes readable when the child exits. Retain a short poll
     // fallback for systems that restrict pidfds or exhaust the fd limit.
@@ -78,29 +78,32 @@ priv fn wait_until(pid: i32, ms: i32, mut kind: i32, mut value: u32) -> bool
     let batch = std.os.poll_batch(watch, std.os.POLLIN)
     loop {
         let now = std.perf.now_ns()
-        if now >= until { return false }
+        if now >= until { return .None }
         let left = ((until - now + 999_999) / 1_000_000).to_i32()
         let delay = if watch < 0 { std.num.min(5i32, left) } else { left }
         let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), delay) ?? 0
-        if linux_try_wait(pid, mut kind, mut value) != 0 { return true }
+        if try_wait(pid) is .Some(status) { return .Some(status) }
     }
 }
 
-priv fn linux_reap(pid: i32, force: i32, grace: i32, mut kind: i32, mut value: u32)
-    -> i32 needs { PtySys, std.os.Libc }
-{
-    if pid <= 1 || grace < 0 { return std.os.EINVAL }
-    let first = if force == 0 { std.num.min(grace, 25i32) } else { grace }
-    if wait_until(pid, first, mut kind, mut value) { return 0 }
-    if force != 0 { return std.os.ETIMEDOUT }
-    // The master has closed. A duplicate may still keep the terminal
-    // alive, so also deliver an explicit hangup before escalation.
-    let gone = 0i32
-    let _ = linux_signal(pid, signal_tag(.Hangup), mut gone, mut kind, mut value)
-    if gone != 0 || wait_until(pid, grace - first, mut kind, mut value) { return 0 }
-    let err = linux_signal(pid, signal_tag(.Kill), mut gone, mut kind, mut value)
-    if gone != 0 { return 0 }
-    if err != 0 { return err }
-    if wait_until(pid, FORCE_REAP_MS, mut kind, mut value) { return 0 }
-    std.os.ETIMEDOUT
+priv fn close_and_reap(move p: Pty, force: bool) -> ExitStatus needs { PtySys, std.os.Libc } {
+    let Pty { master, child_pid, reaped, .. } = p
+    // Deliver SIGKILL before the kernel's SIGHUP. Close the master before
+    // waiting so unread PTY output cannot stall teardown.
+    if force && reaped is .None { let _ = signal_session(child_pid, .Kill, mut reaped) }
+    std.os.close_quiet(move master)
+    if reaped is .Some(status) { return status }
+    if !force {
+        // A duplicate master can prevent the normal hangup. Give the kernel
+        // a chance to deliver it, then explicitly signal the session.
+        let first = 25i32
+        if wait_until(child_pid, first) is .Some(status) { return status }
+        let _ = signal_session(child_pid, .Hangup, mut reaped)
+        if reaped is .Some(status) { return status }
+        if wait_until(child_pid, CLOSE_GRACE_MS - first) is .Some(status) { return status }
+        let err = signal_session(child_pid, .Kill, mut reaped)
+        if reaped is .Some(status) { return status }
+        if err != 0 { return .Unknown }
+    }
+    wait_until(child_pid, FORCE_REAP_MS) ?? .Unknown
 }

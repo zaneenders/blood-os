@@ -18,8 +18,6 @@ pub fn KeyOrigin.decoded(key: u32, us_key: Option<u32>, events: Option<bool>, da
     KeyOrigin { key, us_key, events: paired && key != 0 }
 }
 
-priv fn console_origin(evdev: u8) -> KeyOrigin { KeyOrigin { evdev } }
-
 priv fn action_base(code: u32, origin: KeyOrigin) -> u32 {
     if action_printable(origin.key) { unshifted_code(origin.key) } else { unshifted_code(code) }
 }

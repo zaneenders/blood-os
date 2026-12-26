@@ -27,9 +27,11 @@ Run `blood test blood_tailnet` for access and destination checks. Run `tailnet/t
 
 ## Build and enroll once
 
-Use systemd 254 or newer, systemd-resolved, polkit, a Linux TUN device, Blood 0.0.22 and Git. The isolated workspace in `tailnet/wireguard` pins the mesh and tailnet packages with their transitive dependencies. Its separate lock keeps the dependency graph independent of the desktop TLS package. From a prepared Blood OS workspace, run as the desktop user.
+Install the [Blood OS build dependencies](../GUIDE.md#build-and-verify), systemd 254 or newer, systemd-resolved and polkit. You also need a Linux TUN device. The [WireGuard workspace](wireguard/workspace.blood) has a [separate lockfile](wireguard/package.lock) so the mesh and tailnet packages can use their own TLS dependency. Fetch both sets of dependencies from the project root as the desktop user.
 
 ```sh
+blood pkg fetch
+(cd tailnet/wireguard && blood pkg fetch)
 tailnet/build.sh
 blood build --release desktop.main -o bin/blood-os
 umask 077

@@ -1,0 +1,41 @@
+/// The greeter and its private simulator select their policy at the entry point.
+/// Only the installed greeter can request the system PAM policy or a real reader.
+namespace desktop
+
+priv service LoginPolicy {
+    fn start(service: std.ffi.CStr, user: std.ffi.CStr, conv: Conversation, mut handle: u64) -> i32;
+}
+
+priv layer SystemPolicy: LoginPolicy needs { Pam } {
+    fn start(service: std.ffi.CStr, user: std.ffi.CStr, conv: Conversation, mut handle: u64) -> i32 {
+        Pam.start(service, user, conv, mut handle)
+    }
+}
+
+priv service LoginDevices {
+    fn foreground() -> bool;
+    fn pointer(mut seat: console.PointerSeat) -> bool;
+    fn font() -> Option<linuxvt.Typeface>;
+    fn can_enroll(user: str) -> bool;
+    fn list_prints(user: str) -> std.sys.Command;
+    fn scan(user: str, finger: str) -> std.sys.Command;
+}
+
+priv layer SystemDevices: LoginDevices needs { SignInInput, console.Login, console.LibInput,
+    AccountSys, linuxvt.Fonts, std.Unsafe, std.mem.Arena, std.os.Libc }
+{
+    fn foreground() -> bool { console.foreground_vt(1) }
+    fn pointer(mut seat: console.PointerSeat) -> bool { open_pointer(mut seat) }
+    fn font() -> Option<linuxvt.Typeface> { open_font(false) }
+    fn can_enroll(user: str) -> bool { enrollment_account(user) }
+    fn list_prints(user: str) -> std.sys.Command {
+        let cmd = std.sys.command("/usr/bin/fprintd-list")
+        cmd.args = [user.clone()]
+        cmd
+    }
+    fn scan(user: str, finger: str) -> std.sys.Command {
+        let cmd = std.sys.command("/usr/bin/stdbuf")
+        cmd.args = ["-oL", "/usr/bin/fprintd-enroll", "-f", finger.clone(), user.clone()]
+        cmd
+    }
+}

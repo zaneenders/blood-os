@@ -20,7 +20,7 @@ priv struct RemoteState {
     priv address: str = "",
     priv home_session: str = "",
     priv home_block: str = "",
-    priv home_images: Option<ui.terminal.KittyTransferLimits> = .None,
+    priv home_images: Option<kitty.policy.Limits> = .None,
     priv returning: bool = false,
     priv local_unavailable: bool = false,
     priv offline: bool = false,
@@ -82,7 +82,7 @@ priv fn remote_key(mut w: Workspace, code: u32, mods: u8, kind: u8) -> bool {
         return true
     }
     if !w.sidebar.connect && !w.remote.host.is_empty() && (code == 'l' || code == 'L') &&
-        (((mods & terminal.MOD_SHIFT) != 0 && window_modifier(mods - terminal.MOD_SHIFT)) ||
+        (((mods & terminal.MOD_SHIFT) != 0 && console.window_modifier(mods - terminal.MOD_SHIFT)) ||
         (mods == 0 && sidebar_focused(w) && !searching(w) && w.sidebar.rename.id.is_empty())) {
         if kind == terminal.KEY_PRESS { w.remote.returning = true }
         return true

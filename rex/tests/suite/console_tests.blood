@@ -1,23 +1,14 @@
 namespace blood_rex_pty
 
-test "standalone Rex has no dependency on the display driver" {
+test "standalone Rex excludes the display driver and simulator devices" {
     provide { std.sys.SystemFs } {
         // The ELF dynamic string table retains shared library names even
         // when the release binary is stripped. Check the real executable.
         let file = std.sys.Fs.read("bin/blood-rex")?
         assert file.len() >= 4 && std.bytes.eq(file.view_of()[0..4], b"\x7fELF")
-        for marker in ["libdrm.so", "drmModeSetCrtc", "/dev/dri/card"] {
+        for marker in ["libdrm.so", "drmModeSetCrtc", "/dev/dri/card", "BLOOD_REX_TEST_DENY", "BLOOD_REX_TEST_POINTER"] {
             assert std.bytes.find(file.view_of(), 0, file.len(), marker) == file.len()
         }
-    }
-}
-
-priv fn copy_tree(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dest)?
-    for item in std.sys.Fs.list(src)? {
-        let name = item.name
-        if item.kind is .Dir { copy_tree("$src/$name", "$dest/$name")? }
-        else if item.kind is .File { let _ = std.sys.Fs.copy_file("$src/$name", "$dest/$name")? }
     }
 }
 
@@ -32,55 +23,13 @@ priv fn checked(cmd: std.sys.Command)
     }
 }
 
-/// Build a private copy that keeps the real guard, PTYs, renderer and scroll
-/// accumulator, with the platform operations redirected to the test fixtures.
-priv fn build_console(home: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.test.Asserts }
-    fails { std.sys.IoError, std.Malformed }
-{
-    let keys = std.sys.command("loadkeys")
-    keys.args = ["-b", "defkeymap"]
-    keys.stdout = .File { path: "$home/layout" }
-    checked(keys)?
-    let layout = std.sys.Fs.read("$home/layout")?
-    // bkeymap, 256 table-presence bytes and 128 little-endian u16s per table.
-    assert layout.len() >= 263 + 4 * 256
-    assert std.bytes.eq(layout.view_of()[0..11], b"bkeymap\x01\x01\x01\x01")
-    assert std.bytes.load_u16_le(layout.view_of(), 263 + 11 * 2) == 48
-
-    copy_tree("pkg", "$home/pkg")?
-    for path in ["rex/app", "rex/tests", "linuxvt", "compositor", "graphics", "login", "shell", "wayland", "tailnet", "bsh_tools"] {
-        copy_tree(path, "$home/$path")?
-    }
-    let _ = std.sys.Fs.copy_file("workspace.blood", "$home/workspace.blood")?
-    for file in ["virtual_console.blood", "virtual_pointer.blood"] {
-        let _ = std.sys.Fs.copy_file("rex/tests/fixtures/$file", "$home/rex/app/$file")?
-    }
-    let client = std.sys.Fs.read_text("$home/rex/app/main.blood")?
-    let test_client = client.replace("LinuxPointer, KeyboardDriver", "VirtualPointer, KeyboardDriver")
-    assert test_client.contains("VirtualPointer, KeyboardDriver")
-    std.sys.write_text("$home/rex/app/main.blood", test_client)?
-    for file in ["keyboard.blood", "package.blood"] {
-        let path = "$home/linuxvt/input/$file"
-        let source = std.sys.Fs.read_text(path)?
-        let fixture = source.replace("\"ioctl\"", "\"blood_rex_console_test_ioctl\"")
-        assert source != fixture
-        std.sys.write_text(path, fixture)?
-    }
-    let build = std.sys.command("blood")
-    build.args = ["build", "--release", "blood_rex.main", "-o", "blood-rex"]
-    build.cwd = home.clone()
-    build.timeout_ns = 120_000_000_000
-    checked(build)?
-}
-
 test "text console keyboard, scroll, crash recovery and session switching" {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio,
         std.sys.SleepSys, std.os.Libc, std.sys.ProcSys, pty.PtySys,
     } {
         with_home(|home: str| {
-            build_console(home)?
+            simulator.build(home, .Rex)?
             physical_keys(home)?
             console_recovery(home)?
             console_fallback(home)?

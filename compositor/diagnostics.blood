@@ -29,7 +29,7 @@ priv fn diagnostics_enabled(native: bool) -> bool needs { std.sys.Env, std.os.Li
     if setting == "1" { return true }
     if !native || setting == "0" { return false }
     let st = std.sys.zero_stat()
-    (std.os.Libc.fstat(0, mut st) ?? -1) == 0 && device_major(std.sys.stat_rdev(st)) == 4
+    (std.os.Libc.fstat(0, mut st) ?? -1) == 0 && console.device_major(std.sys.stat_rdev(st)) == 4
 }
 
 priv enum DesktopEvent {

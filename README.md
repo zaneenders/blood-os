@@ -4,11 +4,10 @@ An experimental Linux desktop written in [Blood](https://github.com/anomalyco/bl
 
 ## Try it
 
-Install [Blood 0.0.21 and the build dependencies](GUIDE.md#build-and-verify). From the repo root in a terminal with Kitty graphics support, run the desktop without changing your login setup.
+Install [Blood 0.0.23 and the build dependencies](GUIDE.md#build-and-verify). From the repo root in a terminal with Kitty graphics support, run the desktop without changing your login setup.
 
 ```sh
-git clone https://github.com/anomalyco/blood.git ../blood  # skip if already cloned
-(cd bootstrap && blood run main.blood)
+blood pkg fetch
 blood build --release desktop.main -o bin/blood-os
 bin/blood-os --nested --standalone
 ```

@@ -42,7 +42,7 @@ test "Command slash does not change the form or enter characters" {
             provide { KeyboardDriver } {
                 let s = sign_in(1280, 800, "alex")
                 let field = [0u8; 512]
-                let keys = ConsoleKeys {}
+                let keys = console.Keys {}
                 keys.layout[53] = '/'
                 keys.layout[53+128] = '?'
                 append_scalar(mut s, mut field, 'a')
@@ -78,7 +78,7 @@ test "multi-byte input, delete, escape and switching VTs clear all bytes" {
     provide { PrivateInput } {
         let s = sign_in(1280, 800, "alex")
         let field = [0u8; 512]
-        let keys = ConsoleKeys {}
+        let keys = console.Keys {}
         for ch in "Aé€🎈".chars() { append_scalar(mut s, mut field, ch) }
         assert s.dots == 4 && s.length == 10 && field[10] == 0
         erase_scalar(mut s, mut field)

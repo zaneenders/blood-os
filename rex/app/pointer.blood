@@ -113,16 +113,7 @@ priv fn scroll_steps(mut rest: f64, delta: f64, unit: f64) -> i32 {
     -n
 }
 
-@derive(Copy)
-priv enum PointerReport {
-    Motion { x: f64, y: f64, absolute: bool },
-    Button { code: u32, down: bool },
-    Wheel(f64),
-    Scroll { value: f64, finger: bool },
-    Reset,
-}
-
-priv fn pointer_report(mut w: Workspace, event: PointerReport, mods: u8) {
+priv fn pointer_report(mut w: Workspace, event: console.PointerReport, mods: u8) {
     if !w.mouse { return }
     match event {
         .Motion { x, y, absolute } => pointer_motion(mut w, x, y, absolute, mods),

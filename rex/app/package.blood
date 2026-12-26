@@ -1,29 +1,21 @@
 Package {
     name: "blood_rex"
-    ffi: Ffi {
-        symbols: [
-            "blood_rex_console_*", "libinput_*", "udev_*", "sd_bus_*", "sd_pid_get_session",
-            "sd_session_*", "getpgrp", "tcgetpgrp", "ioctl", "stat", "calloc", "free", "strcmp",
-            "sd_journal_print"
-        ]
-        linux: Link {
-            libs: ["input", "udev", "systemd"]
-        }
-    }
+    ffi: Ffi {}
     src: "."
     entry: "blood_rex.main"
     deps: [
-        Dep { name: "ansi" }
+        Dep { name: "console", caps: [.Env], allow_ffi: true }
+        Dep { name: "ansi", source: .Blood }
         Dep { name: "vtinput", allow_ffi: true }
-        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "pty", caps: [.Env], allow_ffi: true }
-        Dep { name: "vt" }
-        Dep { name: "image" }
-        Dep { name: "tar" }
-        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "tls", caps: [.Fs] }
-        Dep { name: "ui.terminal" }
-        Dep { name: "ui.tokens" }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "kitty.policy" }
+        Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "kitty", allow_ffi: true }
     ]
 }

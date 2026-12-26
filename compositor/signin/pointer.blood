@@ -6,18 +6,16 @@ namespace desktop
 priv extern service SignInInput {
     @c_symbol("desktop_open_mouse") fn opener() -> std.ffi.CFn<fn(std.ffi.CStr, i32, u64) -> i32>;
     @c_symbol("desktop_close_mouse") fn closer() -> std.ffi.CFn<fn(i32, u64) -> ()>;
-    fn tap(device: u64, enabled: i32) -> i32 = "libinput_device_config_tap_set_enabled";
 }
 
 @export("desktop_open_mouse")
 pub fn open_mouse(path: std.ffi.CStr, flags: i32, data: u64) -> i32 {
-    provide { Login, AccountSys, std.Unsafe, std.os.Libc } {
-        if data == 0 || AccountSys.euid() != 0 || !foreground_vt(1) { return -std.os.EACCES }
+    provide { console.Login, AccountSys, std.Unsafe, std.os.Libc } {
+        if data == 0 || AccountSys.euid() != 0 || !console.foreground_vt(1) { return -std.os.EACCES }
         let st = std.sys.zero_stat()
-        if Login.stat(path, mut st) != 0 || (std.sys.stat_mode(st) & 0xf000) != 0x2000 { return -19 }
+        if console.Login.stat(path, mut st) != 0 || (std.sys.stat_mode(st) & 0xf000) != 0x2000 { return -19 }
         let rdev = std.sys.stat_rdev(st)
-        let dev = std.ffi.Ptr.from_raw<DeviceAccess>(data).read()
-        if device_major(rdev) != 13 || !pointer_device(dev.udev, rdev) { return -std.os.EACCES }
+        if !console.greeter_pointer(data, rdev) { return -std.os.EACCES }
         let fd = std.os.Libc.open_cstr(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow()
             | (flags & std.os.O_NONBLOCK), 0) ?? return -std.os.EACCES
         if (std.os.Libc.fstat(fd, mut st) ?? -1) != 0 || std.sys.stat_rdev(st) != rdev {
@@ -35,29 +33,16 @@ pub fn close_mouse(fd: i32, data: u64) {
     }
 }
 
-priv fn open_pointer(mut s: PointerSeat) -> bool needs { SignInInput, Login, LibInput, std.Unsafe } {
-    s.udev = Login.udev()
-    if s.udev == 0 { return false }
-    s.access = Login.alloc(1, std.mem.size_of<DeviceAccess>())
-    if s.access == 0 { return false }
-    let access = DeviceAccess { open: SignInInput.opener(), close: SignInInput.closer(), udev: s.udev, bus: 0, vt: 1 }
-    std.ffi.MutPtr.from_raw<DeviceAccess>(s.access).write(access)
-    s.input = LibInput.create(s.access, s.access, s.udev)
-    if s.input == 0 { return false }
-    LibInput.quiet(s.input, 0)
-    LibInput.assign(s.input, c"seat0".as_ptr()) == 0
+priv fn open_pointer(mut s: console.PointerSeat) -> bool needs { SignInInput, console.Login, console.LibInput, std.Unsafe } {
+    console.open_greeter(mut s, SignInInput.opener(), SignInInput.closer())
 }
 
-priv fn read_pointer(mut s: SignIn, mut field: [u8], input: u64)
-    needs { LibInput, SignInInput, PrivateInput }
+priv fn read_pointer(mut s: SignIn, mut field: [u8], seat: console.PointerSeat)
+    needs { console.LibInput, PrivateInput }
 {
-    if input == 0 || LibInput.dispatch(input) != 0 { return }
+    if !seat.dispatch() { return }
     loop {
-        let event = LibInput.next(input)
-        if event == 0 { break }
-        if LibInput.kind(event) == 1 { let _ = SignInInput.tap(LibInput.device(event), 1) }
-        let report = decode_pointer(event, s.width.to_u32(), s.height.to_u32())
-        LibInput.finish(event)
-        if !s.busy && report is .Some(item) { form_pointer(mut s, mut field, item) }
+        let .Some(item) = seat.next_report(s.width.to_u32(), s.height.to_u32()) else { break }
+        if !s.busy { form_pointer(mut s, mut field, item) }
     }
 }

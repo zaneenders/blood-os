@@ -53,9 +53,9 @@ Tab accepts the full history suggestion, even when only part of it fits on scree
 
 Completion ignores ASCII letter case and inserts the spelling of the match. For example, `cd ~/dev` followed by Tab completes to `cd ~/Developer/` when that directory is the only match. If several names match, use Tab or Shift+Tab to cycle through them and Esc to cancel.
 
-The [bsh_tools package](../bsh_tools) formats the prompt, suggests history entries and matches fuzzy queries. The prompt abbreviates home to `~` and keeps the 🩸 marker. In a Git checkout, `· main +3` means three changed entries on branch main. Git status has a 100 ms timeout. Commands lasting at least two seconds show their duration. Text colors distinguish the host, path, Git branch, duration and exit status. The entire prompt uses the terminal background. As you type, the shell highlights commands, options, quoted words, variables, pipes, redirects and comments. An unresolved literal command at the start of the line appears in red. Run `export NO_COLOR=1` to turn them off or `unset NO_COLOR` to restore them. A terminal with `TERM=dumb` also gets plain text.
+The [bsh_tools package](tools/) formats the prompt, suggests history entries and matches fuzzy queries. The prompt abbreviates home to `~` and keeps the 🩸 marker. In a Git checkout, `· main +3` means three changed entries on branch main. Git status has a 100 ms timeout. Commands lasting at least two seconds show their duration. Text colors distinguish the host, path, Git branch, duration and exit status. The entire prompt uses the terminal background. As you type, the shell highlights commands, options, quoted words, variables, pipes, redirects and comments. An unresolved literal command at the start of the line appears in red. Run `export NO_COLOR=1` to turn them off or `unset NO_COLOR` to restore them. A terminal with `TERM=dumb` also gets plain text.
 
-Try typing `git stat` and pressing Tab to get `git status`. At the start of a command or after a pipe, Tab searches built-ins and executables on your current `PATH`. The first argument of `git`, `blood` and `rex` offers common subcommands. Try `git switch` for local branches, `git status --` for flags, `rex -S` for hosts, and `rex run -s` for local sessions. At the workspace root, `blood build` suggests literal entry declarations and `blood test` suggests workspace members. For paths, try `cd ~/De` or `cat shell/e`. Directories get a trailing slash, `cd` suggests only directories, and hidden names require a leading dot. Type `echo $HO` and press Tab to complete a variable name without revealing its value in the menu.
+Try typing `git stat` and pressing Tab to get `git status`. At the start of a command or after a pipe, Tab searches built-ins and executables on your current `PATH`. The first argument of `git`, `blood` and `rex` offers common subcommands. Try `git switch` for local branches, `git status --` for flags, `rex -S` for hosts, and `rex run -s` for local sessions. At the workspace root, `blood build` suggests declared entry points or a conventional `main` in `main.blood`, and `blood test` suggests workspace members. For paths, try `cd ~/De` or `cat shell/e`. Directories get a trailing slash, `cd` suggests only directories, and hidden names require a leading dot. Type `echo $HO` and press Tab to complete a variable name without revealing its value in the menu.
 
 Tab inserts the shared prefix first. When the menu appears, Tab and Shift+Tab preview choices on the command line. Keep typing to accept the preview, or press Enter to run the displayed line. Esc cancels the preview and keeps the shared prefix.
 
@@ -147,13 +147,14 @@ The installed Ladybird 2026.52.0 provides a terminal renderer. [Blood Rex](../re
 
 ## Build and test
 
-Use the repository bootstrap in the [desktop guide](../GUIDE.md#build-and-verify). The shell and its [PTY backend](../platform/README.md) build from Blood sources with the host libc. The live browser command needs the `ladybird` executable on PATH with terminal mode support.
+Install the build dependencies in the [desktop guide](../GUIDE.md#build-and-verify). The shell and its [PTY backend](../platform/README.md) build from Blood sources with the host libc. The live browser command needs the `ladybird` executable on PATH with terminal mode support.
 
 ```console
+blood pkg fetch
 blood build --release blood_shell.main -o bin/bsh
 blood build --release blood_rex.main -o bin/blood-rex
 blood build --release desktop.main -o bin/blood-os
-blood test --release pkg/pty pkg/ui/terminal pkg/kitty bsh_tools shell rex/app --timeout 180
+blood test --release platform/pty platform/kitty shell rex/app --timeout 180
 blood check shell rex/app compositor
 blood lint shell rex/app
 ```

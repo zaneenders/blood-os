@@ -1,6 +1,6 @@
 namespace kitty
 
-priv fn ktt_create_shm(name: str, payload: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+priv fn create_shm(name: str, payload: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let path = if name.starts_with("/") { "/dev/shm$name" } else { "/dev/shm/$name" }
     let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
     defer std.os.close_quiet(move fd)
@@ -13,11 +13,11 @@ test "a temporary Kitty transmission is consumed before a placement in the same 
         let dir = std.test.TempDir.with_prefix("kitty-transfer")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("tty-graphics-protocol-pixel.rgba")?
-        std.sys.Fs.write(path, ktt_bytes_vec(b"\xff\x00\x00\xff"))?
-        let limits = ui.terminal.KittyTransferLimits.local_with_tmpdir(.Some(dir.path()))
+        std.sys.Fs.write(path, bytes_vec(b"\xff\x00\x00\xff"))?
+        let limits = kitty.policy.Limits.local_with_tmpdir(.Some(dir.path()))
         let term = vt.Terminal.new(24, 80)
         let stream = std.bytes.Bytes.new()
-        ktt_append_kitty_cmd(mut stream, "a=t,i=7,f=32,s=1,v=1,t=t", path)
+        append_kitty_cmd(mut stream, "a=t,i=7,f=32,s=1,v=1,t=t", path)
         stream.push_str("\x1b_Ga=p,i=7,p=1\x1b\\")
         let step = term.feed_until_kitty_transfer(stream.view_of())
         let .Some(request) = step.request else { assert false; return }
@@ -37,8 +37,8 @@ test "disposable Kitty paths must have one link and cannot remove another name" 
         let alias = dir.join("tty-graphics-protocol-linked.bin")?
         std.sys.write_text(original, "keep")?
         std.os.link(original, alias)?
-        let limits = ui.terminal.KittyTransferLimits.local_with_tmpdir(.Some(dir.path()))
-        assert load_kitty_transfer(ktt_req(.TempFile, alias, 0, 0, 64), limits) is .Err(.AccessDenied)
+        let limits = kitty.policy.Limits.local_with_tmpdir(.Some(dir.path()))
+        assert load_kitty_transfer(request(.TempFile, alias, 0, 0, 64), limits) is .Err(.AccessDenied)
         assert std.sys.Fs.exists(alias)? && std.sys.Fs.exists(original)?
     }
 }

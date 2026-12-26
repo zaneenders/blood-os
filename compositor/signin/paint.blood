@@ -10,6 +10,11 @@ priv fn screen(s: SignIn) -> Canvas {
         pixels: Vec.filled<u32>(s.width * s.height, CHROME) }
 }
 
+priv fn message_box(s: SignIn) -> Bounds {
+    let field = control(s, .Password)
+    box(field.x, field.y + 59*s.scale, field.w, 26*s.scale)
+}
+
 priv fn paint(mut frame: Canvas, wall: Canvas, mut f: linuxvt.Typeface, s: SignIn, date: str)
     needs { linuxvt.Fonts, std.Unsafe }
 {
@@ -54,10 +59,10 @@ priv fn paint(mut frame: Canvas, wall: Canvas, mut f: linuxvt.Typeface, s: SignI
     }
     if !editing && !s.busy { rect(mut frame, content.x + count*11*m - m, b.y + 15*m, m, 18*m, ACCENT) }
     if !s.progress.is_empty() {
-        type_line(mut frame, mut f, box(b.x, b.y + 59*m, b.w, 26*m), s.progress, 15*m, 550, ACCENT, true)
+        type_line(mut frame, mut f, message_box(s), s.progress, 15*m, 550, ACCENT, true)
     } else if !s.notice.is_empty() || s.caps {
         let msg = if !s.notice.is_empty() { s.notice.clone() } else { "Caps Lock is on" }
-        type_line(mut frame, mut f, box(b.x, b.y + 59*m, b.w, 26*m), msg, 14*m, 550,
+        type_line(mut frame, mut f, message_box(s), msg, 14*m, 550,
             if s.notice.is_empty() { INK } else { 0xffffb7c6 }, true)
     }
     if touch_controls(s) {

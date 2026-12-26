@@ -419,7 +419,7 @@ pub fn Transport.wait_with(t: Transport, c: Client, pointer: i32, keyboard: bool
         n = rex_poll(t.links[0].control, t.links[0].streams, mut fds, c.state.active)
     } else {
         for i in 0..t.shells.len() {
-            let fd = t.shells[i].wait_handle().as_raw_fd() ?? -1
+            let fd = t.shells[i].raw_fd()
             let events = if c.state.views[i].tx.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT }
             fds.items[n] = std.os.PollFd { fd, events, revents: 0 }
             n += 1

@@ -198,27 +198,27 @@ test "native Caps Lock acts as Left Ctrl without changing the console lock state
         provide { linuxvt.Driver } {
             provide { KeyboardDriver } {
                 let w = sample()
-                let k = ConsoleKeys { caps_as_ctrl: true, leds: 4 }
+                let k = console.Keys { caps_as_ctrl: true, leds: 4 }
                 k.layout[46] = 0x0b63
                 k.layout[174] = 'C'
                 desktop_console_input(mut k, mut w, b"\x3a\x3a\x2e\xae\xba\x2e\xae")
                 assert (w.client.take_input().to_str() ?? "") == "\x03c"
-                assert k.leds == 4 && console_mods(k) == 0
+                assert k.leds == 4 && console.mods(k) == 0
                 w.way.enabled = true
                 w.way.shown = true
                 // Hold both Ctrl sources, release Caps first, then Left Ctrl.
                 desktop_console_input(mut k, mut w, b"\x3a\x3a\x1d\xba")
-                assert console_mods(k) == terminal.MOD_CTRL
+                assert console.mods(k) == terminal.MOD_CTRL
                 desktop_console_input(mut k, mut w, b"\x2e\xae\x9d")
                 assert w.way.events.len() == 4
                 assert w.way.events[0] is .Physical { evdev: 29, down: true, mods: 4, locked: 0 }
                 assert w.way.events[1] is .Physical { evdev: 46, down: true, mods: 4, locked: 0 }
                 assert w.way.events[2] is .Physical { evdev: 46, down: false, mods: 4, locked: 0 }
                 assert w.way.events[3] is .Physical { evdev: 29, down: false, mods: 0, locked: 0 }
-                assert k.leds == 4 && console_mods(k) == 0
-                let greeter = ConsoleKeys {}
-                assert console_event(mut greeter, 58) is .Leds(4)
-                assert console_mods(greeter) == 0
+                assert k.leds == 4 && console.mods(k) == 0
+                let greeter = console.Keys {}
+                assert console.event(mut greeter, 58) is .Leds(4)
+                assert console.mods(greeter) == 0
             }
         }
     }
@@ -227,16 +227,16 @@ test "native Caps Lock acts as Left Ctrl without changing the console lock state
 test "returning to the desktop drops stale Ctrl presses and keeps the Caps mapping" {
     let w = sample()
     w.way.enabled = true
-    let k = ConsoleKeys { caps_as_ctrl: true, leds: 2 }
-    let _ = console_event(mut k, 29)
-    let _ = console_event(mut k, 58)
-    let _ = console_event(mut k, 157)
-    assert console_mods(k) == terminal.MOD_CTRL
+    let k = console.Keys { caps_as_ctrl: true, leds: 2 }
+    let _ = console.event(mut k, 29)
+    let _ = console.event(mut k, 58)
+    let _ = console.event(mut k, 157)
+    assert console.mods(k) == terminal.MOD_CTRL
     resume_keyboard(mut k, mut w)
-    assert console_mods(k) == 0 && k.leds == 2
+    assert console.mods(k) == 0 && k.leds == 2
     assert w.way.events.len() == 1 && w.way.events[0] is .ReleaseKeys
-    assert console_event(mut k, 58) is .None
-    assert console_mods(k) == terminal.MOD_CTRL
+    assert console.event(mut k, 58) is .None
+    assert console.mods(k) == terminal.MOD_CTRL
 }
 
 test "an idle Wayland display leaves Alt+B with the shell" {
@@ -306,7 +306,7 @@ test "VT modifier release and key repeat cannot leak a browser shortcut to Rex" 
         provide { linuxvt.Driver } {
             provide { KeyboardDriver } {
                 let w = sample()
-                let k = ConsoleKeys {}
+                let k = console.Keys {}
                 w.way.enabled = true
                 w.way.front = 1
                 k.layout[48] = 'b'

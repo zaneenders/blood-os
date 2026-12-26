@@ -1,0 +1,43 @@
+/// Compile a dedicated entry from the workspace under test. Its store,
+/// executable, keyboard layout and any sign-in policy belong to this test.
+namespace simulator
+
+@derive(Copy)
+pub enum Target { Desktop, Greeter, Rex }
+
+priv fn checked(cmd: std.sys.Command) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stdout)
+        std.sys.Stdio.eprintln(result.stderr)
+        fail std.sys.io(.Invalid, cmd.program)
+    }
+}
+
+pub fn build(home: str, target: Target)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let keys = std.sys.command("loadkeys")
+    keys.args = ["-b", "defkeymap"]
+    keys.stdout = .File { path: "$home/layout" }
+    checked(keys)?
+    let layout = std.sys.Fs.read("$home/layout")?
+    if layout.len() < 263 + 4 * 256 || !std.bytes.eq(layout.view_of()[0..11], b"bkeymap\x01\x01\x01\x01") ||
+        std.bytes.load_u16_le(layout.view_of(), 263 + 11 * 2) != 48 {
+        fail std.sys.io(.Invalid, "$home/layout")
+    }
+    let (entry, mode, output) = match target {
+        .Desktop => ("desktop.simulator.main", "--dev", "simulator"),
+        .Greeter => {
+            std.sys.Fs.make_dir_all("$home/policy")?
+            std.sys.Fs.make_dir_all("$home/login/assets")?
+            let _ = std.sys.Fs.copy_file("login/assets/Figtree.ttf", "$home/login/assets/Figtree.ttf")?
+            ("desktop.greeter_simulator.main", "--release", "simulator")
+        },
+        .Rex => ("blood_rex.simulator.main", "--release", "blood-rex"),
+    }
+    let cmd = std.sys.command("blood")
+    cmd.args = ["build", mode, entry, "--db", "$home/store", "-o", "$home/$output"]
+    cmd.timeout_ns = 120_000_000_000
+    checked(cmd)?
+}

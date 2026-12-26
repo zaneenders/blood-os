@@ -15,7 +15,7 @@ An isolated build and the release binaries in `bin/` each passed all **403 tests
 - [x] Parse a two-window fixture with a nested split, unavailable leaf and floating layer. Check window order, IDs, fractional bounds, zoom and per-window focus in [rex_tests.blood](app/rex_tests.blood).
 - [x] Retain each server window and layer in [rex_layout.blood](app/rex_layout.blood). Split nodes point to their before and after children. Unsupported leaves stay visible without opening a terminal stream. A wholly unsupported session fails attachment safely.
 - [x] Keep VTs, scrollback, pending input, activity and streams together by block ID. [Reconciliation](app/rex.blood) and the [two-client regression](app/pane_attach_tests.blood) cover an external swap during typing and removal of a pending target.
-- [x] Separate storage from Super+1–9. [Window navigation](app/workspace.blood) and [bounded polling](app/embedded.blood) reach window 16 with input and other descriptors present. The independent `--standalone` PTY mode still has nine slots.
+- [x] Separate storage from Super+1–9. [Window navigation](app/views.blood) and [bounded polling](app/embedded.blood) reach window 16 with input and other descriptors present. The independent `--standalone` PTY mode still has nine slots.
 - [x] Use [session.bootstrap](app/rex_bootstrap.blood) on a new revision 69 app connection when the session ID is exact. [Private server tests](app/rex_bootstrap_tests.blood) compare a two-pane attach with and without the optimization. Check session identity, event ordering, expiry and single use before passing a ticket to a terminal stream.
 
 ## 2. Display and edit real splits
@@ -97,18 +97,9 @@ blood run rex/tools/coverage.blood -- bin/rex-api.json > bin/Rex-Protocol-Method
 
 ## Verify and hand off
 
-Run from the project root. Follow [build prerequisites and bootstrap](../GUIDE.md#build-and-verify) for a fresh checkout. Bootstrap stages pinned libraries in `pkg/` and copies shared input adapters from `rex/app/` and display adapters from `platform/desktop/` into `compositor/platform/`. Edit the originals and rerun bootstrap after changing an adapter.
+Run the [full build and test suite](../GUIDE.md#build-and-verify) from the project root. The client and compositor share [console input](../platform/console/). Check the embedded client with both previews.
 
 ```sh
-blood check pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app rex/tests
-blood lint pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app rex/tests
-blood build --release blood_shell.main -o bin/bsh
-blood build --release desktop.greeter_main -o bin/blood-greeter
-blood build --release blood_login.main -o bin/blood-login
-blood build --release blood_rex.main -o bin/blood-rex
-blood build --release blood_rex_pty.main -o bin/blood-rex-probe
-blood build --release desktop.main -o bin/blood-os
-BLOOD_NO_VERDICT_CACHE=1 blood test --release pkg/pty pkg/ui/terminal pkg/kitty wayland shell graphics compositor login linuxvt/input linuxvt rex/app rex/tests --timeout 180
 bin/blood-os --preview-panes bin/rex-panes.png
 bin/blood-os --preview-palette bin/rex-palette.png
 ```

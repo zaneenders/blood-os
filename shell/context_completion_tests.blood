@@ -17,7 +17,8 @@ test "contextual completion understands Git flags and Blood manifests" {
         assert !matches_for("git log -- --onel", env, 0).names.contains("--oneline")
         let manifest = "Workspace { members: [\"app\", \"packages/lib\", \"../other\", \"/external\"] }"
         assert manifest_members(manifest) == ["app", "packages/lib"]
-        assert matches_for("blood test pkg/ui/to", env, 0).names.contains("pkg/ui/tokens")
+        assert matches_for("blood test platform/kitty/po", env, 0).names.contains("platform/kitty/policy")
         assert matches_for("blood build --release blood_sh", env, 0).names == ["blood_shell.main"]
+        assert matches_for("blood build desk", env, 0).names == ["desktop.main"]
     }
 }

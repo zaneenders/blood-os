@@ -264,7 +264,7 @@ priv fn saved_host_probe(protocol: str, root: str)
         let client = Client.new(120, 32, 8, 16)
         link.attach(mut client, "work", .Create)?
         wait_remote(mut link, mut client, "REX_READY>")?
-        client.state.local_images = .Some(ui.terminal.KittyTransferLimits.none())
+        client.state.local_images = .Some(kitty.policy.Limits.none())
         let here = client.session()
         let our_block = active_block(client.state)
         let _ = rpc(mut link.links[0].control, "hosts.put",
@@ -651,8 +651,10 @@ test "Blood Rex selects a unique mapped peer for every channel" {
 test "live Blood Rex connects to a saved tailnet peer through the private dial socket" {
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live,
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
-        let .Some(url) = std.sys.Env.var("BLOOD_REX_LIVE_URL") else { return }
         let path = rex_path("")
+        let dir = rex_runtime()
+        assert path == "$dir/blood-rex/server.sock" || path == "$dir/rex/server.sock"
+        let .Some(url) = std.sys.Env.var("BLOOD_REX_LIVE_URL") else { return }
         assert path.ends_with("/blood-rex/server.sock")
         let c = endpoint_control(url, path)?
         defer close_control(move c)

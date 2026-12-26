@@ -54,8 +54,11 @@ Caps Lock acts as Left Ctrl on the native desktop.
 Ctrl+Alt+Esc returns to the console. Ctrl+] detaches from a Rex session.
 """
 
-priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, opts: WayOptions) -> u8
-    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, ConsoleSys, PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+@derive(Copy)
+priv enum RadioMode { System, Disabled }
+
+priv fn live(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, opts: WayOptions, radio: RadioMode) -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
         graphics.Gpu, std.mem.Arena, std.sys.Stdio, std.sys.Env, std.sys.Fs, WallClock,
         linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
 {
@@ -67,10 +70,10 @@ priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, o
     defer { diagnose(mut w, .Stopped); flush_workspace(mut w) }
     w.status.prefs = read_preferences(desktop_config_directory())
     let wall = canvas(w)
-    if photo_wallpaper(mut wall) { console_log(c"Blood OS: photo wallpaper ready") }
-    else if gpu_wallpaper(mut wall, false) { console_log(c"Blood OS: GPU wallpaper ready") }
+    if photo_wallpaper(mut wall) { console.log(c"Blood OS: photo wallpaper ready") }
+    else if gpu_wallpaper(mut wall, false) { console.log(c"Blood OS: GPU wallpaper ready") }
     else {
-        console_log(c"Blood OS: using CPU wallpaper")
+        console.log(c"Blood OS: using CPU wallpaper")
         wallpaper(mut wall)
     }
     let frame = canvas(w)
@@ -114,7 +117,7 @@ priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, o
         preference_turn(mut w, mut wall)
         update_occupancy(mut w, w.space, transport.active() || w.way.front != 0)
         clipboard_turn(mut clips, mut w, mut wl, rendered)
-        radio_turn(mut radios, mut w, rendered)
+        if radio is .System { radio_turn(mut radios, mut w, rendered) }
         let composed = host.now()
         let presented = present_frame(mut w, mut frame, wall, mut movie)
         if w.diagnostics.enabled {
@@ -129,23 +132,22 @@ priv fn live(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, o
         }
         flush_desktop(mut w, mut spaces)
         let index_due = if indexes.is_empty() { 0u64 } else { host.now()+10_000_000 }
-        wait_way(wl, transport, w, PointerSys.fd(keys.seat), index_due, clips)
+        wait_way(wl, transport, w, console.PointerSys.fd(keys.seat), index_due, clips)
         if !read_desktop(mut w, mut keys, mut host, mut input) { break }
     }
     0
 }
 
 // A key held at the switch may have been released on another VT.
-priv fn resume_keyboard(mut keys: ConsoleKeys, mut w: Workspace) {
-    reset_console_keys(mut keys, mut w)
+priv fn resume_keyboard(mut keys: console.Keys, mut w: Workspace) {
+    console.reset(mut keys, mut w)
     if w.way.enabled { w.way.events.push(.ReleaseKeys) }
 }
 
-priv fn read_desktop(mut w: Workspace, mut keys: ConsoleKeys, mut host: terminal.Host, mut input: [u8]) -> bool
-    needs { PointerSys, ConsoleSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+priv fn read_desktop(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, mut input: [u8]) -> bool
+    needs { console.PointerSys, console.Keyboard, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 {
-    let mods = console_mods(keys)
-    PointerSys.read(mut keys.seat, mut w, mods)
+    console.read_pointer(mut keys, mut w)
     let n = host.read(host.now(), mut input)
     if n > 0 && !host.last_read_was_report() { desktop_console_input(mut keys, mut w, input[0..n.to_u64()]) }
     n >= 0
@@ -235,14 +237,14 @@ priv fn restore_pointer(mut frame: Canvas, w: Workspace) {
     }
 }
 
-priv fn native(rex: bool, selection: str, opts: WayOptions) -> u8
-    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, ConsoleSys, PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+priv fn native(rex: bool, selection: str, opts: WayOptions, radio: RadioMode) -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
         graphics.Gpu, std.mem.Arena, std.sys.Stdio, std.sys.Env, std.sys.Fs, WallClock,
         linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
 {
     linuxvt.Console.desktop_scale(read_preferences(desktop_config_directory()).scale.to_u32())
-    let keys = ConsoleKeys { caps_as_ctrl: true }
-    let flags = ConsoleSys.prepare(mut keys.layout)
+    let keys = console.Keys { caps_as_ctrl: true }
+    let flags = console.Keyboard.prepare(mut keys.layout)
     if flags < 0 {
         std.sys.Stdio.eprintln("Start blood-os from a foreground Linux text console, or use --preview FILE.png.")
         return 2
@@ -253,7 +255,7 @@ priv fn native(rex: bool, selection: str, opts: WayOptions) -> u8
     let opened = false
     while host.is_tty() {
         opened = Display.open(mut grid, 0) == 1
-        if opened || !retry_console(deadline) { break }
+        if opened || !console.retry(deadline) { break }
     }
     if !opened {
         let _ = terminal.Host.close(move host)
@@ -261,17 +263,17 @@ priv fn native(rex: bool, selection: str, opts: WayOptions) -> u8
         return 1
     }
     keys.leds = flags.to_u8()
-    keys.active = enter_console(mut keys, true)
+    keys.active = console.enter(mut keys, true)
     let ok = keys.active && grid[0] / grid[2] >= 40 && grid[1] / grid[3] >= 15 && Display.start() == 1
     let status = 1u8
     if ok {
         let w = layout(grid[0].to_u64(), grid[1].to_u64(), grid[2].to_u64(), grid[3].to_u64(), rex)
         load_interface_font(mut w.client)
         start_workspace(mut w, selection, true)
-        status = live(mut w, mut keys, mut host, opts)
+        status = live(mut w, mut keys, mut host, opts, radio)
     }
     Display.close()
-    let restored = !keys.active || leave_console(mut keys)
+    let restored = !keys.active || console.leave(mut keys)
     let code = terminal.Host.close(move host)
     if !restored || code != 0 { std.sys.Stdio.eprintln("Console restoration failed."); return 1 }
     if !ok { std.sys.Stdio.eprintln("Unable to start graphics on this VT.") }
@@ -279,8 +281,8 @@ priv fn native(rex: bool, selection: str, opts: WayOptions) -> u8
     status
 }
 
-priv fn run() -> u8
-    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, ConsoleSys, PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+priv fn run(radio: RadioMode) -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
         std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys, graphics.Gpu, std.mem.Arena, WallClock,
         linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
     fails { std.sys.IoError, image.Error }
@@ -367,22 +369,35 @@ priv fn run() -> u8
         selection = opts[1].clone()
     } else if opts.len != 0 && !standalone { std.sys.Stdio.eprintln(HELP); return 2 }
     if remote { return nested(!standalone, selection, way)? }
-    native(!standalone, selection, way)
+    native(!standalone, selection, way, radio)
+}
+
+priv layer DesktopHost = {
+    DesktopJournal, wayland.Linux, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+    std.os.Libc, std.sys.SystemFs, graphics.Gpu, std.sys.SleepSys, std.sys.Random.Live,
+    std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, WallClock,
+    std.os.ExitCleanup, terminal.HostSys, pty.PtySys
+}
+
+priv fn start_desktop(radio: RadioMode) -> u8
+    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys,
+        pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs,
+        std.sys.SleepSys, graphics.Gpu, std.mem.Arena, WallClock, linuxvt.Console, std.sys.Random, std.sys.Clock,
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+{
+    std.sys.Process.ignore_sigpipe()
+    try { run(radio)? } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Blood OS failed at $path ($kind)"); 1u8 },
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("Failed to encode preview"); 1u8
+        },
+    }
 }
 
 pub fn main() -> u8 {
-    provide { DesktopJournal, wayland.Linux, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.sys.SystemFs, graphics.Gpu, std.mem.Arena,
-        std.sys.SleepSys, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, Login, LibInput, std.Unsafe, WallClock, linuxvt.Native, std.os.ExitCleanup, terminal.HostSys, pty.PtySys } {
-        std.sys.Process.ignore_sigpipe()
+    provide { DesktopHost, std.Unsafe, std.mem.Arena, console.Login, console.LibInput, linuxvt.Native } {
         provide { linuxvt.Driver } {
-            provide { LinuxPointer, KeyboardDriver, NativeScreen } {
-                try { run()? } catch {
-                    std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Blood OS failed at $path ($kind)"); 1u8 },
-                    image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
-                        std.sys.Stdio.eprintln("Failed to encode preview"); 1u8
-                    },
-                }
-            }
+            provide { console.LinuxPointer, KeyboardDriver, NativeScreen } { start_desktop(.System) }
         }
     }
 }

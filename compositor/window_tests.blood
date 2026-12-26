@@ -29,7 +29,7 @@ test "native window shortcuts bypass the client and keep Ctrl Alt F4 for the con
         provide { linuxvt.Driver } {
             provide { KeyboardDriver } {
                 let w = sample()
-                let keys = ConsoleKeys {}
+                let keys = console.Keys {}
                 keys.layout[16] = 'q'
                 keys.layout[50] = 'm'
                 w.way.enabled = true
@@ -42,9 +42,9 @@ test "native window shortcuts bypass the client and keep Ctrl Alt F4 for the con
                     else { assert ev is .Physical { evdev, .. } && (evdev == 56 || evdev == 125) }
                 }
                 assert actions == [wayland.WindowAction.Close, .Quit, .Minimize, .ToggleSize]
-                let _ = console_event(mut keys, 29)
-                let _ = console_event(mut keys, 56)
-                assert console_event(mut keys, 62) is .Activate(4)
+                let _ = console.event(mut keys, 29)
+                let _ = console.event(mut keys, 56)
+                assert console.event(mut keys, 62) is .Activate(4)
             }
         }
     }

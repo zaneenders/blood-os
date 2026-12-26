@@ -130,17 +130,18 @@ Use **Show Terminal Info** to filter the working directory, input and screen mod
 
 ## Build and test
 
-Build on Linux with Blood 0.0.21, Git, tar, Clang and development files for libinput 1.19+, libudev and libsystemd. The bootstrap command reads pinned packages from the adjacent `../blood` checkout into the ignored `pkg/` directory. Set `BLOOD_SOURCE` to an absolute checkout path to use another location.
+Build on Linux with [Blood 0.0.23](../GUIDE.md#build-and-verify), Git, Clang and development files for libinput 1.19+, libudev and libsystemd. The [console package](../platform/console/) handles shared keyboard and pointer input.
 
 From the repository root with `blood` on PATH, run
 
 ```sh
-(cd bootstrap && blood run main.blood)
-blood check rex/app/ linuxvt/input/
-blood lint rex/app/ linuxvt/input/
+blood pkg fetch
+blood check rex/app/ platform/console/ linuxvt/input/
+blood lint rex/app/ platform/console/ linuxvt/input/
 blood build --release blood_rex.main -o bin/blood-rex
 blood build --release blood_rex_pty.main -o bin/blood-rex-probe
-blood test --release rex/app/ linuxvt/input/ --timeout 180
+blood build --release blood_shell.main -o bin/bsh
+blood test --release rex/app/ platform/console/ linuxvt/input/ --timeout 180
 BLOOD_NO_VERDICT_CACHE=1 blood test --release rex/tests/ --timeout 180
 install -Dm755 bin/blood-rex "$HOME/.local/bin/blood-rex"
 ```

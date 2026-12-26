@@ -1,0 +1,283 @@
+namespace pty
+
+/// Terminal dimensions in character cells and optional pixel dimensions.
+@derive(std.Eq, std.Hash, std.Show, std.Default, Copy)
+pub struct WinSize {
+    pub rows: u16,
+    pub cols: u16,
+    pub xpixel: u16 = 0u16,
+    pub ypixel: u16 = 0u16,
+}
+
+/// Creates a `WinSize` with the given character-cell dimensions and zero pixel dimensions.
+pub fn WinSize.new(rows: u16, cols: u16) -> WinSize {
+    WinSize { rows, cols, xpixel: 0u16, ypixel: 0u16 }
+}
+
+/// Sealed OS process identifier for a spawned PTY child.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct ProcessId {
+    priv raw: u32,
+}
+
+/// Returns the underlying OS process ID.
+pub fn ProcessId.raw(id: ProcessId) -> u32 { id.raw }
+
+priv fn process_id_from_raw(raw: u32) -> ProcessId { ProcessId { raw } }
+
+/// Termination or job-control signal delivered to a `Pty` child.
+///
+/// Signals reach every process group in the child's session.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Signal {
+    Hangup,
+    Interrupt,
+    Quit,
+    Terminate,
+    Kill,
+}
+
+/// Outcome of a terminated `Pty` child, distinguishing normal exit codes (e.g. `Exited(137)`)
+/// from signal termination (e.g. `Signaled(9)`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ExitStatus {
+    Exited(u32),
+    Signaled(u32),
+    Unknown,
+}
+
+/// Returns `true` strictly when the child exited normally with code `0`.
+pub fn ExitStatus.is_success(s: ExitStatus) -> bool {
+    match s {
+        .Exited(code) => code == 0u32,
+        .Signaled(_) | .Unknown => false,
+    }
+}
+
+/// Returns the exit code when the child exited normally, or `None` if signaled or unknown.
+pub fn ExitStatus.code(s: ExitStatus) -> Option<u32> {
+    match s {
+        .Exited(code) => .Some(code),
+        .Signaled(_) | .Unknown => .None,
+    }
+}
+
+/// Returns the terminating signal number when the child ended by signal, or `None` otherwise.
+pub fn ExitStatus.signal(s: ExitStatus) -> Option<u32> {
+    match s {
+        .Signaled(sig) => .Some(sig),
+        .Exited(_) | .Unknown => .None,
+    }
+}
+
+/// Line-discipline canonical and echo state observed on a `Pty`.
+///
+/// Pairing `ICANON` with `ECHO` distinguishes real password prompts (`CanonicalNoEcho`, e.g.
+/// `sudo`, `ssh`, `read -s`) from interactive shell line editors and raw TUIs (`RawNoEcho`, e.g.
+/// `zsh` ZLE, `bash` readline, `fish`, `vim`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum LineMode {
+    /// Canonical line buffering and echo are both enabled (`ICANON` and `ECHO` set).
+    CanonicalEcho,
+    /// Canonical line buffering is enabled and echo is disabled (`ICANON` set, `ECHO` clear).
+    CanonicalNoEcho,
+    /// Non-canonical input with echo enabled (`ICANON` clear, `ECHO` set).
+    RawEcho,
+    /// Non-canonical input with echo disabled (`ICANON` and `ECHO` clear).
+    RawNoEcho,
+    /// Line mode cannot be determined (EOF/reaped, `tcgetattr` error).
+    Unknown,
+}
+
+/// Returns `true` strictly when the slave is in canonical no-echo mode (`ICANON` on, `ECHO` off),
+/// matching conventional password prompts without flagging raw TUIs or shell line editors.
+pub fn LineMode.is_password_prompt(m: LineMode) -> bool {
+    m is LineMode.CanonicalNoEcho
+}
+
+/// Line-discipline echo state observed on a `Pty`, derived from `LineMode`.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum EchoState {
+    /// Echo is enabled (`ECHO` set in the slave termios `c_lflag`).
+    Enabled,
+    /// Echo is disabled (`ECHO` clear, e.g. password prompt or raw mode).
+    Disabled,
+    /// Echo state cannot be determined (EOF/reaped, `tcgetattr` error).
+    Unknown,
+}
+
+/// Environment construction policy for a spawned `Pty` child.
+@derive(std.Eq, std.Show)
+pub enum EnvPolicy {
+    /// Inherit the parent process environment unchanged.
+    Inherit,
+    /// Inherit the parent environment and overlay `(key, value)` pairs (later duplicates win).
+    Overlay(Vec<(str, str)>),
+    /// Start from an empty environment containing only the supplied `(key, value)` pairs.
+    Clear(Vec<(str, str)>),
+}
+
+/// Configuration for `Pty.spawn`.
+pub struct SpawnOptions {
+    /// Child working directory when non-empty; `""` inherits the caller's.
+    pub cwd: str = "",
+    /// How the child's environment is constructed.
+    pub env: EnvPolicy = EnvPolicy.Inherit,
+    /// Initial pseudo-terminal dimensions applied before executing the child.
+    pub size: WinSize = WinSize { rows: 24u16, cols: 80u16, xpixel: 0u16, ypixel: 0u16 },
+}
+
+/// Creates `SpawnOptions` with inherited working directory and environment at `size`.
+pub fn SpawnOptions.new(size: WinSize) -> SpawnOptions {
+    SpawnOptions { cwd: "", env: .Inherit, size }
+}
+
+priv fn duration_to_ns(d: std.time.Duration) -> u64 {
+    if d.ns <= 0i64 { 0u64 } else { d.ns.to_u64() }
+}
+
+priv fn has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0u64, s.len, 0u8) < s.len
+}
+
+priv fn validate_env_entry(key: str, value: str, program: str) fails { std.sys.IoError } {
+    if key.len == 0u64 || has_nul(key) || std.text.find_byte_in(key, 0u64, key.len, 61u8) < key.len || has_nul(value) {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+}
+
+priv fn validate_env_policy(env: EnvPolicy, program: str) fails { std.sys.IoError } {
+    match env {
+        .Inherit => (),
+        .Overlay(entries) | .Clear(entries) => {
+            for i: u64 in 0..entries.len() {
+                validate_env_entry(entries[i].0, entries[i].1, program)?
+            }
+        },
+    }
+}
+
+/// Ownership of the master descriptor makes the PTY linear. Close it exactly
+/// once, even after observing the child's exit with try_wait.
+pub struct Pty {
+    priv master: std.os.Fd,
+    priv child_pid: i32,
+    priv program: str,
+    priv eof: bool = false,
+    priv reaped: Option<ExitStatus> = .None,
+}
+
+/// Start a session with the slave as the controlling terminal. Clear
+/// environments skip the process environment and can be used by workers.
+pub fn Pty.spawn(program: str, args: [str], options: SpawnOptions) -> Pty
+    needs { PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError }
+{
+    if program.is_empty() { fail std.sys.io(.NotFound, "") }
+    if has_nul(program) { fail std.sys.io(.Invalid, program) }
+    if has_nul(options.cwd) { fail std.sys.io(.Invalid, options.cwd) }
+    for arg in args {
+        if has_nul(arg) { fail std.sys.io(.Invalid, program) }
+    }
+    validate_env_policy(options.env, program)?
+    posix_spawn(program, args, options)?
+}
+
+/// Borrow the pollable master descriptor until close.
+pub fn Pty.raw_fd(p: Pty) -> i32 { p.master.borrow().raw_fd() }
+
+pub fn Pty.process_id(p: Pty) -> ProcessId { process_id_from_raw(p.child_pid.to_u32()) }
+
+pub fn Pty.is_eof(p: Pty) -> bool { p.eof }
+
+/// Linux reports EIO when the last slave closes.
+pub fn Pty.read_some(mut p: Pty, mut into: std.bytes.Bytes) -> u64
+    needs { std.os.Libc } fails { std.sys.IoError }
+{
+    if p.eof { return 0 }
+    let n = try { into.read_from_fd(p.master, std.sys.READ_SPARE)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EIO { fail std.sys.io_of(code, p.program) }
+            0u64
+        },
+    }
+    p.eof = n == 0
+    n
+}
+
+/// A nonpositive timeout polls once. A timeout leaves the buffer unchanged.
+pub fn Pty.read_within(mut p: Pty, mut into: std.bytes.Bytes, timeout: std.time.Duration) -> u64
+    needs { std.os.Libc } fails { std.sys.IoError }
+{
+    if p.eof { return 0 }
+    let n = std.sys.read_fd_within(p.raw_fd(), p.program, mut into, duration_to_ns(timeout), true)?
+    p.eof = n == 0
+    n
+}
+
+/// Retry interrupted writes and preserve WouldBlock for nonblocking masters.
+pub fn Pty.write_some(mut p: Pty, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    if bytes.len == 0 { return 0 }
+    let chunk = bytes[0..std.os.io_end(0, bytes.len)]
+    loop {
+        let n = try { std.os.Libc.write(p.raw_fd(), chunk)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, p.program)
+            },
+        }
+        if n <= 0 { fail std.sys.io_of(std.os.EPIPE, p.program) }
+        return n.to_u64()
+    }
+}
+
+pub fn Pty.write_all(mut p: Pty, bytes: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+    try { std.os.write_raw_all(p.raw_fd(), bytes)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, p.program),
+    }
+}
+
+pub fn Pty.resize(p: Pty, size: WinSize) needs { std.os.Libc } fails { std.sys.IoError } {
+    let err = linux_resize(p.raw_fd(), size)
+    if err != 0 { fail std.sys.io_of(err, p.program) }
+}
+
+/// Never send another signal after the leader has been reaped.
+pub fn Pty.signal(mut p: Pty, sig: Signal) needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let err = signal_session(p.child_pid, sig, mut p.reaped)
+    if err != 0 { fail std.sys.io_of(err, p.program) }
+}
+
+pub fn Pty.try_wait(mut p: Pty) -> Option<ExitStatus> needs { std.os.Libc } {
+    if p.reaped is .None { p.reaped = try_wait(p.child_pid) }
+    p.reaped
+}
+
+/// The kernel can retain the last termios after the slave closes.
+pub fn Pty.line_mode(p: Pty) -> LineMode needs { std.os.Libc } {
+    if p.eof || p.reaped is .Some(_) { return .Unknown }
+    match linux_line_mode(p.raw_fd()) {
+        0 => .RawNoEcho,
+        1 => .RawEcho,
+        2 => .CanonicalNoEcho,
+        3 => .CanonicalEcho,
+        _ => .Unknown,
+    }
+}
+
+pub fn Pty.echo_state(p: Pty) -> EchoState needs { std.os.Libc } {
+    match p.line_mode() {
+        .CanonicalEcho | .RawEcho => .Enabled,
+        .CanonicalNoEcho | .RawNoEcho => .Disabled,
+        .Unknown => .Unknown,
+    }
+}
+
+/// Hang up the session and allow two seconds for graceful exit before escalation.
+pub fn Pty.close(move p: Pty) -> ExitStatus needs { PtySys, std.os.Libc } {
+    close_and_reap(move p, false)
+}
+
+/// Terminate the session immediately and allow 500 ms to reap the leader.
+pub fn Pty.kill_and_close(move p: Pty) -> ExitStatus needs { PtySys, std.os.Libc } {
+    close_and_reap(move p, true)
+}

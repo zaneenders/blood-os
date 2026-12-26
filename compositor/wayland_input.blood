@@ -83,7 +83,7 @@ priv fn way_key(code: u32, mods: u8) -> Option<WayEvent> {
 priv fn way_toggle(w: Workspace, code: u32, mods: u8) -> bool {
     if !w.way.enabled || w.way.dedicated || (code != 'b' && code != 'B') { return false }
     if mods == terminal.MOD_ALT { return !w.native_desktop && w.way.front != 0 }
-    window_modifier(mods)
+    console.window_modifier(mods)
 }
 
 priv fn way_edit(code: u32, mods: u8) -> bool {
@@ -102,7 +102,7 @@ priv fn route_way_key(mut w: Workspace, code: u32, mods: u8, kind: u8) -> bool {
         }
         return true
     }
-    if window_modifier(mods) && code == terminal.KEY_TAB && w.way.front != 0 {
+    if console.window_modifier(mods) && code == terminal.KEY_TAB && w.way.front != 0 {
         if kind == terminal.KEY_PRESS {
             w.way.overview = true
             if w.home && !w.way.shown { show_way(mut w, true) }
@@ -156,37 +156,37 @@ priv fn way_scroll(mut w: Workspace, source: u32, delta: f64) {
 
 // The shared console decoder tracks modifiers, LEDs and extended sequences.
 // Send raw transitions to the seat only while the app owns the keyboard.
-priv fn desktop_console_input(mut k: ConsoleKeys, mut w: Workspace, data: [u8]) needs { ConsoleSys } {
+priv fn desktop_console_input(mut k: console.Keys, mut w: Workspace, data: [u8]) needs { console.Keyboard } {
     k.window_keys = true
-    if !w.way.enabled { console_input(mut k, mut w, data); return }
+    if !w.way.enabled { console.input(mut k, mut w, data); return }
     for n in 0..data.len {
         if !w.way.shown || w.capture == .Toolbar || w.launcher.open || w.next_space != 0 {
-            console_input(mut k, mut w, data[n..n+1])
+            console.input(mut k, mut w, data[n..n+1])
             if w.done { break }
             continue
         }
         let byte = data[n]
         let index = (byte & 127).to_u64()
         let skip = index == 0 || (k.extended != 0 && byte >= 128) || k.consumed[index]
-        let was_ctrl = left_ctrl(k)
-        let input = console_event(mut k, byte)
+        let was_ctrl = console.left_ctrl(k)
+        let input = console.event(mut k, byte)
         if skip { continue }
         // Wayland sees one logical Left Ctrl, even when both keys overlap.
         let evdev = index.to_u32()
         if k.caps_as_ctrl && (index == 58 || index == 29) {
-            if was_ctrl == left_ctrl(k) { continue }
+            if was_ctrl == console.left_ctrl(k) { continue }
             evdev = 29
         }
         match input {
             .Activate(number) => {
                 w.way.events.push(.ReleaseKeys)
-                let _ = ConsoleSys.activate(number)
+                let _ = console.Keyboard.activate(number)
                 w.redraw = true
                 continue
             },
-            .Leds(flags) => { let _ = ConsoleSys.leds(flags) },
+            .Leds(flags) => { let _ = console.Keyboard.leds(flags) },
             .Key { code, mods, kind, shifted } => {
-                let desktop = tile_shortcut(w, code, mods) || way_toggle(w, code, mods) || way_edit(code, mods) || (window_modifier(mods) && code == terminal.KEY_TAB)
+                let desktop = tile_shortcut(w, code, mods) || way_toggle(w, code, mods) || way_edit(code, mods) || (console.window_modifier(mods) && code == terminal.KEY_TAB)
                     || desktop_shortcut(w, code, mods) || window_shortcut(w, code, mods).is_some()
                     || (mods == (terminal.MOD_CTRL | terminal.MOD_ALT) && code == terminal.KEY_ESCAPE)
                     || capture_shortcut(code, mods)
@@ -200,8 +200,8 @@ priv fn desktop_console_input(mut k: ConsoleKeys, mut w: Workspace, data: [u8]) 
             },
             .None => (),
         }
-        let locked = (if caps_locked(k) { 2u32 } else { 0u32 }) | (if (k.leds & 2) != 0 { 16u32 } else { 0u32 })
-        w.way.events.push(.Physical { evdev, down: byte < 128, mods: way_mods(console_mods(k)), locked })
+        let locked = (if console.caps_locked(k) { 2u32 } else { 0u32 }) | (if (k.leds & 2) != 0 { 16u32 } else { 0u32 })
+        w.way.events.push(.Physical { evdev, down: byte < 128, mods: way_mods(console.mods(k)), locked })
     }
 }
 

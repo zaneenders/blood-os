@@ -1,0 +1,71 @@
+/// A private PAM configuration and reader for the sign-in integration tests.
+/// No account lookup, device access or user session command belongs here.
+namespace desktop
+
+priv extern service LocalPam {
+    fn start(service: std.ffi.CStr, name: std.ffi.CStr, conv: Conversation, config: std.ffi.CStr,
+        mut handle: u64) -> i32 = "pam_start_confdir";
+}
+
+priv layer LocalPolicy: LoginPolicy needs { LocalPam, std.sys.Fs, std.mem.Arena } {
+    fn start(service: std.ffi.CStr, user: std.ffi.CStr, conv: Conversation, mut handle: u64) -> i32 {
+        let dir = std.sys.Fs.resolve("policy") ?? return -1
+        let path = std.ffi.CStr.from_str(dir) ?? return -1
+        LocalPam.start(service, user, conv, path, mut handle)
+    }
+}
+
+priv layer VirtualDevices: LoginDevices needs { linuxvt.Fonts, std.Unsafe } {
+    fn foreground() -> bool { true }
+    fn pointer(mut seat: console.PointerSeat) -> bool { false }
+    fn font() -> Option<linuxvt.Typeface> { open_font(true) }
+    fn can_enroll(user: str) -> bool { user == "alex" }
+    fn list_prints(user: str) -> std.sys.Command {
+        let cmd = std.sys.command("/usr/bin/echo")
+        cmd.args = ["found 1 devices\nUser $user has no fingers enrolled for Apple."]
+        cmd
+    }
+    fn scan(user: str, finger: str) -> std.sys.Command {
+        let cmd = std.sys.command("/usr/bin/echo")
+        if user == "alex" && finger == "right-index-finger" {
+            cmd.args = ["Enroll result: enroll-stage-passed\nEnroll result: enroll-completed"]
+        }
+        cmd
+    }
+}
+
+pub fn desktop.greeter_simulator.main() -> u8 {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, console.Login, Pam, TerminalMode,
+        PrivateInput, console.LibInput, WallClock, std.os.Libc, std.mem.Arena, std.Unsafe,
+        AccountSys, std.sys.ProcSys, LocalPam, LocalPolicy } {
+        provide { linuxvt.Simulated, linuxvt.Driver, KeyboardDriver, VirtualScreen, VirtualDevices } {
+            simulate_login()
+        }
+    }
+}
+
+priv fn simulate_login() -> u8
+    needs { LoginPolicy, LoginDevices, std.sys.Process, Display, console.Keyboard, console.Login, Pam, TerminalMode,
+        linuxvt.Fonts, PrivateInput, console.LibInput, WallClock, std.os.Libc, std.mem.Arena,
+        std.Unsafe, AccountSys, std.sys.ProcSys }
+{
+    let t = Transaction {}
+    defer end_transaction(mut t)
+    let .Some(name) = show_login("alex", mut t, true, 800_000_000) else { return 2 }
+    if !t.authenticated || name != "alex" || !same_account(t, c"alex") { return 3 }
+    if Pam.credentials(t.handle, 2) != 0 { return 4 }
+    t.credentials = true
+    if Pam.open(t.handle, 0) != 0 { return 5 }
+    t.opened = true
+    let account = Account { user: name, home: "/", shell: "/usr/bin/true",
+        uid: AccountSys.uid(), gid: AccountSys.gid() }
+    let env = session_env(t, account) ?? return 6
+    if env.get("USER") != .Some("alex") || env.get("HOME") != .Some("/") { return 7 }
+    if account.uid == 0 { return 0 }
+    let pid = AccountSys.fork()
+    if pid == 0 {
+        let result = launch_user(account, c"/", env, "/usr/bin/true") ?? 127
+        AccountSys.exit(result)
+    }
+    if pid > 0 && wait_for_user(pid) { 0u8 } else { 8u8 }
+}

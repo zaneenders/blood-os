@@ -44,7 +44,7 @@ test "launcher opens graphical Ladybird beside a live Rex xdg window and cycles 
             let spaces = Vec.new_linear<Space>()
             defer close_spaces(move spaces)
             let first = h.path.clone()
-            let keys = ConsoleKeys {}
+            let keys = console.Keys {}
             provide { KeyboardDriver } {
                 keys.layout[57] = ' '
                 desktop_console_input(mut keys, mut w, b"\x7d\x39\xb9\xfd")

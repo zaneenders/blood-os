@@ -1,0 +1,44 @@
+/// Run from the Blood OS root. Integration tests use the release binaries in bin/.
+namespace verify
+
+priv fn run(program: str, move args: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    std.sys.Stdio.eprintln("+ $program ${std.text.join(args, " ")}")
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let status = std.sys.Process.run_status(cmd)?.status
+    if status is .Code { code } { return code }
+    std.sys.Stdio.eprintln("$program exited with $status")
+    1
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
+        if !std.sys.Fs.exists("workspace.blood")? || !std.sys.Fs.exists("compositor/package.blood")? {
+            std.sys.Stdio.eprintln("Run blood run tools/verify.blood from the Blood OS root.")
+            return 1
+        }
+        let fetch = run("blood", ["pkg", "fetch"])?
+        if fetch != 0 { return fetch }
+        for (entry, name) in [
+            ("desktop.main", "blood-os"),
+            ("desktop.greeter_main", "blood-greeter"),
+            ("blood_login.main", "blood-login"),
+            ("blood_rex.main", "blood-rex"),
+            ("blood_rex_pty.main", "blood-rex-probe"),
+            ("blood_shell.main", "bsh"),
+            ("blood_tailnet.main", "blood-tailnet"),
+        ] {
+            let build = run("blood", ["build", "--release", entry.clone(), "-o", "bin/$name"])?
+            if build != 0 { return build }
+        }
+        let tests = run("env", ["BLOOD_NO_VERDICT_CACHE=1", "blood", "test", "--release", "--timeout", "180"])?
+        if tests != 0 { return tests }
+        let check = run("blood", ["check"])?
+        if check != 0 { return check }
+        run("blood", ["lint"])?
+    }
+}

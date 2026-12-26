@@ -26,10 +26,6 @@ priv fn key_name(code: u32) -> vt.Key {
 /// Legacy terminals send Meta as an Escape prefix, decoded here as Alt.
 priv const KEYBOARD_META: u8 = 32
 
-priv fn window_modifier(mods: u8) -> bool {
-    mods == terminal.MOD_SUPER || mods == KEYBOARD_META || mods == terminal.MOD_ALT
-}
-
 priv enum PendingInput {
     Key { code: u32, mods: u8, kind: u8, shifted: Option<u32>, origin: KeyOrigin = KeyOrigin {} },
     Paste(str),
@@ -67,7 +63,7 @@ priv fn replay_deferred(mut w: Workspace, move q: DeferredInput) {
 }
 
 priv fn owns_shortcut(w: Workspace, code: u32, mods: u8, origin: KeyOrigin = KeyOrigin {}) -> bool {
-    w.rex && (sidebar_shortcut(code, mods) || pane_binding(code, mods) || action_shortcut(w, code, mods, origin))
+    w.rex && (console.sidebar_shortcut(code, mods) || pane_binding(code, mods) || action_shortcut(w, code, mods, origin))
 }
 
 priv fn selecting_session(panel: Sidebar) -> bool {
@@ -162,7 +158,7 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
     }
     // Keep sidebar edits in order with pastes queued behind a Lua action.
     if w.actions.waiting && action_key(mut w, code, mods, kind, shifted, origin) { return }
-    if w.rex && sidebar_shortcut(code, mods) {
+    if w.rex && console.sidebar_shortcut(code, mods) {
         if kind == terminal.KEY_PRESS { toggle_sidebar(mut w) }
         return
     }
@@ -197,7 +193,7 @@ priv fn handle_key(mut w: Workspace, code: u32, mods: u8, kind: u8, shifted: Opt
     if searching(w) { search_key(mut w, code, mods, kind, shifted); return }
     if sidebar_focused(w) { sidebar_key(mut w, code, mods, kind); return }
     if selection_key(mut w, code, mods, kind) { return }
-    if window_modifier(mods) && code >= '0' && code <= '9' {
+    if console.window_modifier(mods) && code >= '0' && code <= '9' {
         if kind != terminal.KEY_PRESS { return }
         if code == '0' {
             if w.sidebar.open { toggle_sidebar(mut w) }
@@ -283,4 +279,21 @@ priv fn input_bytes(mut k: Keyboard, mut w: Workspace, data: [u8], report: bool,
         if w.done { break }
     }
     terminal.compact_input(mut k.stream, mut k.buf)
+}
+
+impl console.Target for Workspace {
+    fn owns_key(w: Self, code: u32, mods: u8, evdev: u8) -> bool {
+        owns_shortcut(w, code, mods, KeyOrigin { evdev })
+    }
+    fn send_key(mut w: Self, code: u32, mods: u8, kind: u8, shifted: Option<u32>, evdev: u8) -> bool {
+        handle_key(mut w, code, mods, kind, shifted, KeyOrigin { evdev })
+        !w.done
+    }
+    fn switched(mut w: Self) { w.redraw = true }
+    fn pointer_frame(w: Self) -> console.PointerFrame {
+        console.PointerFrame { width: (w.cols * w.cell_width).to_u32(), height: (w.rows * w.cell_height).to_u32(),
+            cell_width: w.cell_width, cell_height: w.cell_height, x: w.pointer.x, y: w.pointer.y }
+    }
+    fn pointer_event(mut w: Self, report: console.PointerReport, mods: u8) { pointer_report(mut w, report, mods) }
+    fn pointer_lost(mut w: Self) { reset_pointer(mut w) }
 }

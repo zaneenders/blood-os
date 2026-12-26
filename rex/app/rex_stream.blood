@@ -101,7 +101,7 @@ priv fn read_snapshot(mut stream: RexStream, mut p: View)
 
 /// Pass all other APCs (including Kitty graphics) through unchanged. A partial
 /// match at the end belongs to the next frame, even in the middle of ESC \ .
-priv fn stream_output(mut stream: RexStream, mut p: View, now: u64, limits: Option<ui.terminal.KittyTransferLimits>) -> bool
+priv fn stream_output(mut stream: RexStream, mut p: View, now: u64, limits: Option<kitty.policy.Limits>) -> bool
     needs { std.os.Libc } fails { RexError }
 {
     let data = stream.pending.view_of()
@@ -142,7 +142,7 @@ priv fn stream_output(mut stream: RexStream, mut p: View, now: u64, limits: Opti
     changed
 }
 
-priv fn pump_rex(mut stream: RexStream, mut p: View, now: u64, limits: Option<ui.terminal.KittyTransferLimits>) -> bool
+priv fn pump_rex(mut stream: RexStream, mut p: View, now: u64, limits: Option<kitty.policy.Limits>) -> bool
     needs { std.os.Libc, std.sys.Random } fails { RexError }
 {
     for i in 0..32u64 {

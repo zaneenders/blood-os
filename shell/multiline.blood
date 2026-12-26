@@ -38,7 +38,7 @@ priv fn render_input(mut layout: Layout, mut e: Editor, history: Vec<str>, cols:
         for i in 0..lines.len() {
             if i >= first+height { break }
             if i >= first {
-                let prefix = if i == 0 { e.prompt.text.clone() } else { "  › " }
+                let prefix = if i == 0 { e.prompt.text } else { "  › " }
                 if i > first { out.push("\r\n") }
                 if i == current {
                     layout.above = i-first

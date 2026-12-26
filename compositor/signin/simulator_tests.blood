@@ -3,101 +3,49 @@
 /// one. It has no account lookup, real console devices or user launcher.
 namespace desktop
 
-priv fn build_greeter_simulator(home: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
-{
-    prepare_simulator(home)?
-    let dest = "$home/compositor/signin"
-    std.sys.Fs.make_dir_all("$home/policy")?
-    let pam = std.sys.Fs.read_text("$dest/pam.blood")?
-    let policy = pam.replace("conv: Conversation, mut handle: u64) -> i32 = \"pam_start\"",
-        "conv: Conversation, config: std.ffi.CStr, mut handle: u64) -> i32 = \"pam_start_confdir\"")
-        .replace("name, conv, mut handle)", "name, conv, c\"$home/policy\", mut handle)")
-    if !policy.contains("pam_start_confdir") || !policy.contains("$home/policy") {
-        fail std.sys.io(.Invalid, "test policy")
-    }
-    std.sys.write_text("$dest/pam.blood", policy)?
-    // Keep enrollment entirely off the system bus. Preserve the real pipe,
-    // timeout, parser, rendering and child exit checks.
-    let reader = std.sys.Fs.read_text("$dest/enroll.blood")?
-    let mock = reader.replace("foreground_vt(1)", "true")
-        .replace("/usr/bin/fprintd-list", "/usr/bin/echo")
-        .replace("list.args = [s.user.clone()]", "list.args = [\"found 1 devices\\nUser alex has no fingers enrolled for Apple.\"]")
-        .replace("/usr/bin/fprintd-enroll", "/usr/bin/echo")
-        .replace("finger, s.user.clone()", "finger, \"\\nEnroll result: enroll-stage-passed\\nEnroll result: enroll-completed\"")
-    if mock.contains("bin/fprintd") { fail std.sys.io(.Invalid, "reader fixture") }
-    std.sys.write_text("$dest/enroll.blood", mock)?
-    let source = std.sys.Fs.read_text("$dest/console.blood")?
-    // Simulate a cold panel. Every successful run must have survived a
-    // missing output and a modeset failure with a live keyboard guard first.
-    let fixture = source.replace("foreground_vt(1)", "true")
-        .replace("enrollment_account(s.user)", "s.user == \"alex\"")
-        .replace("s.progress = message", "if !message.starts_with(\"Fingerprint added\") { return false }; s.progress = message")
-        .replace("let waiting = false", "let waiting = false\n    let probes = 0u64")
-        .replace("let flags = ConsoleSys.prepare", "probes += 1\n            let flags = ConsoleSys.prepare")
-        .replace("else if Display.open", "else if probes == 1 || Display.open")
-        .replace("entered && Display.start()", "entered && probes > 2 && Display.start()")
-        .replace("+ 6_000_000_000", "+ 800_000_000")
-        .replace("open_pointer(mut keys.seat)", "false")
-        .replace("open_font(false)", "open_font(true)")
-    if !fixture.contains("probes += 1") || !fixture.contains("probes == 1 ||") || !fixture.contains("probes > 2") {
-        fail std.sys.io(.Invalid, "cold display fixture")
-    }
-    std.sys.write_text("$dest/console.blood", fixture)?
-    let launcher = std.sys.Fs.read_text("$dest/session.blood")?
-    if !launcher.contains("[path.clone(), \"--desktop\"]") { fail std.sys.io(.Invalid, "desktop launcher") }
-    std.sys.write_text("$dest/session.blood", launcher.replace("/usr/local/lib/blood-login/session", "/usr/bin/true"))?
-    let entry = """
-namespace desktop
-
-@export("desktop_simulate")
-pub fn simulate() -> u8 {
-    provide { std.sys.SystemProcess, linuxvt.Native, std.sys.SystemEnv, std.sys.SystemFs, Login, Pam, TerminalMode, PrivateInput, LibInput, SignInInput,
-        WallClock, std.os.Libc, std.mem.Arena, std.Unsafe, AccountSys, std.sys.ProcSys } {
-        provide { linuxvt.Driver } {
-            provide { KeyboardDriver, VirtualScreen } {
-                let t = Transaction {}
-                defer end_transaction(mut t)
-                if show_login("alex", mut t, true) is .Some(name) {
-                    if !t.authenticated || name != "alex" || !same_account(t, c"alex") { return 3 }
-                    if Pam.credentials(t.handle, 2) != 0 { return 4 }
-                    t.credentials = true
-                    if Pam.open(t.handle, 0) != 0 { return 5 }
-                    t.opened = true
-                    // Keep our own uid and gid. Only run true, never a login shell.
-                    let account = Account { user: name, home: "/", shell: "/usr/bin/true",
-                        uid: AccountSys.uid(), gid: AccountSys.gid() }
-                    let env = session_env(t, account) ?? return 6
-                    if env.get("USER") != .Some("alex") || env.get("HOME") != .Some("/") { return 7 }
-                    if account.uid == 0 { return 0 }
-                    let pid = AccountSys.fork()
-                    if pid == 0 {
-                        let result = launch_user(account, c"/", env) ?? 127
-                        AccountSys.exit(result)
-                    }
-                    if pid > 0 && wait_for_user(pid) { return 0 }
-                    return 8
-                }
-                2u8
-            }
+priv fn shows_message(bytes: [u8], frame: Canvas, area: Bounds) -> bool {
+    if bytes.len != 8 + frame.pixels.len()*4 { return false }
+    for y in area.y..area.y+area.h {
+        for x in area.x..area.x+area.w {
+            let at = y*frame.width + x
+            if std.bytes.load_u32_le(bytes, 8 + at*4) != frame.pixels[at] { return false }
         }
     }
+    true
 }
-"""
-    std.sys.write_text("$dest/simulate.blood", entry)?
-    let build = std.sys.command("blood")
-    build.args = ["build", "--release", "desktop.simulate", "-o", "simulator"]
-    build.cwd = home.clone()
-    build.timeout_ns = 120_000_000_000
-    checked(build)?
+
+/// Wait for the actual status text before sending another shortcut. Compare
+/// just the message area so a clock tick cannot change the result.
+priv fn wait_login_message(path: str, first: [u8], progress: str, notice: str)
+    needs { std.sys.Fs, std.sys.SleepSys, linuxvt.Fonts, std.Unsafe, std.test.Asserts } fails { std.sys.IoError }
+{
+    let w = std.bytes.load_u32_le(first, 0).to_u64() * 80
+    let h = std.bytes.load_u32_le(first, 4).to_u64() * 24
+    let s = sign_in(w, h, "alex")
+    s.touch = true
+    s.progress = progress.clone()
+    s.notice = notice.clone()
+    let .Some(font) = open_font(true) else { fail std.sys.io(.Invalid, "login font") }
+    defer linuxvt.Typeface.close(move font)
+    let wall = screen(s)
+    backdrop(mut wall)
+    let frame = screen(s)
+    paint(mut frame, wall, mut font, s, "")
+    let area = message_box(s)
+    assert !shows_message(first, frame, area)
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    while !shows_message(std.sys.Fs.read(path)?.view_of(), frame, area) {
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "$progress$notice") }
+        let _ = std.sys.SleepSys.usleep(20_000)
+    }
 }
 
 priv fn run_greeter_simulator(home: str, action: str)
-    needs { std.sys.Fs, std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts }
+    needs { std.sys.Fs, std.sys.Env, std.sys.SleepSys, std.os.Libc, pty.PtySys, std.test.Asserts, linuxvt.Fonts, std.Unsafe }
     fails { std.sys.IoError, std.os.Errno }
 {
     let env: Vec<(str, str)> = [("HOME", home.clone()), ("TERM", "linux"), ("LANG", "C"),
-        ("PATH", "/usr/bin"), ("BLOOD_OS_TEST_DISPLAY_FAILURE", action.clone())]
+        ("PATH", "/usr/bin"), ("BLOOD_OS_TEST_COLD_PANEL", "1"), ("BLOOD_OS_TEST_DISPLAY_FAILURE", action.clone())]
     std.sys.Fs.write_atomic("$home/mode", b"\x03\x00\x00\x00")?
     let account = if action == "deny" || action == "touch-deny" { "pam_deny.so" } else { "pam_permit.so" }
     let biometric = if action == "retry" { "pam_deny.so" } else { "pam_permit.so" }
@@ -124,14 +72,14 @@ priv fn run_greeter_simulator(home: str, action: str)
         if action == "cancel" { job.write_all(b"\x1d\x38\x01")? }
         else if action == "enroll" {
             job.write_all(b"\x0f\x8f\x1d\x12\x92\x9d\x2d\xad\x1c\x9c")? // Tab, Ctrl+E, X, Enter
-            let _ = std.sys.SleepSys.usleep(500_000)
+            wait_login_message(frame, first.view_of(), "Fingerprint added. Try Touch ID.", "")?
             assert job.try_wait().is_none()
             job.write_all(b"\x1d\x14\x94\x9d")?
         }
         else if action.starts_with("touch") || action == "retry" {
             job.write_all(b"\x0f\x8f\x1d\x14\x94\x9d")? // Tab, Ctrl+T
             if action == "retry" {
-                let _ = std.sys.SleepSys.usleep(400_000)
+                wait_login_message(frame, first.view_of(), "", "Touch ID failed. Use your password.")?
                 job.write_all(b"\x2d\xad\x1c\x9c")?
             }
         }
@@ -146,17 +94,17 @@ priv fn run_greeter_simulator(home: str, action: str)
     assert job.try_wait() == .Some(pty.ExitStatus.Exited(expected))
     assert std.sys.Fs.read("$home/mode")?[0] == 3
     let tty = std.os.SockValue { bytes: [0; 128] }
-    let _ = std.os.Libc.ioctl(job.wait_handle().as_raw_fd() ?? -1, 0x5401, mut tty)?
+    let _ = std.os.Libc.ioctl(job.raw_fd(), 0x5401, mut tty)?
     assert (tty.load_u32_le(12) & 11) == 11
 }
 
 test "native greeter restores the VT on input, PAM account denial and display failures" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.os.Libc,
-        std.sys.SleepSys, pty.PtySys } {
+        std.sys.SleepSys, pty.PtySys, linuxvt.Fonts, std.Unsafe } {
         let dir = std.test.TempDir.with_prefix("signin")?
         defer std.test.TempDir.close_quiet(move dir)
         let home = dir.path()
-        build_greeter_simulator(home)?
+        simulator.build(home, .Greeter)?
         for action in ["open", "start", "cancel", "deny", "accept", "touch", "touch-deny", "retry", "enroll"] {
             std.sys.Stdio.eprintln("Simulating $action")
             run_greeter_simulator(home, action)?

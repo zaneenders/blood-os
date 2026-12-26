@@ -372,7 +372,7 @@ priv fn after_terminal_close(mut c: RexControl, mut w: Workspace, mut streams: V
     for previous in [true, false] {
         for item in sessions {
             if item.id == closed || (item.id == prior.session) != previous { continue }
-            let block = if previous { prior.block.clone() } else { "" }
+            let block = if previous { prior.block } else { "" }
             if resume_terminal(mut c, mut w, mut streams, item.id, block, opts.cwd, open)? {
                 w.previous_terminal = ContextTarget {}
                 if undo != 0 {
@@ -551,9 +551,9 @@ priv fn rex_poll(c: RexControl, streams: Vec<RexStream>, mut fds: std.os.PollBat
     count + start
 }
 
-priv fn run_rex(mut host: terminal.Host, mut w: Workspace, mut keys: ConsoleKeys, opts: RexOptions) -> u8
+priv fn run_rex(mut host: terminal.Host, mut w: Workspace, mut keys: console.Keys, opts: RexOptions) -> u8
     needs { std.os.Libc, std.sys.Random, std.sys.Process, terminal.HostSys,
-        std.os.ExitCleanup, ConsoleSys, PointerSys, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
+        std.os.ExitCleanup, console.Keyboard, console.PointerSys, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots } fails { RexError }
 {
     let c = connect_app(opts.path)?
     defer close_control(move c)

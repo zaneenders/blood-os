@@ -20,7 +20,7 @@ These checks leave native SSH server support for direct Unix forwarding, Tailsca
 
 ## Rex over a Blood tailnet
 
-Use Blood 0.0.21 and a sibling [blood-wireguard checkout](https://github.com/zaneenders/blood-wireguard/blob/main/PLAN.md#integration-tests). Follow its Linux tailnet prerequisites and build `.blood/interop`, `.blood/btail`, `.blood/tailcheck` and `.blood/ref/testcontrol` there. Run the following from Blood OS as your normal user with Rex on PATH.
+Use Blood 0.0.23 and a sibling [blood-wireguard checkout](https://github.com/zaneenders/blood-wireguard/blob/main/PLAN.md#integration-tests). Follow its Linux tailnet prerequisites and build `.blood/interop`, `.blood/btail`, `.blood/tailcheck` and `.blood/ref/testcontrol` there. Run the following from Blood OS as your normal user with Rex on PATH.
 
 ```sh
 export WG="$PWD/../blood-wireguard"

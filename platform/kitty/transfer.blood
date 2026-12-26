@@ -1,6 +1,3 @@
-/// Linux backend for the Kitty graphics protocol. The pinned Blood package
-/// supplies permission flags and path validation. The bytes go straight into
-/// their final Blood vector, with no token table or global transfer state.
 namespace kitty
 
 priv const O_NOCTTY: i32 = 0x100
@@ -88,9 +85,9 @@ priv fn fetch(path: str, req: vt.KittyTransferRequest)
     move result
 }
 
-pub fn load_kitty_transfer(req: vt.KittyTransferRequest, limits: ui.terminal.KittyTransferLimits)
+pub fn load_kitty_transfer(req: vt.KittyTransferRequest, limits: kitty.policy.Limits)
     -> Result<Vec<u8>, vt.KittyTransferError> needs { std.os.Libc }
 {
-    let path = ui.terminal.kitty_transfer_path(req, limits)?
+    let path = kitty.policy.kitty_transfer_path(req, limits)?
     try { fetch(path, req)? } catch { std.os.Errno { code } => .Err(io_error(code)), }
 }

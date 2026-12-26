@@ -1,0 +1,23 @@
+namespace kitty.policy
+
+test "Limits.local_with_tmpdir normalizes, filters, and deduplicates roots" {
+    let lim: Limits = Limits.local_with_tmpdir(.Some("/var/tmp///"))
+    assert lim.allow_file && lim.allow_temp_file && lim.allow_shared_mem
+    assert lim.temp_dirs.len() == 3u64
+    assert lim.temp_dirs[0u64] == "/var/tmp"
+    assert lim.temp_dirs[1u64] == "/tmp"
+    assert lim.temp_dirs[2u64] == "/private/tmp"
+
+    let dup: Limits = Limits.local_with_tmpdir(.Some("/tmp/"))
+    assert dup.temp_dirs.len() == 2u64
+    assert dup.temp_dirs[0u64] == "/tmp" && dup.temp_dirs[1u64] == "/private/tmp"
+
+    let bad_root: Limits = Limits.local_with_tmpdir(.Some("/"))
+    assert bad_root.temp_dirs.len() == 2u64
+
+    let bad_rel: Limits = Limits.local_with_tmpdir(.Some("relative/tmp"))
+    assert bad_rel.temp_dirs.len() == 2u64
+
+    let none: Limits = Limits.none()
+    assert !none.allow_file && !none.allow_temp_file && !none.allow_shared_mem && none.temp_dirs.len() == 0u64
+}

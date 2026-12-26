@@ -29,7 +29,7 @@ priv layer NativeScreen: Display needs { linuxvt.Console } {
     }
 }
 
-priv layer KeyboardDriver: ConsoleSys needs { linuxvt.Console } {
+priv layer KeyboardDriver: console.Keyboard needs { linuxvt.Console } {
     fn prepare(mut layout: [u16]) -> i32 { linuxvt.Console.prepare(mut layout) }
     fn enter() -> i32 { if linuxvt.Console.enter() { 1 } else { 0 } }
     fn leave() -> i32 { if linuxvt.Console.leave() { 1 } else { 0 } }

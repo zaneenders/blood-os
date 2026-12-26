@@ -1,0 +1,66 @@
+/// libinput.h public event ABI. Device access and event decoding stay
+/// separate so a test console can deliver reports without a physical seat.
+namespace console
+
+pub extern service LibInput {
+    priv fn create(io: u64, data: u64, udev: u64) -> u64 = "libinput_udev_create_context";
+    priv fn assign(input: u64, seat: u64) -> i32 = "libinput_udev_assign_seat";
+    priv fn quiet(input: u64, handler: u64) = "libinput_log_set_handler";
+    priv fn destroy(input: u64) -> u64 = "libinput_unref";
+    priv fn fd(input: u64) -> i32 = "libinput_get_fd";
+    priv fn suspend(input: u64) = "libinput_suspend";
+    priv fn resume(input: u64) -> i32 = "libinput_resume";
+    priv fn dispatch(input: u64) -> i32 = "libinput_dispatch";
+    priv fn next(input: u64) -> u64 = "libinput_get_event";
+    priv fn finish(event: u64) = "libinput_event_destroy";
+    priv fn kind(event: u64) -> i32 = "libinput_event_get_type";
+    priv fn device(event: u64) -> u64 = "libinput_event_get_device";
+    priv fn tap(device: u64, enabled: i32) -> i32 = "libinput_device_config_tap_set_enabled";
+    priv fn scroll_methods(device: u64) -> u32 = "libinput_device_config_scroll_get_methods";
+    priv fn scroll_method(device: u64, method: u32) -> i32 = "libinput_device_config_scroll_set_method";
+    priv fn pointer(event: u64) -> u64 = "libinput_event_get_pointer_event";
+    priv fn dx(event: u64) -> f64 = "libinput_event_pointer_get_dx";
+    priv fn dy(event: u64) -> f64 = "libinput_event_pointer_get_dy";
+    priv fn abs_x(event: u64, width: u32) -> f64 = "libinput_event_pointer_get_absolute_x_transformed";
+    priv fn abs_y(event: u64, height: u32) -> f64 = "libinput_event_pointer_get_absolute_y_transformed";
+    priv fn button(event: u64) -> u32 = "libinput_event_pointer_get_button";
+    priv fn button_state(event: u64) -> i32 = "libinput_event_pointer_get_button_state";
+    priv fn has_axis(event: u64, axis: i32) -> i32 = "libinput_event_pointer_has_axis";
+    priv fn wheel(event: u64, axis: i32) -> f64 = "libinput_event_pointer_get_scroll_value_v120";
+    priv fn scroll(event: u64, axis: i32) -> f64 = "libinput_event_pointer_get_scroll_value";
+}
+
+priv fn decode_pointer(event: u64, width: u32, height: u32) -> Option<PointerReport> needs { LibInput } {
+    let kind = LibInput.kind(event)
+    if kind == 1 { // DEVICE_ADDED
+        let device = LibInput.device(event)
+        if (LibInput.scroll_methods(device) & 1) != 0 {
+            let _ = LibInput.scroll_method(device, 1) // two fingers
+        }
+        return .None
+    }
+    if kind == 2 { return .Some(.Reset) } // DEVICE_REMOVED
+    // 403 is the duplicate legacy axis event sent alongside 404..406.
+    if kind < 400 || kind > 406 || kind == 403 { return .None }
+    let p = LibInput.pointer(event)
+    if p == 0 { return .None }
+    match kind {
+        400 => .Some(.Motion { x: LibInput.dx(p), y: LibInput.dy(p), absolute: false }),
+        401 => .Some(.Motion { x: LibInput.abs_x(p, width), y: LibInput.abs_y(p, height), absolute: true }),
+        402 => .Some(.Button { code: LibInput.button(p), down: LibInput.button_state(p) == 1 }),
+        _ => {
+            if LibInput.has_axis(p, 0) == 0 { return .None }
+            if kind == 404 { .Some(.Wheel(LibInput.wheel(p, 0))) }
+            else { .Some(.Scroll { value: LibInput.scroll(p, 0), finger: kind == 405 }) }
+        },
+    }
+}
+
+@derive(Copy)
+pub enum PointerReport {
+    Motion { x: f64, y: f64, absolute: bool },
+    Button { code: u32, down: bool },
+    Wheel(f64),
+    Scroll { value: f64, finger: bool },
+    Reset,
+}

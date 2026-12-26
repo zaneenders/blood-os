@@ -55,7 +55,7 @@ Type exit in a shell to close it. After Super+W closes the last pane, Esc detach
 
 priv fn run(words: Vec<str>) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process,
-        std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, ConsoleSys, PointerSys, terminal.HostSys, std.os.ExitCleanup, std.os.Libc, pty.PtySys }
+        std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, console.Keyboard, console.PointerSys, terminal.HostSys, std.os.ExitCleanup, std.os.Libc, pty.PtySys }
 {
     let rex = RexOptions {}
     let standalone = false
@@ -153,22 +153,22 @@ priv fn run(words: Vec<str>) -> u8
             RexError { message, .. } => { std.sys.Stdio.eprintln(message); return 1 },
         }
     }
-    let keys = ConsoleKeys {}
-    let flags = if tty_keys { -1 } else { ConsoleSys.prepare(mut keys.layout) }
+    let keys = console.Keys {}
+    let flags = if tty_keys { -1 } else { console.Keyboard.prepare(mut keys.layout) }
     let term = std.sys.Env.var("TERM") ?? ""
     if !tty_keys && flags < 0 && term == "linux" &&
         (std.sys.Fs.read_link("/proc/self/fd/0") ?? "") == "/dev/tty1" {
         let deadline = std.perf.now_ns() + 1_000_000_000
-        while flags < 0 && retry_console(deadline) { flags = ConsoleSys.prepare(mut keys.layout) }
-        if flags < 0 { console_log(c"Blood Rex: native keyboard or foreground tty1 unavailable") }
+        while flags < 0 && console.retry(deadline) { flags = console.Keyboard.prepare(mut keys.layout) }
+        if flags < 0 { console.log(c"Blood Rex: native keyboard or foreground tty1 unavailable") }
     }
     let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
-    let console = flags >= 0 || term == "linux"
+    let on_console = flags >= 0 || term == "linux"
     let known = term == "xterm-kitty" || term == "xterm-ghostty" || term == "wezterm"
         || program == "ghostty" || program == "WezTerm" || program == "kitty"
     let auto_kitty = graphics == "auto" && known && !term.starts_with("tmux") && !term.starts_with("screen")
-    let native_images = !console && (graphics == "kitty" || auto_kitty)
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: mouse && !console, kitty: !console, probes: false })
+    let native_images = !on_console && (graphics == "kitty" || auto_kitty)
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: mouse && !on_console, kitty: !on_console, probes: false })
     if !host.is_tty() {
         let _ = terminal.Host.close(move host)
         std.sys.Stdio.eprintln("Blood Rex needs an interactive terminal.")
@@ -176,21 +176,21 @@ priv fn run(words: Vec<str>) -> u8
     }
     if flags >= 0 {
         keys.leds = flags.to_u8()
-        keys.active = enter_console(mut keys, mouse)
+        keys.active = console.enter(mut keys, mouse)
     }
     let ws = host.size()
-    let w = Workspace { shell: preferred_shell(), console, mouse, bar, native_images, native_keys: keys.active }
+    let w = Workspace { shell: preferred_shell(), console: on_console, mouse, bar, native_images, native_keys: keys.active }
     if !browser.is_empty() {
         // Only this dedicated browser PTY may transfer temporary RGB frames.
         // Never enable ordinary file or shared-memory reads for the desktop.
-        let limits = ui.terminal.KittyTransferLimits.none()
+        let limits = kitty.policy.Limits.none()
         limits.allow_temp_file = true
         limits.temp_dirs = ["/tmp"]
         w.local_images = .Some(limits)
         w.browser = move browser
     }
     w.pointer.natural = natural
-    if local_images { w.local_images = .Some(ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))) }
+    if local_images { w.local_images = .Some(kitty.policy.Limits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))) }
     display_size(mut w, ws.ws_col.to_u64(), ws.ws_row.to_u64(), ws.ws_xpixel.to_u64(), ws.ws_ypixel.to_u64())
     let jobs = Vec.new_linear<pty.Pty>()
     let code = if standalone {
@@ -206,8 +206,8 @@ priv fn run(words: Vec<str>) -> u8
         clear_host_images(mut cleanup, w.graphics)
         let _ = host.write(cleanup.view_of())
     }
-    let restored_keys = !keys.active || leave_console(mut keys)
-    if console && host.is_tty() { let _ = host.write(b"\x1b[0m\x1b[2J\x1b[H") }
+    let restored_keys = !keys.active || console.leave(mut keys)
+    if on_console && host.is_tty() { let _ = host.write(b"\x1b[0m\x1b[2J\x1b[H") }
     let restore = terminal.Host.close(move host)
     close_shells(move jobs)
     if code != 0 && !w.notice.is_empty() { std.sys.Stdio.eprintln(w.notice) }
@@ -232,7 +232,7 @@ priv fn command(words: [str]) -> Option<u8> needs { RemapSys, std.os.Libc, std.s
 
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc,
-        LinuxKeyboard, Login, LibInput, std.Unsafe, vtinput.Tty } {
+        LinuxKeyboard, console.Login, console.LibInput, std.Unsafe, vtinput.Native } {
         std.sys.Process.ignore_sigpipe()
         let words = std.os.args()
         let argv0 = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
@@ -246,7 +246,7 @@ pub fn main() -> u8 {
         }
         if command(words.view_of()) is .Some(code) { return code }
         provide { std.os.ExitCleanup, terminal.HostSys, pty.PtySys, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.SystemFs } {
-            provide { LinuxPointer, KeyboardDriver } { run(words) }
+            provide { console.LinuxPointer, KeyboardDriver } { run(words) }
         }
     }
 }
