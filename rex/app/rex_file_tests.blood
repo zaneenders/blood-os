@@ -163,7 +163,8 @@ priv fn file_test_fixture(home: str) needs { std.sys.Fs } fails { std.sys.IoErro
     for i in 0..2250u64 {
         screen.push_str("history $i first line of a large result copied in several separate requests\n")
     }
-    screen.push_str("\x1b[2J\x1b[H\x1b]8;id=a;https://example.org/\x1b\\AB\x1b]8;;\x1b\\C\x1b]8;;file:///second\x1b\\D")
+    // Save column 3 before opening the second link. Its low byte is not a link tag.
+    screen.push_str("\x1b[2J\x1b[H\x1b]8;id=a;https://example.org/\x1b\\AB\x1b]8;;\x1b\\C\x1b7\x1b]8;;file:///second\x1b\\D")
     screen.push_str("\x1b]0;Program title\x07\x1b]52;c;QUJD\x07\x1b]7;file:///private-test\x07")
     std.sys.Fs.write("$home/fixture", std.bytes.Bytes.into_vec(move screen))?
     for path in ["$home/.bash_profile", "$home/.bashrc"] {

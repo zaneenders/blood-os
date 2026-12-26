@@ -130,8 +130,11 @@ priv fn restore_screen(mut t: vt.Terminal, data: [u8], screen: SnapshotScreen) f
     let start = screen.cursor + 10
     // The cursor can still be inside a hyperlink when live output resumes.
     let cursor = data[start..record_end(data, screen.cursor)]
-    if cursor.len > 53 && cursor[53] != 0 {
-        let pos = 53u64
+    // DECSC adds a 23-byte saved cursor before the active hyperlink.
+    // The low byte of its column can look like a hyperlink tag.
+    let pos = if cursor.len > 52 && cursor[52] != 0 { 76u64 } else { 53u64 }
+    if pos == 76 && cursor.len < pos { fail invalid_snapshot() }
+    if cursor.len > pos && cursor[pos] != 0 {
         active_snapshot_link(mut t, .Some(snapshot_link(cursor, mut pos)?))
     }
     let kitty = (data[start + 41] & 7).to_u64()

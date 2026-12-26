@@ -396,7 +396,7 @@ priv fn rex_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream
     let interrupted = uncertain_request(w)
     if w.sidebar.connect || w.remote.returning {
         try { switch_host(mut c, mut w, mut streams, mut jobs, opts)? } catch {
-            RexError { .. } => {
+            RexError { message, .. } => {
                 w.remote.event = if w.remote.returning { .Some(.ReturnFailed) }
                     else if w.sidebar.create_remote { .Some(.CreateFailed) } else { .Some(.ConnectFailed) }
                 w.sidebar.new_tab_on_attach = false
@@ -406,12 +406,16 @@ priv fn rex_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<RexStream
                     failed_return(mut w)
                 }
                 else if !w.sidebar.direct_session.is_empty() || (w.sidebar.create_remote && w.sidebar.hosts.is_array()) {
+                    if !w.sidebar.create_remote && w.sidebar.endpoint < w.sidebar.endpoints.len() {
+                        let target = FailedSwitch { session: w.sidebar.direct_session.clone(), block: w.sidebar.target_block.clone(),
+                            host: w.sidebar.host_id.clone(), endpoint: w.sidebar.endpoints[w.sidebar.endpoint].clone() }
+                        switch_failed(mut w, move target, message)
+                    } else { w.sidebar.message = "Cannot open remote terminal" }
                     w.sidebar.direct_session = ""
                     w.sidebar.host_id = ""
                     w.sidebar.target_block = ""
                     w.sidebar.host = ""
                     w.sidebar.endpoints.clear()
-                    w.sidebar.message = "Cannot open remote terminal"
                     focus_search(mut w)
                     build_directory(mut w.sidebar, w.session_id)
                 }

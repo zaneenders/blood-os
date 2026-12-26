@@ -498,14 +498,16 @@ priv fn directory_turn(mut c: RexControl, mut w: Workspace, mut streams: Vec<Rex
             },
         }
     }
-    if w.sidebar.target is .Some(_) {
+    if w.sidebar.target is .Some(selection) {
+        let target = FailedSwitch { session: selection.clone(), block: w.sidebar.target_block.clone() }
         try { switch_target(mut c, mut w, mut streams, opts)? } catch {
-            RexError { .. } => {
+            RexError { message, .. } => {
                 if w.embedded && !w.sidebar.open {
                     focus_search(mut w)
                     w.sidebar.live_host = w.remote.host.clone()
                 }
-                w.sidebar.message = "Cannot open session"
+                if w.embedded && !target.session.is_empty() { switch_failed(mut w, move target, message) }
+                else { w.sidebar.message = "Cannot open session" }
                 w.sidebar.next_update = 0
                 w.status_dirty = true
                 queued = DeferredInput {}

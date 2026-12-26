@@ -39,7 +39,17 @@ priv struct DirectoryEntry {
     priv endpoints: Vec<str> = [],
 }
 
+// Keep IDs, never row numbers, typed input or session creation requests.
+priv struct FailedSwitch {
+    priv session: str,
+    priv block: str,
+    priv host: str = "",
+    priv endpoint: str = "",
+    priv message: str = "",
+}
+
 priv struct Sidebar {
+    priv failed_switch: Option<FailedSwitch> = .None,
     priv muted: Set<str> = Set.new<str>(),
     priv marked: Set<str> = Set.new<str>(),
     priv open: bool = false,
@@ -300,10 +310,50 @@ priv fn sidebar_back(mut w: Workspace) {
     w.status_dirty = true
 }
 
+priv fn switch_failed(mut w: Workspace, move target: FailedSwitch, reason: str) {
+    target.message = status_label(reason)
+    if target.message.is_empty() { target.message = "Cannot open session" }
+    w.sidebar.message = target.message.clone()
+    w.sidebar.failed_switch = .Some(move target)
+    // Keep keyboard selection and the highlighted row on the visible terminal.
+    directory_focus(mut w.sidebar, active_block(w))
+    w.redraw = true
+    w.status_dirty = true
+}
+
+priv fn retry_switch(mut w: Workspace) -> bool {
+    let .Some(target) = w.sidebar.failed_switch else { return false }
+    if target.message != w.sidebar.message || target.session.is_empty() { return false }
+    if remote_blocked(w) || selecting_session(w.sidebar) { return true }
+    for i in 0..w.sidebar.entries.len() {
+        let row = w.sidebar.entries[i]
+        if row.block != target.block || row.folded { continue }
+        if target.host.is_empty() {
+            if !(row.kind is .Session) || row.id != target.session { continue }
+        } else {
+            if !(row.kind is .Remote) || row.parent_host != target.host || row.remote_session != target.session { continue }
+            let .Some(j) = section_index(w.sidebar, target.host) else { break }
+            let section = w.sidebar.expanded[j]
+            if section.endpoint >= section.endpoints.len() || section.endpoints[section.endpoint] != target.endpoint { break }
+        }
+        w.sidebar.selected = i
+        activate_sidebar(mut w, true)
+        return true
+    }
+    w.sidebar.failed_switch = .None
+    w.sidebar.message = "Select session again"
+    w.status_dirty = true
+    true
+}
+
 priv fn activate_sidebar(mut w: Workspace, click: bool) {
     let i = w.sidebar.selected
     if i >= w.sidebar.entries.len() { return }
     let e = w.sidebar.entries[i]
+    if w.sidebar.failed_switch is .Some(_) {
+        w.sidebar.failed_switch = .None
+        w.sidebar.message = ""
+    }
     if e.kind is .NewLocal { create_on_local(mut w); return }
     if e.home {
         if remote_blocked(w) || w.remote.host.is_empty() { return }
@@ -635,6 +685,7 @@ priv fn sidebar_mouse(mut w: Workspace, kind: u8, button: u8, col: u64, row: u64
             .Clear => { focus_search(mut w); set_query(mut w, ""); return },
             .Back => { sidebar_back(mut w); return },
             .Refresh => {
+                if retry_switch(mut w) { return }
                 w.sidebar.message = ""
                 w.status_dirty = true
                 sidebar_key(mut w, 'r', 0, terminal.KEY_PRESS)

@@ -88,6 +88,7 @@ priv fn set_query(mut w: Workspace, query: str) {
     w.status_dirty = true
     if w.sidebar.sessions.is_null() { return }
     w.sidebar.message = ""
+    w.sidebar.failed_switch = .None
     let current = w.sidebar.current.clone()
     build_directory(mut w.sidebar, current)
 }

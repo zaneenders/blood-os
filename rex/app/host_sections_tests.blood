@@ -275,3 +275,30 @@ test "inline host groups expand independently, attach, create on a validated pee
         }
     }
 }
+
+test "sidebar retry follows session and block IDs and refuses a changed host endpoint" {
+    let w = pair()
+    w.embedded = true
+    w.rex = true
+    w.sidebar = local_sidebar(true)
+    w.sidebar.entries = [DirectoryEntry { kind: .Session, id: "old", label: "Same", current: true },
+        DirectoryEntry { kind: .Session, id: "other", label: "Same", block: "b" }]
+    w.sidebar.selected = 1
+    switch_failed(mut w, FailedSwitch { session: "other", block: "b" }, "Timed out")
+    assert w.sidebar.selected == 0
+    sidebar_mouse(mut w, terminal.MOUSE_PRESS, 0, w.cols-1, content_rows(w)-1)
+    assert w.sidebar.target == .Some("other") && w.sidebar.target_block == "b"
+    assert w.sidebar.failed_switch.is_none() && w.sidebar.message.is_empty()
+    w.sidebar.target = .None
+    w.sidebar.target_block = ""
+    w.sidebar.entries[1] = DirectoryEntry { kind: .Remote, parent_host: "h", remote_session: "other", label: "Same", block: "b" }
+    w.sidebar.expanded = [HostSection { id: "h", label: "Host", endpoints: ["new"], sessions: std.json.Value.parse("[]")? }]
+    let target = FailedSwitch { session: "other", block: "b", host: "h", endpoint: "original" }
+    switch_failed(mut w, target.clone(), "Timed out")
+    assert retry_switch(mut w) && !w.sidebar.connect && w.sidebar.target.is_none()
+    w.sidebar.expanded[0].endpoints = ["original"]
+    switch_failed(mut w, move target, "Timed out")
+    w.sidebar.entries.swap(0, 1)
+    assert retry_switch(mut w) && w.sidebar.connect && w.sidebar.direct_session == "other"
+    assert w.sidebar.target_block == "b" && w.sidebar.endpoints == ["original"]
+}
