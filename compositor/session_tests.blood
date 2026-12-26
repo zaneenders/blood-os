@@ -541,6 +541,9 @@ test "native session picker lists without creating, switches by keyboard and mou
             desktop_turn(mut w, mut t, std.perf.now_ns())
             assert w.client.session() == original && w.client.label() == "editor"
             handle_key(mut w, 'w', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
+            assert !w.home && w.client.pane_modal()
+            handle_key(mut w, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+            handle_key(mut w, terminal.KEY_F1+3, terminal.MOD_ALT, terminal.KEY_PRESS, .None)
             desktop_turn(mut w, mut t, std.perf.now_ns())
             assert w.home && t.active() && !w.client.pane_modal()
             launch_rex(mut w)

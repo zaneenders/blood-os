@@ -76,7 +76,6 @@ priv fn window_shortcut(w: Workspace, code: u32, mods: u8) -> Option<wayland.Win
     if !w.way.shown && w.home && !w.picker.open && w.target is .None { return .None }
     if mods == terminal.MOD_ALT && code == terminal.KEY_F1+3 { return .Some(.Close) }
     if mods == terminal.MOD_SUPER && (code == 'q' || code == 'Q') { return .Some(.Quit) }
-    if mods == terminal.MOD_SUPER && (code == 'w' || code == 'W') { return .Some(.Close) }
     if !w.way.shown && w.picker.open { return .None }
     if mods == (terminal.MOD_CTRL | terminal.MOD_SUPER) && (code == 'f' || code == 'F') { return .Some(.Fullscreen) }
     if mods != terminal.MOD_SUPER { return .None }

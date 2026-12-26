@@ -88,7 +88,8 @@ priv fn way_toggle(w: Workspace, code: u32, mods: u8) -> bool {
 
 priv fn way_edit(code: u32, mods: u8) -> bool {
     (mods == terminal.MOD_SUPER || mods == 32) &&
-        (code == 'c' || code == 'C' || code == 'v' || code == 'V' || code == 'x' || code == 'X')
+        (code == 'c' || code == 'C' || code == 'v' || code == 'V' || code == 'x' || code == 'X' ||
+            code == 'w' || code == 'W')
 }
 
 priv fn route_way_key(mut w: Workspace, code: u32, mods: u8, kind: u8) -> bool {

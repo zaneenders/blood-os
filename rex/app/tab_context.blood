@@ -38,7 +38,7 @@ priv fn tab_menu(mut w: Workspace, index: u64, col: u64, row: u64, close: bool) 
         menu.items.push(RexCommand { id: "tab.to", title: "Move to Session", shortcut: "›" })
     }
     menu.items.push(RexCommand { id: "tab.close", title: "Close Tab",
-        shortcut: tab_hint(w, 'w', terminal.MOD_ALT | terminal.MOD_SUPER, "client.tab.close", "⌥⌘W") })
+        shortcut: tab_hint(w, 'w', terminal.MOD_SUPER, "client.tab.close", "⌘W") })
     begin_menu(mut w, move menu)
 }
 

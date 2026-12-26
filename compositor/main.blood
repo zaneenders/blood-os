@@ -38,7 +38,7 @@ Use the eye or Super+. for activity. Right-click a session for its menu.
 Super+R renames the current session or the selected search result.
 Super+P opens the command palette. Super+D or Super+E splits right. Add Shift to split down.
 Super+Alt+arrows focus panes, Super+Shift+arrows resize, Super+Z toggles zoom.
-Super+T opens a tab. Super+W closes a pane and Super+Shift+W closes a tab.
+Super+T opens a tab. Super+W closes the active tab. Ctrl+Super+W closes a pane.
 Enter confirms a close. Esc cancels. Super+Shift+T undoes a close for 30 seconds.
 Drag or Super+C to copy. Super+V pastes desktop text in Rex and Wayland apps.
 Click a saved host to expand it. Its + starts a new remote session.

@@ -92,10 +92,12 @@ test "desktop Mac shortcuts search, toggle activity and split without detaching"
     assert c.state.active == 1
     c.key(terminal.KEY_TAB, terminal.MOD_SHIFT | terminal.MOD_CTRL, terminal.KEY_PRESS, .None)
     assert c.state.active == 0 && c.take_input().is_empty()
-    c.key('w', terminal.MOD_ALT | terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
-    assert c.state.panes.confirm == "client.tab.close" && !pane_pending(c.state)
-    c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
-    assert c.state.panes.confirm.is_empty() && c.state.views.len() == 2
+    for mods in [terminal.MOD_SUPER, terminal.MOD_ALT | terminal.MOD_SUPER] {
+        c.key('w', mods, terminal.KEY_PRESS, .None)
+        assert c.state.panes.confirm == "client.tab.close" && !pane_pending(c.state)
+        c.key(terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, .None)
+        assert c.state.panes.confirm.is_empty() && c.state.views.len() == 2
+    }
     c.state.actions.keys = parse_keymap(std.json.Value.parse(r#"{"bindings":[{"keys":["cmd+d"],"action":"session.switch"}]}"#)?)
     c.key('d', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
     assert c.search_focused() && !c.done() && !pane_pending(c.state)

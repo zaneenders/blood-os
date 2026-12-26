@@ -56,7 +56,8 @@ Native modes need seat access on a foreground VT. Nested mode can run alongside 
 | **Super+M** | Minimize the focused window. Cycle back to restore it |
 | **Super+Enter** | Toggle between maximized and the app's preferred size |
 | **Ctrl+Super+F** | Toggle full screen within the desktop work area |
-| **Super+W** or **Alt+F4** | Close the front window |
+| **Super+W** | Send **Ctrl+W** to the focused app to close the active tab |
+| **Alt+F4** | Close the front window |
 | **Super+Q** | Request closure of every mapped top-level window on the focused client connection. Rex detaches from its session |
 | **Super+Space** | Open the searchable launcher |
 | **Super+1–9** | Switch desktop spaces |

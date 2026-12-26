@@ -193,6 +193,17 @@ test "Ladybird exchanges desktop text both ways with Command C and V" {
     }
 }
 
+test "Command W sends Ctrl W once to the focused Wayland app" {
+    let w = sample()
+    w.way.enabled = true
+    w.way.shown = true
+    for kind in [terminal.KEY_PRESS, terminal.KEY_REPEAT, terminal.KEY_RELEASE] {
+        handle_key(mut w, 'w', terminal.MOD_SUPER, kind, .None)
+    }
+    assert w.way.events.len() == 1
+    assert w.way.events[0] is .Key { evdev: 17, mods: 4 }
+}
+
 test "native Caps Lock acts as Left Ctrl without changing the console lock state" {
     provide { linuxvt.Native, std.Unsafe, std.os.Libc } {
         provide { linuxvt.Driver } {

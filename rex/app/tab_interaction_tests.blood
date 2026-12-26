@@ -66,7 +66,7 @@ test "closing the last tab selects its adjacent neighbor after jumping from the 
         assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
         assert active_block(w) == second && pane_area(pane_grid(w, 2), second) == .Some(full_area(w))
         run_test_sleep(mut c, mut w, "10")?
-        title_command(mut w, .CloseTab)
+        handle_key(mut w, 'w', terminal.MOD_SUPER, terminal.KEY_PRESS, .None)
         assert w.panes.confirm.is_empty() && w.panes.command == "client.tab.close"
         assert service_panes(mut c, mut w, mut streams, home, std.perf.now_ns())?
         assert active_block(w) == first && last_tab(w) == 1
@@ -123,7 +123,7 @@ test "centered tab and remote host prompts clear, dismiss and release keyboard f
         assert popup.pixels && popup.x+popup.width == 1043 && popup.y == 75
         let items = c.state.actions.menu.items.clone()
         assert items.len() == 6 && items[3].disabled && items[4].disabled
-        assert items[2].shortcut == "⌥⌘U" && items[5].shortcut == "⌥⌘W"
+        assert items[2].shortcut == "⌥⌘U" && items[5].shortcut == "⌘W"
         assert c.render(1) && !c.frame_pixels().contains(0xfff88219)
         let x = popup.x+30
         let y = popup.y+popup.pad+8
