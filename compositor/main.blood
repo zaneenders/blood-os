@@ -54,11 +54,8 @@ Caps Lock acts as Left Ctrl on the native desktop.
 Ctrl+Alt+Esc returns to the console. Ctrl+] detaches from a Rex session.
 """
 
-@derive(Copy)
-priv enum RadioMode { System, Disabled }
-
-priv fn live(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, opts: WayOptions, radio: RadioMode) -> u8
-    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+priv fn live(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, opts: WayOptions) -> u8
+    needs { RadioLoop, DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
         graphics.Gpu, std.mem.Arena, std.sys.Stdio, std.sys.Env, std.sys.Fs, WallClock,
         linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
 {
@@ -117,7 +114,7 @@ priv fn live(mut w: Workspace, mut keys: console.Keys, mut host: terminal.Host, 
         preference_turn(mut w, mut wall)
         update_occupancy(mut w, w.space, transport.active() || w.way.front != 0)
         clipboard_turn(mut clips, mut w, mut wl, rendered)
-        if radio is .System { radio_turn(mut radios, mut w, rendered) }
+        RadioLoop.tick(mut radios, mut w, rendered)
         let composed = host.now()
         let presented = present_frame(mut w, mut frame, wall, mut movie)
         if w.diagnostics.enabled {
@@ -237,8 +234,8 @@ priv fn restore_pointer(mut frame: Canvas, w: Workspace) {
     }
 }
 
-priv fn native(rex: bool, selection: str, opts: WayOptions, radio: RadioMode) -> u8
-    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+priv fn native(rex: bool, selection: str, opts: WayOptions) -> u8
+    needs { RadioLoop, DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
         graphics.Gpu, std.mem.Arena, std.sys.Stdio, std.sys.Env, std.sys.Fs, WallClock,
         linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
 {
@@ -270,7 +267,7 @@ priv fn native(rex: bool, selection: str, opts: WayOptions, radio: RadioMode) ->
         let w = layout(grid[0].to_u64(), grid[1].to_u64(), grid[2].to_u64(), grid[3].to_u64(), rex)
         load_interface_font(mut w.client)
         start_workspace(mut w, selection, true)
-        status = live(mut w, mut keys, mut host, opts, radio)
+        status = live(mut w, mut keys, mut host, opts)
     }
     Display.close()
     let restored = !keys.active || console.leave(mut keys)
@@ -281,8 +278,8 @@ priv fn native(rex: bool, selection: str, opts: WayOptions, radio: RadioMode) ->
     status
 }
 
-priv fn run(radio: RadioMode) -> u8
-    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
+priv fn run() -> u8
+    needs { RadioLoop, DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys, pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup,
         std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys, graphics.Gpu, std.mem.Arena, WallClock,
         linuxvt.Console, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
     fails { std.sys.IoError, image.Error }
@@ -369,7 +366,7 @@ priv fn run(radio: RadioMode) -> u8
         selection = opts[1].clone()
     } else if opts.len != 0 && !standalone { std.sys.Stdio.eprintln(HELP); return 2 }
     if remote { return nested(!standalone, selection, way)? }
-    native(!standalone, selection, way, radio)
+    native(!standalone, selection, way)
 }
 
 priv layer DesktopHost = {
@@ -379,14 +376,14 @@ priv layer DesktopHost = {
     std.os.ExitCleanup, terminal.HostSys, pty.PtySys
 }
 
-priv fn start_desktop(radio: RadioMode) -> u8
-    needs { DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys,
+priv fn start_desktop() -> u8
+    needs { RadioLoop, DesktopJournal, linuxvt.Fonts, std.Unsafe, wayland.Linux, Display, console.Keyboard, console.PointerSys,
         pty.PtySys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs,
         std.sys.SleepSys, graphics.Gpu, std.mem.Arena, WallClock, linuxvt.Console, std.sys.Random, std.sys.Clock,
         std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
 {
     std.sys.Process.ignore_sigpipe()
-    try { run(radio)? } catch {
+    try { run()? } catch {
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Blood OS failed at $path ($kind)"); 1u8 },
         image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
             std.sys.Stdio.eprintln("Failed to encode preview"); 1u8
@@ -397,7 +394,7 @@ priv fn start_desktop(radio: RadioMode) -> u8
 pub fn main() -> u8 {
     provide { DesktopHost, std.Unsafe, std.mem.Arena, console.Login, console.LibInput, linuxvt.Native } {
         provide { linuxvt.Driver } {
-            provide { console.LinuxPointer, KeyboardDriver, NativeScreen } { start_desktop(.System) }
+            provide { console.LinuxPointer, KeyboardDriver, NativeScreen, SystemRadios } { start_desktop() }
         }
     }
 }

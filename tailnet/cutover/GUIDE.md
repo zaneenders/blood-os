@@ -2,7 +2,7 @@
 
 This launcher is for an existing Linux Blood Rex installation with an enrolled identity, a connected Mac Rex app, an online Rex peer, user lingering, systemd-resolved, nftables and stock Tailscale still enabled on the host. The host service runs the tunnel as the desktop account with network administration capability and a protected home directory. A root-only copy of the enrolled identity is retained under `/etc/blood-rex-host` for systemd credentials.
 
-Build with `tailnet/build.sh` using the matching blood-wireguard checkout. See [Remote Access](../GUIDE.md#remote-access-on-a-migrated-host) for build dependencies, desktop activation and certificate privacy. The installer stages HTTPS support without requesting a certificate.
+Build with `tailnet/build.sh`. Before cutover, check that the private user service is running the pinned node with `~/.local/lib/blood-rex/btail status "$XDG_RUNTIME_DIR/blood-rex/node.sock"`. Upgrade older private services first. See [Remote Access](../GUIDE.md#remote-access-on-a-migrated-host) for build dependencies, desktop activation and certificate privacy. The installer stages HTTPS support without requesting a certificate.
 
 Save active work. Keep console access available. Stopping the two tunnels disconnects both Rex endpoints and can terminate jobs. Run the installer from the original host shell outside the Blood namespace. Replace PEER with a short tailnet name whose Rex server supports HTTPS.
 

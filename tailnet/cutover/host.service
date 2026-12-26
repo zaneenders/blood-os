@@ -17,7 +17,7 @@ ExecStartPre=+/usr/bin/nft -f /etc/blood-rex-host/input.nft
 # systemd can expose the credential via a 0440 ACL. btail requires all
 # group and other bits clear. Stage a private file only in the runtime dir.
 ExecStartPre=/usr/bin/install -m600 %d/identity /run/blood-tailnet/identity
-ExecStart=/usr/local/lib/blood-rex-host/btail up blood0 /run/blood-tailnet/identity blood-os --desktop /run/blood-tailnet
+ExecStart=/usr/local/lib/blood-rex-host/btail up blood0 /run/blood-tailnet/identity blood-os --magic-dns --status /run/blood-tailnet --api /run/blood-tailnet/node.sock
 ExecStartPost=+/usr/local/lib/blood-rex-host/blood-tailnet configure-dns
 ExecStartPost=/usr/bin/unlink /run/blood-tailnet/identity
 ExecStopPost=-+/usr/bin/nft delete table inet blood_rex

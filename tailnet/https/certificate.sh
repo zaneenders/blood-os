@@ -2,8 +2,8 @@
 set -eu
 umask 077
 base="$HOME/.local/state/blood-os/rex-https"
-read -r role ip dns _ < "$XDG_RUNTIME_DIR/blood-rex/owners"
-[[ $role == local && $dns =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
+read -r ip dns < <("$HOME/.local/lib/blood-rex/btail" local "$XDG_RUNTIME_DIR/blood-rex/node.sock")
+[[ $dns =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
 mkdir -p "$base"
 cd "$base"
 if [[ ! -e server.pem ]]; then

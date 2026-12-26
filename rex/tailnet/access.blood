@@ -1,0 +1,75 @@
+/// Rex policy. Identity supplies both endpoints of one authenticated map.
+namespace rex_tailnet
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    let field = v.get(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+priv fn includes(v: std.json.Value, key: str, id: str) -> bool {
+    let .List { items } = (v.get(key) ?? .Null) else { return false }
+    for i in 0..items.len() { if items[i].as_str() == .Some(id.clone()) { return true } }
+    false
+}
+
+priv fn pinned(me: meshapi.Device, pin: meshapi.Device) -> bool {
+    me.ip == pin.ip && me.id == pin.id && me.owner == pin.owner && me.login == pin.login
+}
+
+priv fn same_owner(pair: meshapi.Lookup) -> bool {
+    pair.peer.owner == pair.local.owner && pair.peer.login == pair.local.login
+}
+
+// Only the filtered layer may answer a Rex LocalAPI request.
+priv layer OwnerIdentity(pin: meshapi.Device): meshapi.Identity needs { meshapi.Identity } {
+    fn local() -> meshapi.Device fails { meshapi.Error } {
+        let me = meshapi.Identity.local()?
+        if !pinned(me, pin) { fail .Denied }
+        me
+    }
+    fn whois(ip: str) -> meshapi.Lookup fails { meshapi.Error } {
+        let pair = meshapi.Identity.whois(ip)?
+        if !pinned(pair.local, pin) || !same_owner(pair) { fail .Denied }
+        pair
+    }
+}
+
+priv fn mapped(status: meshapi.Status, local: str, target: str) -> bool {
+    let parts = target.split(":")
+    parts.len() == 2 && meshapi.tail_ipv4(parts[0]) && status.local.ip == local &&
+        (parts[1] == "443" || parts[1] == "7297") && status.has_peer(parts[0])
+}
+
+priv fn connected_mac(data: str) -> str needs { meshapi.Identity } {
+    let root = std.json.Value.parse(data) ?? return ""
+    let clients = root.get("clients") ?? return ""
+    if !clients.is_array() { return "" }
+    let found = ""
+    for i in 0..clients.len() {
+        let .Some(item) = clients.at_view(i) else { continue }
+        let info = item.get("info") ?? continue
+        let auth = item.get("principal") ?? continue
+        if text(item, "connection_state") != "connected" || text(info, "platform") != "macos" ||
+            text(info, "kind") != "app" || text(auth, "kind") != "tailscale" ||
+            !(includes(auth, "path", "tailnet") || includes(auth, "path", "tailnet-serve")) { continue }
+        let ip = meshlocal.source(text(auth, "remote_addr"))
+        if ip.is_empty() { continue }
+        let pair = meshapi.Identity.whois(ip) ?? continue
+        if !found.is_empty() && found != pair.peer.id { return "" }
+        found = pair.peer.id.clone()
+    }
+    found
+}
+
+pub fn check_mac(args: Vec<str>) -> u8 needs { meshapi.Identity, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let me = meshapi.Identity.local() ?? return 1
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut data, 16384)? != 0 {
+        if data.len() > 1048576 { return 1 }
+    }
+    let id = provide { OwnerIdentity(me) } { connected_mac(data.to_str() ?? return 1) }
+    if id.is_empty() || (args.len() == 2 && args[1] != id) { return 1 }
+    std.sys.Stdio.write_out(id)?
+    0
+}

@@ -1,23 +1,23 @@
 #!/usr/bin/bash
 set -euo pipefail
 umask 077
-lib="$HOME/.local/lib/blood-rex/https"
+client="$HOME/.local/lib/blood-rex/btail"
 base="$HOME/.local/state/blood-os/rex-https"
 cd "$base"
 exec 9>renew.lock
 flock -n 9
-read -r role ip dns _ < /run/blood-tailnet/owners
-[[ $role == local && $dns =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
+read -r ip dns < <("$client" local /run/blood-tailnet/node.sock)
+[[ $dns =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
 [[ $(cat approved-name) == "$dns" ]]
 install -d -m700 "$base/native"
 cert="$base/native/$dns.pem"
 # Import a working certificate once. btail validates it before deciding to renew.
 if [[ ! -e $cert && -s server.pem ]]; then install -m600 server.pem "$cert"; fi
-"$lib/btail" cert "$HOME/.local/state/blood-os/tailnet/identity" "$dns" "$base/native" --accept-terms </dev/null
+"$client" cert "$HOME/.local/state/blood-os/tailnet/identity" "$dns" "$base/native" --accept-terms </dev/null
 openssl verify -purpose sslserver -verify_hostname "$dns" -untrusted "$cert" "$cert"
 openssl x509 -in "$cert" -noout -checkend 86400
-read -r role ip current _ < /run/blood-tailnet/owners
-[[ $role == local && $current == "$dns" && $(cat approved-name) == "$dns" ]]
+read -r ip current < <("$client" local /run/blood-tailnet/node.sock)
+[[ $current == "$dns" && $(cat approved-name) == "$dns" ]]
 tmp=$(mktemp ./chain.XXXXXXXX)
 trap 'rm -f "$tmp"' EXIT
 cat "$cert" > "$tmp"

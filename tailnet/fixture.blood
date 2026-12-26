@@ -1,0 +1,47 @@
+/// Private test program for tailnet/test-rex.sh and https/test-remote.sh.
+/// Synthetic layers drive the same Unix server used by btail.
+namespace blood_tailnet
+
+priv fn fixture(socket: str, scenario: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let server = meshlocal.Server.open(socket)?
+    defer meshlocal.Server.close(move server)
+    let end = std.perf.now_ns() + 180_000_000_000
+    while std.perf.now_ns() < end {
+        let batch = std.os.poll_batch(-1, 0)
+        let count = 0u64
+        server.watch(mut batch, mut count)
+        let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), 100)?
+        let state = (std.sys.Fs.read_text(scenario) ?? "").trim()
+        let name = if state == "renamed" { "changed.lab.ts.net" } else { "here.lab.ts.net" }
+        let local = meshapi.Device { ip: "100.64.0.1", name, id: "here", node: 1, owner: 42, login: "owner", expires: std.u64.MAX }
+        let peer = meshapi.Device { ip: "100.64.0.2", name: "client.lab.ts.net", id: "client", node: 2,
+            owner: 42, login: "owner", expires: std.u64.MAX }
+        match state {
+            "initial" | "renamed" => (),
+            "new-device" => peer.id = "new-device",
+            "foreign" => peer.owner = 43,
+            "changed-local" => local.id = "another",
+            "expired" => peer.expires = 1,
+            _ => local.expires = 1,
+        }
+        let network = meshapi.Status {
+            local: meshapi.Peer { ip: local.ip.clone(), name: local.name.clone() },
+            peers: [meshapi.Peer { ip: peer.ip.clone(), name: peer.name.clone(), presence: .Online }],
+        }
+        let peers: Vec<meshapi.Device> = [move peer]
+        provide { meshapi.FixedNetwork(network), meshapi.FixedIdentity(local, peers, 1) } {
+            server.dispatch(batch, 0)
+        }
+    }
+}
+
+pub fn blood_tailnet.fixture.main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        fixture(args[0], args[1]) catch {
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("Test node failed ($code)"); return 1 }
+        }
+        0
+    }
+}

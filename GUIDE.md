@@ -383,7 +383,7 @@ runner=$!
 | Applications | [rex/app/](rex/app/) provides the embedded and standalone Rex client. [shell/](shell/) contains Blood Shell and its [prompt and search tools](shell/tools/). |
 | Display and input | [graphics/](graphics/), [linuxvt/](linuxvt/) and [wayland/](wayland/) handle rendering, Linux virtual terminals and the Wayland server. |
 | Shared Linux code | [platform/](platform/README.md) contains the console, PTY and Kitty graphics packages. Its [simulator](platform/simulator/) supports desktop and [Rex integration tests](rex/tests/). |
-| Networking | [tailnet/](tailnet/GUIDE.md) builds the desktop helper. [tailnet/wireguard/](tailnet/wireguard/) has its own workspace and lockfile. |
+| Networking | [tailnet/](tailnet/GUIDE.md) builds the helper and pinned node CLI. [platform/tailnet/](platform/tailnet/) defines the OS services. [rex/tailnet/](rex/tailnet/) handles remote access and HTTPS. |
 
 Declare libraries from Blood with `source: .Blood`. After changing dependencies, run `blood pkg lock` and commit [package.lock](package.lock) with the manifests. Use `blood pkg why vt` to see which packages depend on `vt` and which revision they use.
 
@@ -393,12 +393,12 @@ Build on little-endian 64-bit Linux with Blood 0.0.23, Git and Clang. The Blood 
 
 [workspace.blood](workspace.blood) pins the compiler. If you have another version installed, run `blood toolchain install 0.0.23`. The first `blood pkg fetch` downloads the libraries in [package.lock](package.lock) to Blood’s cache. You can skip cloning the Blood source repository. Once the cache is populated, `blood pkg fetch --offline` verifies the dependencies without network access.
 
-Install the development files for libdrm, GBM, EGL, GLESv2 with ES 3 support, FreeType, Fontconfig, libinput, libudev, libsystemd and PAM. The desktop needs a monospace font. The [Blood Shell](shell/README.md) editor uses Blood's terminal and TUI packages. The [Linux PTY backend](platform/README.md) uses glibc 2.36 or newer for pidfds. The console tests also use kbd's `loadkeys`.
+Install the development files for libdrm, GBM, EGL, GLESv2 with ES 3 support, FreeType, Fontconfig, libinput, libudev, libsystemd and PAM. The [Rex HTTPS listener](tailnet/GUIDE.md) and its tests also use OpenSSL and libevent with TLS support. The desktop needs a monospace font. The [Blood Shell](shell/README.md) editor uses Blood's terminal and TUI packages. The [Linux PTY backend](platform/README.md) uses glibc 2.36 or newer for pidfds. The console tests also use kbd's `loadkeys`.
 
 On Arch Linux with a working graphics stack, these packages cover the common build and test dependencies. Keep the Mesa or other GBM provider appropriate for your hardware. Check that `fc-match monospace` finds a font and `blood --version` reports the expected compiler.
 
 ```console
-sudo pacman -S --needed git tar clang bash kbd libdrm libglvnd freetype2 fontconfig harfbuzz noto-fonts-emoji libinput systemd-libs pam
+sudo pacman -S --needed git tar clang bash kbd libdrm libglvnd freetype2 fontconfig harfbuzz noto-fonts-emoji libinput systemd-libs pam openssl libevent
 ```
 
 For the full build and test suite, run [the verification script](tools/verify.blood) from the repository root.

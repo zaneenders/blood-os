@@ -7,6 +7,10 @@ d=$(mktemp -d /tmp/blood-rex-check.XXXXXXXX)
 trap 'find "$d" -depth -delete' EXIT
 mkdir -p "$d/.local/bin" "$d/.local/state/blood-os/tailnet" "$d/user/blood-rex"
 ln -s "$HOME/.local/bin/rex" "$d/.local/bin/rex"
+blood build blood_tailnet.fixture.main -o "$d/fixture"
+mkdir -p "$d/.local/lib/blood-rex"
+cp "${BTAIL:-bin/btail}" "$d/btail"
+ln -s "$d/btail" "$d/.local/lib/blood-rex/btail"
 cp "${BLOOD_TAILNET:-bin/blood-tailnet}" "$d/blood-tailnet"
 cp tailnet/{serve-rex.sh,cutover/host-rex.sh,cutover/bridge-only.sh,cutover/one-rex.sh} "$d/"
 if [[ -n ${BSERVE:-} ]]; then
@@ -30,13 +34,19 @@ ip address add 100.64.0.1/32 dev blood0
 ip address add 100.64.0.2/32 dev blood0
 ip link set blood0 up
 ip route replace local 100.64.0.1 dev blood0 src 100.64.0.2 table local
-printf 'local\t100.64.0.1\there.lab.ts.net\there\t1\t42\towner\t18446744073709551615\npeer\t100.64.0.2\tclient.lab.ts.net\tclient\t2\t42\towner\t18446744073709551615\n' > /run/blood-tailnet/owners
-printf 'local\t100.64.0.1\there.lab.ts.net\nonline\t100.64.0.2\tclient.lab.ts.net\n' > /run/blood-tailnet/status
+socket=/run/blood-tailnet/node.sock
+echo initial >scenario
+./fixture "$socket" "$PWD/scenario" &
+for ((i=0; i<100; i++)); do [[ -S $socket ]] && break; sleep .05; done
+./btail status "$socket" | grep -q $'^online\t100.64.0.2\tclient.lab.ts.net$'
+./btail resolve "$socket" client | grep -q $'^100.64.0.2\tclient.lab.ts.net$'
+./blood-tailnet online-peer "$socket" client | grep -q $'^100.64.0.2\tclient.lab.ts.net$'
+./btail whois "$socket" 100.64.0.2 | grep -q '"StableID":"client"'
 if [[ ${ONE_REX:-0} == 1 ]]; then
     [[ -d .local/lib/blood-rex/https ]]
     mkdir -p "$XDG_RUNTIME_DIR/rex/blood-serve"
-    head -n 1 /run/blood-tailnet/owners > "$HOME/.local/state/blood-os/tailnet/rex-local"
-    mv /run/blood-tailnet/owners /run/blood-tailnet/pending
+    ./blood-tailnet remember-local "$socket" "$HOME/.local/state/blood-os/tailnet/rex-local"
+    mv "$socket" /run/blood-tailnet/pending
     ip link set blood0 down
     systemd-socket-activate --now --fdname=rex.socket -E HOME -E XDG_RUNTIME_DIR -E PATH \
         -l "$XDG_RUNTIME_DIR/rex/server.sock" /usr/bin/bash ./one-rex.sh >server-log 2>&1 &
@@ -53,7 +63,7 @@ if [[ ${ONE_REX:-0} == 1 ]]; then
     [[ $code == 403 ]]
     echo 'Local terminal ready before the tunnel, peer lookup refused'
     ip link set blood0 up
-    mv /run/blood-tailnet/pending /run/blood-tailnet/owners
+    mv /run/blood-tailnet/pending "$socket"
 else
     mode=()
     if [[ ! -d .local/lib/blood-rex/https ]]; then mode=(--bootstrap-http); fi
@@ -110,18 +120,19 @@ else
     check > status
     grep -q 'owner over tailscale' status
 fi
-cp /run/blood-tailnet/owners /run/blood-tailnet/initial
-sed 's/\tclient\t/\tnew-device\t/' /run/blood-tailnet/initial > /run/blood-tailnet/owners
+echo new-device >scenario
 check > status
-sed 's/\t2\t42\t/\t2\t43\t/' /run/blood-tailnet/initial > /run/blood-tailnet/owners
+for scenario in foreign changed-local expired; do
+    echo "$scenario" >scenario
+    if check > status 2>&1; then exit 1; fi
+    grep -q '403' status
+done
+echo 'New same-owner device accepted, changed identities and expired peers denied'
+echo initial >scenario
+mv "$socket" /run/blood-tailnet/saved
 if check > status 2>&1; then exit 1; fi
 grep -q '403' status
-echo 'New same-owner device accepted and different owner denied'
-mv /run/blood-tailnet/initial /run/blood-tailnet/saved
-unlink /run/blood-tailnet/owners
-if check > status 2>&1; then exit 1; fi
-grep -q '403' status
-mv /run/blood-tailnet/saved /run/blood-tailnet/owners
+mv /run/blood-tailnet/saved "$socket"
 check > status
 ip address del 100.64.0.1/32 dev blood0
 code=$(curl --silent --max-time 3 --unix-socket "$XDG_RUNTIME_DIR/blood-rex/api.sock" -o /dev/null -w '%{http_code}' http://localhost/localapi/v0/status)

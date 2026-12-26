@@ -39,14 +39,14 @@ echo 1 > /proc/sys/net/ipv4/conf/tap0/rp_filter
 # Never send missing peer routes through the host's default gateway.
 ip route add unreachable 100.64.0.0/10
 ip -6 route add unreachable fd7a:115c:a1e0::/48
-./btail up blood0 "$state/identity" blood-os --desktop "$run" &
+./btail up blood0 "$state/identity" blood-os --magic-dns --api "$run/node.sock" &
 tunnel=$!
 for ((i=0; i<900; i++)); do
-    if [[ -s $run/owners ]]; then break; fi
+    if [[ -S $run/node.sock ]]; then break; fi
     if ! kill -0 "$tunnel"; then wait "$tunnel"; exit 1; fi
     sleep .1
 done
-[[ -s $run/owners ]]
+[[ -S $run/node.sock ]]
 setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all bash ./serve-rex.sh --bootstrap-http &
 wait -n
 exit 1

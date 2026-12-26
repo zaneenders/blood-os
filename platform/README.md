@@ -9,6 +9,7 @@ The desktop, Rex and their tests compile these packages directly. Edit the files
 | [kitty.policy](kitty/policy/) | Validate graphics transfer requests and [paths](kitty/policy/paths.blood) before file access. |
 | [kitty](kitty/) | Read approved Kitty graphics payloads from files and shared memory. |
 | [simulator](simulator/) | Prepare private test builds with virtual keyboards, pointers and displays. |
+| [tailcontrol](tailnet/) | Define the tailnet control and remote access services and the desktop status report. |
 
 The [desktop](../compositor/screen.blood) owns the display, keyboard guard and [cursor](../compositor/arrow.blood). Standalone Rex uses the [VT keyboard driver](../linuxvt/input/) and writes to its host terminal. The greeter supplies [restricted device callbacks](../compositor/signin/pointer.blood) for the period before a user session exists.
 

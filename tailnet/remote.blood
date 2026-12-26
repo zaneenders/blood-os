@@ -1,0 +1,41 @@
+namespace blood_tailnet
+
+priv fn remote_call(path: str, args: Vec<str>) -> str
+    needs { std.sys.Process } fails { tailcontrol.Error } {
+    if path.is_empty() { fail .Unavailable }
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    cmd.stdout = .Capture
+    let result = std.sys.Process.run_status(cmd) ?? fail tailcontrol.Error.Unavailable
+    if !(result.status is .Code { code: 0 }) { fail .Failed }
+    result.stdout
+}
+
+priv layer RexRemote(path: str): tailcontrol.RemoteAccess needs { std.sys.Process, std.sys.Fs } {
+    fn status() -> Option<tailcontrol.Remote> fails { tailcontrol.Error } {
+        if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+        .Some(tailcontrol.parse_remote(remote_call(path, ["status"])?)?)
+    }
+    fn enable(name: str, accept_terms: bool) fails { tailcontrol.Error } {
+        if !accept_terms || zone(name).is_empty() || meshapi.canonical(name) != name { fail .Invalid }
+        let _ = remote_call(path, ["enable", name.clone(), "--accept-terms"])?
+    }
+    fn disable() fails { tailcontrol.Error } {
+        let _ = remote_call(path, ["disable"])?
+    }
+}
+
+priv fn remote(args: Vec<str>) -> u8 needs { tailcontrol.RemoteAccess, std.sys.Stdio }
+    fails { tailcontrol.Error, std.sys.IoError } {
+    if args.len() == 2 && args[1] == "disable" { tailcontrol.RemoteAccess.disable()?; return 0 }
+    if args.len() == 2 && args[1] == "status" {
+        let .Some(state) = tailcontrol.RemoteAccess.status()? else { return 1 }
+        std.sys.Stdio.write_out(state.text())?
+        return 0
+    }
+    if args.len() == 4 && args[1] == "enable" && args[3] == "--accept-terms" {
+        tailcontrol.RemoteAccess.enable(args[2], true)?
+        return 0
+    }
+    2
+}

@@ -5,7 +5,7 @@ umask 077
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
 trap 'find "$d" -depth -delete' EXIT
-client=${BTAIL_CERT:-bin/btail-cert}
+client=${BTAIL:-bin/btail}
 touch "$d/test-identity"
 name=node.test.ts.net
 openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \

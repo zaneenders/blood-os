@@ -1,142 +1,92 @@
-/// Session users can inspect service state without reading the identity.
-/// Only the unit's post-start hook configures per-link resolver settings.
+/// Wire the services at the process boundary. The panel receives only a report.
 namespace blood_tailnet
 
-priv const STATUS: str = "/run/blood-tailnet/status"
-
-priv fn zone(raw: str) -> str {
-    let fields = raw.split("\n")[0].split("\t")
-    if fields.len() != 3 || fields[0] != "local" { return "" }
-    let parts = fields[2].split(".")
-    if parts.len() != 4 || parts[2] != "ts" || parts[3] != "net" { return "" }
-    let label = parts[1]
-    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return "" }
-    for c in label.chars() {
-        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return "" }
-    }
-    "$label.ts.net"
-}
-
-priv fn show(runtime: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let cmd = std.sys.argv_command(["/usr/bin/systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "blood-tailnet.service"])
-    if !runtime.is_empty() {
-        cmd.args = ["--user", "show", "-p", "LoadState", "-p", "ActiveState", "blood-rex.service"]
-    }
-    cmd.stdout = .Capture
-    let result = std.sys.Process.run_status(cmd)?
-    let state = result.stdout
-    if !state.contains("LoadState=loaded\n") { std.sys.Stdio.eprintln("Tailnet service unavailable"); return }
-    if state.contains("ActiveState=active\n") {
-        let path = if runtime.is_empty() { STATUS } else { "$runtime/blood-rex/status" }
-        let text = std.sys.Fs.read_text(path) ?? ""
-        if !zone(text).is_empty() { std.sys.Stdio.write_out(text)?; return }
-        std.sys.Stdio.write_out("refreshing\n")?
-    } else if state.contains("ActiveState=activating\n") { std.sys.Stdio.write_out("connecting\n")? }
-    else if state.contains("ActiveState=deactivating\n") { std.sys.Stdio.write_out("stopping\n")? }
-    else if state.contains("ActiveState=failed\n") { std.sys.Stdio.write_out("failed\n")? }
-    else if runtime.is_empty() && std.sys.Fs.exists("/sys/class/net/tailscale0")? { std.sys.Stdio.write_out("conflict\n")? }
-    else { std.sys.Stdio.write_out("stopped\n")? }
-}
-
-// systemd supplies MAINPID to ExecStartPost. Stop waiting for status when
-// the tunnel has already exited, so RestartSec can start immediately.
-priv fn tunnel_alive(pid: str, proc: str = "/proc") -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let number = std.num.parse_u64(pid) ?? return true
-    if number == 0 { return true }
-    std.sys.Fs.exists("$proc/$number")?
-}
-
-priv fn configure() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let pid = std.sys.Env.var("MAINPID") ?? ""
-    for attempt in 0..150 {
-        if !tunnel_alive(pid)? { fail std.sys.io(.NotFound, "tunnel exited before DNS setup") }
-        let raw = std.sys.Fs.read_text(STATUS) ?? ""
-        if raw.is_empty() { std.sys.Clock.sleep(std.time.millis(200)); continue }
-        let domain = zone(raw)
-        if domain.is_empty() { fail std.sys.io(.Invalid, "invalid MagicDNS suffix") }
-        for args in [["default-route", "blood0", "no"], ["domain", "blood0", domain], ["dns", "blood0", "100.100.100.100"]] {
-            let cmd = std.sys.command("/usr/bin/resolvectl")
-            cmd.args = args.to_vec()
-            let result = std.sys.Process.run_status(cmd)?
-            if !(result.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "resolvectl") }
+priv fn control(action: str) -> u8
+    needs { tailcontrol.TailnetControl, tailcontrol.RemoteAccess, meshapi.Network, std.sys.Stdio }
+    fails { tailcontrol.Error, std.sys.IoError } {
+    match action {
+        "status" | "desktop-status" | "user-status" => {
+            let report = tailcontrol.refresh()
+            std.sys.Stdio.write_out(report.text())?
         }
-        return
+        "start" | "desktop-start" | "user-start" => tailcontrol.TailnetControl.start()?,
+        "stop" | "desktop-stop" | "user-stop" => tailcontrol.TailnetControl.stop()?,
+        _ => return 2,
     }
-    fail std.sys.io(.TimedOut, STATUS)
+    0
 }
 
-priv fn remote(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let home = std.sys.Env.var("HOME") ?? return 2
-    if !home.starts_with("/") { return 2 }
-    let path = "$home/.local/lib/blood-rex/https/remote.sh"
-    if args[0] == "desktop-status" {
-        show("")?
-        if !std.sys.Fs.exists(path)? { return 0 }
-        let query = std.sys.argv_command([path.clone(), "status"])
-        query.stdout = .Capture
-        let result = std.sys.Process.run_status(query)?
-        if result.status is .Code { code: 0 } { std.sys.Stdio.write_out(result.stdout)? }
+priv fn run(args: Vec<str>) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Poll }
+    fails { std.os.Errno, std.sys.IoError, tailcontrol.Error } {
+    if args.is_empty() { return 2 }
+    let action = args[0]
+    if action == "online-peer" && args.len() == 3 {
+        if !args[1].starts_with("/") { return 2 }
+        provide { meshlocal.SocketNetwork(args[1]) } {
+            let status = meshapi.Network.status() ?? return 1
+            let peer = status.resolve(args[2]) ?? return 1
+            if peer.presence != .Online || !status.has_peer(peer.ip) || !meshapi.tail_ipv4(peer.ip) { return 1 }
+            std.sys.Stdio.write_out("${peer.ip}\t${peer.name}\n")?
+        }
         return 0
     }
-    let cmd = std.sys.command(path)
-    cmd.args = args.slice(1, args.len())
-    cmd.stdout = .Capture
-    let result = std.sys.Process.run_status(cmd)?
-    std.sys.Stdio.write_out(result.stdout)?
-    if result.status is .Code { code: 0 } { return 0 }
-    1
+    if action == "remember-local" && args.len() == 3 {
+        if !args[1].starts_with("/") || !args[2].starts_with("/") { return 2 }
+        provide { meshlocal.SocketIdentity(args[1]) } {
+            let local = meshapi.Identity.local() ?? return 1
+            std.sys.Fs.write_atomic(args[2], meshlocal.local_record(local))?
+        }
+        return 0
+    }
+    if action == "bridge" && (args.len() == 3 || args.len() == 4) {
+        let socket = "${args[1]}/node.sock"
+        let cache = if args.len() == 4 { args[3].clone() } else { "" }
+        provide { meshlocal.SocketIdentity(socket), meshlocal.SocketNetwork(socket) } {
+            rex_tailnet.bridge(args[1], args[2], cache)?
+        }
+        return 0
+    }
+    if args.len() == 5 && action == "soak" {
+        return soak(args[1], args[2], std.num.parse_u64(args[3]) ?? return 2, args[4])?
+    }
+    if args.len() == 1 && action == "configure-dns" { configure()?; return 0 }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if (args.len() == 1 || args.len() == 2) && action == "check-mac" {
+        if !runtime.starts_with("/") { return 2 }
+        let socket = "$runtime/blood-rex/node.sock"
+        provide { meshlocal.SocketIdentity(socket) } { return rex_tailnet.check_mac(args)? }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let target = if action.starts_with("desktop-") { deployment(home, std.os.current_euid() ?? return 1)? }
+        else if action.starts_with("user-") { Deployment.Private }
+        else { Deployment.Standalone }
+    let path = ""
+    if action == "remote" || (action == "desktop-status" && target == .Host) {
+        if !home.starts_with("/") { return 2 }
+        path = "$home/.local/lib/blood-rex/https/remote.sh"
+    }
+    provide { RexRemote(path) } {
+        if action == "remote" { return remote(args)? }
+        if args.len() != 1 { return 2 }
+        if target == .Private {
+            if !runtime.starts_with("/") { return 2 }
+            let socket = "$runtime/blood-rex/node.sock"
+            provide { SystemTailnet(true), meshlocal.SocketNetwork(socket) } {
+                return control(action)?
+            }
+        }
+        provide { SystemTailnet(false), PublicNetwork(STATUS) } { control(action)? }
+    }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if (args.len() == 3 || args.len() == 4) && args[0] == "bridge" {
-            provide { std.os.Libc, std.sys.Poll.Live } {
-                bridge(args[1], args[2], if args.len() == 4 { args[3].clone() } else { "" }) catch {
-                    std.os.Errno { code } => { std.sys.Stdio.eprintln("Rex bridge OS error $code"); return 1 }
-                    std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path ($kind)"); return 1 }
-                }
-                return 0
-            }
+    provide { std.sys.Host, std.os.Libc } {
+        run(std.os.args()) catch {
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("Rex bridge OS error $code"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path ($kind)"); 1 }
+            tailcontrol.Error.Invalid => 2,
+            e => { std.sys.Stdio.eprintln("Tailnet service error $e"); 1 }
         }
-        try {
-            if (args.len() == 1 && args[0] == "desktop-status") ||
-                (args.len() >= 2 && args[0] == "remote") { return remote(args)? }
-            if (args.len() == 1 || args.len() == 2) && args[0] == "check-mac" { return check_mac(args)? }
-            if args.len() == 5 && args[0] == "soak" {
-                return soak(args[1], args[2], std.num.parse_u64(args[3]) ?? return 2, args[4])?
-            }
-            if args.len() != 1 { return 2 }
-            if args[0] == "status" { show("")? }
-            else if args[0] == "user-status" {
-                let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? return 2
-                if !runtime.starts_with("/") { return 2 }
-                show(runtime)?
-            }
-            else if args[0] == "configure-dns" { configure()? }
-            else { return 2 }
-            0u8
-        } catch {
-            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path ($kind)"); 1u8 }
-        }
-    }
-}
-
-test "DNS setup stops waiting for a dead tunnel but supports manual invocation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let temp = std.test.TempDir.with_prefix("tunnel")?
-        defer std.test.TempDir.close_quiet(move temp)
-        assert tunnel_alive("", temp.path())?
-        assert !tunnel_alive("123", temp.path())?
-        std.sys.Fs.make_dir_all(temp.join("123")?)?
-        assert tunnel_alive("123", temp.path())?
-    }
-}
-
-test "only a single validated tailnet suffix reaches resolved" {
-    assert zone("local\t100.64.0.1\tblood.lab-42.ts.net\nonline\t100.64.0.2\tpeer.lab-42.ts.net\n") == "lab-42.ts.net"
-    for name in ["node.~.ts.net", "node.-x.ts.net", "node..ts.net", "node.other.example", "node.ts.net", "node.a.b.ts.net"] {
-        assert zone("local\t100.64.0.1\t$name\n").is_empty()
     }
 }

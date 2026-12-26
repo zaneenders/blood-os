@@ -1,0 +1,90 @@
+namespace rex_tailnet
+
+priv const QUERY: str = "/localapi/v0/whois?proto=tcp&addr=100.64.0.2%3A1234"
+
+priv fn me() -> meshapi.Device {
+    meshapi.Device { ip: "100.64.0.1", name: "local.test.ts.net", id: "here", node: 1, owner: 42, login: "owner", expires: 999 }
+}
+
+priv fn peer() -> meshapi.Device {
+    meshapi.Device { ip: "100.64.0.2", name: "peer.test.ts.net", id: "client", node: 2, owner: 42, login: "owner", expires: 888 }
+}
+
+priv layer Offline: meshapi.Identity {
+    fn local() -> meshapi.Device fails { meshapi.Error } { fail .Unavailable }
+    fn whois(ip: str) -> meshapi.Lookup fails { meshapi.Error } { fail .Unavailable }
+}
+
+test "offline Rex startup can identify only itself until the first live map" {
+    let cfg = Config { pin: me(), startup: true }
+    let path = "/localapi/v0/status?peers=false"
+    provide { std.sys.SystemFs } {
+        provide { Offline } {
+            assert !reply(mut cfg, path, 1, false).is_empty()
+            assert reply(mut cfg, path, 999, false).is_empty()
+            assert reply(mut cfg, QUERY, 1, false).is_empty()
+            assert reply(mut cfg, "/localapi/v0/status", 1, false).is_empty()
+        }
+        let peers: Vec<meshapi.Device> = [peer()]
+        provide { meshapi.FixedIdentity(cfg.pin.clone(), peers, 1) } {
+            assert !reply(mut cfg, QUERY, 1, true).is_empty()
+            assert reply(mut cfg, QUERY, 1, false).is_empty()
+        }
+        provide { Offline } {
+            assert reply(mut cfg, path, 1, false).is_empty()
+        }
+    }
+}
+
+test "Rex pins its own identity and authorizes new same-owner devices" {
+    let pin = me()
+    let other = peer()
+    for changed in ["none", "new", "expired", "owner", "login", "self", "account", "local-login", "local-ip"] {
+        let local = pin.clone()
+        let item = other.clone()
+        match changed {
+            "new" => item.id = "new-device",
+            "expired" => item.expires = 1,
+            "owner" => item.owner = 43,
+            "login" => item.login = "other",
+            "self" => local.id = "another",
+            "account" => { local.owner = 43; item.owner = 43 },
+            "local-login" => { local.login = "other"; item.login = "other" },
+            "local-ip" => local.ip = "100.64.0.3",
+            _ => (),
+        }
+        let peers: Vec<meshapi.Device> = [move item]
+        provide { meshapi.FixedIdentity(local, peers, 1), OwnerIdentity(pin) } {
+            assert (try meshlocal.localapi(QUERY)).is_ok() == (changed == "none" || changed == "new")
+        }
+    }
+}
+
+test "Mac cutover check uses verified identities without accepting unrecognized sessions" {
+    let clients = r#"{"clients":[{"info":{"platform":"macos","kind":"app"},"principal":{"kind":"tailscale","path":["tailnet"],"remote_addr":"100.64.0.2:55"},"connection_state":"connected"}]}"#
+    let https = clients.replace("tailnet", "tailnet-serve").replace("100.64.0.2:55", "100.64.0.2")
+    let local = me()
+    let peers: Vec<meshapi.Device> = [peer()]
+    provide { meshapi.FixedIdentity(local, peers, 1), OwnerIdentity(local) } {
+        assert connected_mac(clients) == "client"
+        assert connected_mac(https) == "client"
+        assert connected_mac(https.replace("tailnet-serve", "unknown")).is_empty()
+        assert connected_mac(https.replace("100.64.0.2", "100.64.0.3")).is_empty()
+        assert connected_mac(clients.replace("connected","closed")).is_empty()
+    }
+    provide { meshapi.FixedIdentity(local, peers, 888), OwnerIdentity(local) } {
+        assert connected_mac(clients).is_empty()
+    }
+}
+
+test "Rex dials only mapped tailnet IPv4 peers and Rex ports" {
+    let status = meshapi.parse_status("local\t100.64.0.1\there\nonline\t100.64.0.2\tother\n")?
+    assert mapped(status,"100.64.0.1","100.64.0.2:443")
+    assert mapped(status,"100.64.0.1","100.64.0.2:7297")
+    for bad in ["100.64.0.1:443","100.64.0.3:443","100.64.0.2:22","localhost:443","127.0.0.1:443"] {
+        assert !mapped(status,"100.64.0.1",bad)
+    }
+    let duplicate = status.peers[0].clone()
+    status.peers.push(move duplicate)
+    assert !mapped(status,"100.64.0.1","100.64.0.2:443")
+}

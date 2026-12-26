@@ -1,0 +1,115 @@
+namespace bserve;
+
+priv extern service Transport {
+    priv fn serve(ip: [u8], device: [u8], dns: [u8], login: [u8], pem: [u8], socket: [u8]) -> i32 = "bw_serve";
+}
+
+priv fn safe(value: str, extra: str) -> bool {
+    if value.is_empty() || value.len() > 254 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if c >= 128 || !extra.contains(value[i..i+1]) { return false }
+    }
+    true
+}
+
+priv struct Listener { priv name: str, priv login: str }
+
+// Construct a fresh handshake. No caller-supplied identity, forwarding,
+// body framing, cookies or hop-by-hop headers reach the trusted socket.
+priv fn handshake(raw: str, ip: str, local: Listener) -> str {
+    let dns = local.name
+    let login = local.login
+    if !raw.ends_with("\r\n\r\n") || raw.len() > 16384 || !safe(dns, ".-") || !safe(login, ".-+_@") { return "" }
+    let lines = raw[0..raw.len()-4].clone().split("\r\n")
+    if lines.len() > 100 { return "" }
+    let request = lines[0]
+    if request != "GET /api/control HTTP/1.1" && request != "GET /api/data HTTP/1.1" { return "" }
+    let host = false
+    let upgrade = false
+    let connection = false
+    let key = ""
+    let version = false
+    let protocol = ""
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let at = line.find(":") ?? return ""
+        if !safe(line[0..at], "-") { return "" }
+        for b in line.chars() { if b < ' ' || b > '~' { return "" } }
+        let name = line[0..at].lower()
+        let value = line[at+1..line.len()].trim()
+        match name {
+            "host" => {
+                if host || (value != dns && value != "$dns:443" && value != "$dns:8443") { return "" }
+                host = true
+            }
+            "origin" | "content-length" | "transfer-encoding" | "expect" => return "",
+            "connection" => {
+                if connection || value.lower() != "upgrade" { return "" }
+                connection = true
+            }
+            "upgrade" => {
+                if upgrade || value.lower() != "websocket" { return "" }
+                upgrade = true
+            }
+            "sec-websocket-version" => {
+                if version || value != "13" { return "" }
+                version = true
+            }
+            "sec-websocket-key" => {
+                if !key.is_empty() || value.len() != 24 || !value.ends_with("==") || !safe(value[0..22], "+/") { return "" }
+                key = value.clone()
+            }
+            "sec-websocket-protocol" => {
+                if !protocol.is_empty() || !safe(value, ".-_ ,") { return "" }
+                protocol = "Sec-WebSocket-Protocol: $value\r\n"
+            }
+            _ => ()
+        }
+    }
+    if !host || !connection || !upgrade || !version || key.is_empty() { return "" }
+    "$request\r\nHost: $dns\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n${protocol}X-Forwarded-For: $ip\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: $login\r\n\r\n"
+}
+
+@export("bw_request")
+pub fn request(raw: [u8], ip: [u8], dns: [u8], login: [u8], mut out: [u8]) -> u64 {
+    let text = handshake(std.text.from_utf8_slice(raw) ?? return 0, std.text.from_utf8_slice(ip) ?? return 0,
+        Listener { name: std.text.from_utf8_slice(dns) ?? return 0, login: std.text.from_utf8_slice(login) ?? return 0 })
+    if text.len() > out.len() { return 0 }
+    std.slice.copy_bytes(mut out, text)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Transport } {
+        let args = std.os.args()
+        if args.len() != 4 || !args[1].starts_with("/") || !args[2].starts_with("/") ||
+            !args[3].starts_with("/") || !args[3].ends_with("/tls/https.sock") {
+            std.sys.Stdio.eprintln("bserve INTERFACE /PATH/node.sock /PATH/server.pem /PATH/tls/https.sock")
+            return 2
+        }
+        let local = provide { meshlocal.SocketIdentity(args[1]) } { meshapi.Identity.local() ?? return 1 }
+        if !safe(local.name, ".-") || !safe(local.login, ".-+_@") { return 1 }
+        if Transport.serve(local.ip, args[0], local.name, local.login, args[2], args[3]) != 0 {
+            std.sys.Stdio.eprintln("Rex TLS listener failed")
+            return 1
+        }
+        0
+    }
+}
+
+test "Rex proxy rebuilds a single WebSocket request with verified identity" {
+    let raw = "GET /api/control HTTP/1.1\r\nHost: node.lab.ts.net\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Forwarded-For: fake\r\nTailscale-User-Login: fake\r\nForwarded: fake\r\n\r\n"
+    let listener = Listener { name: "node.lab.ts.net", login: "owner" }
+    let clean = handshake(raw, "100.64.0.2", listener)
+    assert clean.contains("X-Forwarded-For: 100.64.0.2\r\n")
+    assert clean.contains("Tailscale-User-Login: owner\r\n") && !clean.contains("fake")
+    assert !handshake(raw.replace("control","data"),"100.64.0.2",listener).is_empty()
+    for bad in ["Origin: https://invalid.example", "Content-Length: 1", "Transfer-Encoding: chunked",
+        "Host: node.lab.ts.net", "Connection: keep-alive", " folded", "X: hi\nHeader: forged"] {
+        assert handshake(raw.replace("Forwarded: fake",bad),"100.64.0.2",listener).is_empty()
+    }
+    assert handshake(raw.replace("control","admin"),"100.64.0.2",listener).is_empty()
+    listener.name = "other.lab.ts.net"
+    assert handshake(raw, "100.64.0.2", listener).is_empty()
+}

@@ -10,10 +10,9 @@ if (( EUID != 0 )); then
     systemctl --user is-active --quiet blood-rex
     systemctl --user is-enabled --quiet blood-rex
     [[ $(loginctl show-user "$USER" -p Linger --value) == yes ]]
-    lib=$HOME/.local/lib/blood-rex
+    [[ -S $XDG_RUNTIME_DIR/blood-rex/node.sock ]] || {
+        echo 'Upgrade the private Blood Rex service to the socket client before cutover.' >&2; exit 2; }
     ../https/install.sh
-    install -m700 host-rex.sh "$lib/host-rex.sh"
-    install -m700 ../network.sh "$lib/network.sh"
     exec sudo -- /usr/bin/bash "$PWD/install.sh" "$1"
 fi
 [[ ${SUDO_USER:-} =~ ^[a-z_][a-z0-9_-]*$ && $SUDO_UID != 0 && ${1:-} =~ ^[a-z0-9-]+$ ]]

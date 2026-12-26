@@ -18,7 +18,7 @@ if systemctl is-active --quiet tailscaled || systemctl is-enabled --quiet tailsc
     echo 'Stock service still active or enabled.' >&2
     exit 1
 fi
-read -r ip fqdn < <(awk -v peer="$1" '$1=="online" && index($3,peer ".")==1 {print $2,$3; exit}' /run/blood-tailnet/status)
+read -r ip fqdn < <("$HOME/.local/lib/blood-rex/blood-tailnet" online-peer /run/blood-tailnet/node.sock "$1")
 [[ $ip =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ && $fqdn =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
 ip route get 100.100.100.100 | grep -q ' dev blood0 '
 getent ahostsv4 "$1" | awk -v ip="$ip" '$1==ip {ok=1} END {exit !ok}'

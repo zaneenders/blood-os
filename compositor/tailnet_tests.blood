@@ -18,10 +18,9 @@ test "tailnet settings display presence without turning peer names into actions"
     assert w.launcher.confirm == .TailStop && w.status.radios.pending.is_none()
     control_select(mut w)
     assert w.status.radios.pending is .Some(req) && req.op == .TailStop
-    assert radio_args(.TailStop, "--all", false) == ["systemctl","--no-ask-password","--no-block","stop","blood-tailnet.service"]
-    assert radio_args(.TailStart, "", false)[3] == "start"
-    assert radio_args(.TailStatus, "", false, true) == ["blood-tailnet", "user-status"]
-    assert radio_args(.TailStop, "", false, true) == ["systemctl","--user","--no-block","stop","blood-rex.service"]
+    assert radio_args(.TailStop, "--all", false) == ["blood-tailnet","desktop-stop"]
+    assert radio_args(.TailStart, "", false) == ["blood-tailnet","desktop-start"]
+    assert radio_args(.TailStatus, "", false) == ["blood-tailnet","desktop-status"]
 }
 
 test "tailnet status fails closed on absent or malformed output and stock route conflict" {
@@ -58,4 +57,27 @@ test "tailnet remote access verifies the local name and requires explicit consen
     let fallback = tail_items(tail_status("${raw}remote\twarning\t8443\t2030-05-01\n"))
     assert fallback[2].name == "https://here.zone.ts.net:8443"
     assert tail_status("${raw}remote\tready\t80\t-\n").op == .Idle
+}
+
+test "simulator tailnet exercises the panel without host services" {
+    let w = sample()
+    let sim = virtual_tailnet("stopped")
+    show_controls(mut w, .Tailnet, true)
+    virtual_tailnet_turn(mut sim, mut w, 1)
+    assert w.status.radios.tail.op == .TailStart
+    control_select(mut w)
+    virtual_tailnet_turn(mut sim, mut w, 2)
+    assert w.status.radios.pending.is_none() && w.status.radios.tail.peers.len() == 2
+    w.launcher.selected = 2
+    control_select(mut w)
+    assert w.launcher.confirm == .RemoteOn
+    w.launcher.selected = 4
+    control_select(mut w)
+    virtual_tailnet_turn(mut sim, mut w, 3)
+    assert sim.access == .Ready && w.launcher.items[2].name == "https://desktop.demo.ts.net"
+    assert tail_view(virtual_report(virtual_tailnet("removed"))).peers.len() == 1
+    for scenario in ["connected","approval","expired","connecting","refreshing","unavailable","ready","warning"] {
+        let report = virtual_report(virtual_tailnet(scenario))
+        assert tail_status(report.text()) == tail_view(report)
+    }
 }

@@ -1,0 +1,38 @@
+namespace tailcontrol
+
+priv layer MissingMap(error: meshapi.Error): meshapi.Network {
+    fn status() -> meshapi.Status fails { meshapi.Error } { fail error }
+}
+
+test "only a running unit with a valid map publishes remote actions" {
+    let remote = Remote { state: .Ready, port: 443, expiry: "2030-05-01" }
+    provide { FixedRemote(.Some(remote.clone())) } {
+        provide { MissingMap(.Expired), FixedControl(.Stopped) } {
+            assert refresh() == .Inactive(.Stopped)
+        }
+        provide { FixedControl(.Running) } {
+            provide { MissingMap(.Unavailable) } { assert refresh() == .Inactive(.Refreshing) }
+            provide { MissingMap(.Expired) } { assert refresh() == .Inactive(.Expired) }
+            provide { MissingMap(.Invalid) } { assert refresh() == .Inactive(.Unavailable) }
+            let map = meshapi.parse_status("local\t100.64.0.1\there.test.ts.net\n")?
+            provide { meshapi.FixedNetwork(map) } {
+                let report = refresh()
+                assert report == .Connected { network: map.clone(), remote: .Some(remote.clone()) }
+                assert parse(report.text()) == report
+            }
+        }
+    }
+}
+
+test "panel rejects extra fields, unknown remote states and ambiguous reports" {
+    let node = "local\t100.64.0.1\there.test.ts.net\n"
+    let enabled = "remote\tready\t443\t2030-05-01\n"
+    for raw in ["$node$node", "$node$enabled$enabled", "${node}remote\tunknown\t443\t-",
+        "${node}remote\tready\t443\t-\textra", "stopped\n$enabled", "$enabled$node"] {
+        assert parse(raw) == .Inactive(.Unavailable)
+    }
+    for state in [State.Stopped, .Connecting, .Stopping, .Conflict, .Failed, .Expired, .ApprovalRequired, .Refreshing] {
+        let r = Report.Inactive(state)
+        assert parse(r.text()) == r
+    }
+}

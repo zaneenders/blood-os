@@ -56,7 +56,7 @@ manager is-active --quiet blood-rex
 mac_id=$(mac)
 [[ $mac_id =~ ^[a-zA-Z0-9_-]+$ ]]
 peer=$(cat "$cfg/peer")
-read -r ip fqdn < <(as_user awk -v peer="$peer" '$1=="online" && index($3,peer ".")==1 {print $2,$3; exit}' "$run/blood-rex/status")
+read -r ip fqdn < <(as_user "$lib/blood-tailnet" online-peer "$run/blood-rex/node.sock" "$peer")
 [[ $ip =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ && $fqdn =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
 as_user "$home/.local/bin/rex" --timeout 8s -S "https://$fqdn" ls >/dev/null
 echo 'Preflight passed. Arming independent rollback.'

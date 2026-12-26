@@ -1,0 +1,15 @@
+Package {
+    name: "tailcontrol"
+    caps: []
+    deps: [
+        Dep {
+            name: "meshapi"
+            source: .Git {
+                url: "https://github.com/zaneenders/blood-wireguard.git"
+                rev: "f4d6e7fffa36307b1a4280307881fa1736f73fe0"
+                path: "pkg/meshapi"
+            }
+            caps: []
+        }
+    ]
+}

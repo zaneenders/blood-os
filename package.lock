@@ -47,6 +47,25 @@ Lock {
       path: "pkg/image"
     }
     LockedDep {
+      name: "meshapi"
+      url: "https://github.com/zaneenders/blood-wireguard.git"
+      version: "0.1.0"
+      commit: "f4d6e7fffa36307b1a4280307881fa1736f73fe0"
+      hash: "blake3:07bcf581242103e5a00a6f884bca95c34e820ed58180039b51d96e3abe70c25c"
+      path: "pkg/meshapi"
+    }
+    LockedDep {
+      name: "meshlocal"
+      url: "https://github.com/zaneenders/blood-wireguard.git"
+      version: "0.1.0"
+      commit: "f4d6e7fffa36307b1a4280307881fa1736f73fe0"
+      hash: "blake3:f41fa8d5e78df2b8d93a46eb202cb2e2f60e018f435b7726e9e4a7eef80fe346"
+      path: "pkg/meshlocal"
+      deps: ["meshapi"]
+      caps: [.Clock]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

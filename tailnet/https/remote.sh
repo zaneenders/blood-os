@@ -15,8 +15,8 @@ if [[ $1 == disable ]]; then
     manager disable --now blood-rex.service
     exit
 fi
-read -r role ip dns _ < /run/blood-tailnet/owners
-[[ $role == local && $dns =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
+read -r ip dns < <("$HOME/.local/lib/blood-rex/btail" local "/run/blood-tailnet/node.sock")
+[[ $dns =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$ ]]
 case "$1" in
     enable)
         # A changed name needs a fresh confirmation, even across a reconnect.

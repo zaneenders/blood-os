@@ -1,0 +1,67 @@
+/// This simulator never starts a helper or reads host network state.
+namespace desktop
+
+priv layer VirtualRadios(initial: VirtualTailnet): RadioLoop {
+    let state: std.sync.Mutex<VirtualTailnet> = std.sync.Mutex.new(initial)
+    fn tick(mut jobs: Vec<RadioJob>, mut w: Workspace, now: u64) {
+        state.with { mut sim => virtual_tailnet_turn(mut sim, mut w, now) }
+    }
+}
+
+@derive(Copy)
+priv struct VirtualTailnet {
+    priv state: tailcontrol.State = .Running
+    priv access: tailcontrol.Access = .Off
+    priv removed: bool = false
+}
+
+priv fn virtual_tailnet(scenario: str) -> VirtualTailnet {
+    match scenario {
+        "approval" => VirtualTailnet { state: .ApprovalRequired },
+        "stopped" => VirtualTailnet { state: .Stopped },
+        "connecting" => VirtualTailnet { state: .Connecting },
+        "refreshing" => VirtualTailnet { state: .Refreshing },
+        "expired" => VirtualTailnet { state: .Expired },
+        "unavailable" => VirtualTailnet { state: .Unavailable },
+        "ready" => VirtualTailnet { access: .Ready },
+        "warning" => VirtualTailnet { access: .Warning },
+        "removed" => VirtualTailnet { removed: true },
+        _ => VirtualTailnet {},
+    }
+}
+
+priv const DEMO_NAME: str = "desktop.demo.ts.net"
+
+priv fn virtual_report(sim: VirtualTailnet) -> tailcontrol.Report {
+    let map = meshapi.Status { local: meshapi.Peer { name: DEMO_NAME, ip: "100.64.0.1" } }
+    if !sim.removed {
+        map.peers.push(meshapi.Peer { name: "tower.demo.ts.net", ip: "100.64.0.2", presence: .Online })
+    }
+    map.peers.push(meshapi.Peer { name: "air.demo.ts.net", ip: "100.64.0.3", presence: .Offline })
+    let remote = tailcontrol.Remote { state: sim.access, port: 443, expiry: "2030-05-01" }
+    provide { meshapi.FixedNetwork(map), tailcontrol.FixedControl(sim.state), tailcontrol.FixedRemote(.Some(remote)) } {
+        tailcontrol.refresh()
+    }
+}
+
+priv fn virtual_tailnet_turn(mut sim: VirtualTailnet, mut w: Workspace, now: u64) {
+    if w.status.radios.pending is .Some(r) && radio_control(r.op) == .Tailnet {
+        let op = r.op
+        match op {
+            .TailStart => sim.state = .Running,
+            .TailStop => sim.state = .Stopped,
+            .RemoteOn if r.id == DEMO_NAME => sim.access = .Ready,
+            .RemoteOff => sim.access = .Off,
+            _ => (),
+        }
+        w.status.radios.pending = .None
+        update_radio(mut w, op, "", true, now)
+    }
+    if w.launcher.control != .Tailnet || now < w.status.radios.tail_due { return }
+    w.status.radios.tail_due = now + 2_000_000_000
+    let status = tail_view(virtual_report(sim))
+    if w.status.radios.tail != status {
+        w.status.radios.tail = move status
+        refresh_controls(mut w)
+    }
+}

@@ -1,1 +1,28 @@
-Package { name: "blood_tailnet", entry: "blood_tailnet.main", src: ".", ffi: Ffi {} }
+Package {
+    name: "blood_tailnet"
+    entry: "blood_tailnet.main"
+    src: "."
+    deps: [
+        Dep { name: "tailcontrol", caps: [] }
+        Dep { name: "rex_tailnet", caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true }
+        Dep {
+            name: "meshapi"
+            source: .Git {
+                url: "https://github.com/zaneenders/blood-wireguard.git"
+                rev: "f4d6e7fffa36307b1a4280307881fa1736f73fe0"
+                path: "pkg/meshapi"
+            }
+            caps: []
+        }
+        Dep {
+            name: "meshlocal"
+            source: .Git {
+                url: "https://github.com/zaneenders/blood-wireguard.git"
+                rev: "f4d6e7fffa36307b1a4280307881fa1736f73fe0"
+                path: "pkg/meshlocal"
+            }
+            caps: [.Clock], allow_ffi: true
+        }
+    ]
+    ffi: Ffi {}
+}

@@ -3,7 +3,7 @@ Workspace {
     members: [
         "compositor", "graphics", "linuxvt", "linuxvt/input", "login",
         "platform/console", "platform/kitty", "platform/kitty/policy", "platform/pty", "platform/simulator",
-        "rex/app", "rex/tests", "shell", "shell/tools", "tailnet", "wayland"
+        "platform/tailnet", "rex/app", "rex/tailnet", "rex/tailnet/https", "rex/tests", "shell", "shell/tools", "tailnet", "wayland"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

@@ -4,8 +4,8 @@ set -eu
 umask 077
 run="$XDG_RUNTIME_DIR/blood-rex"
 state="$HOME/.local/state/blood-os/tailnet"
-read -r kind address _ < "$run/owners"
-[[ $kind == local && $address =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+read -r address _ < <(./btail local "$run/node.sock")
+[[ $address =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
 ./blood-tailnet bridge "$run" "$address" &
 adapter=$!
 for ((i=0; i<100; i++)); do

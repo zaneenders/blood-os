@@ -7,78 +7,63 @@ priv struct TailPeer { priv name: str, priv ip: str, priv state: str }
 priv struct TailStatus {
     priv detail: str = "Checking tailnet…", priv op: RadioOp = .Idle,
     priv peers: Vec<TailPeer> = [],
-    priv host: str = "", priv remote: str = "", priv port: str = "", priv expiry: str = "",
+    priv host: str = "", priv remote: Option<tailcontrol.Remote> = .None,
 }
 
-// The helper has a fixed invocation. Peer fields are display text only.
-priv fn tail_status(raw: str) -> TailStatus {
-    let unavailable = TailStatus { detail: "Tailnet service unavailable" }
-    match raw.trim() {
-        "conflict" => return TailStatus { detail: "Stock Tailscale is running" },
-        "stopped" => return TailStatus { detail: "Disconnected", op: .TailStart },
-        "failed" => return TailStatus { detail: "Check enrollment and service logs", op: .TailStart },
-        "connecting" => return TailStatus { detail: "Connecting…", op: .TailStop },
-        "stopping" => return TailStatus { detail: "Disconnecting…" },
-        "refreshing" => return TailStatus { detail: "Waiting for the network map", op: .TailStop },
-        _ => (),
+priv fn tail_status(raw: str) -> TailStatus { tail_view(tailcontrol.parse(raw)) }
+
+priv fn tail_view(report: tailcontrol.Report) -> TailStatus {
+    match report {
+        .Inactive(state) => match state {
+            .Conflict => TailStatus { detail: "Stock Tailscale is running" },
+            .Stopped => TailStatus { detail: "Disconnected", op: .TailStart },
+            .Failed => TailStatus { detail: "Check enrollment and service logs", op: .TailStart },
+            .ApprovalRequired => TailStatus { detail: "Device approval required. Run btail login.", op: .TailStart },
+            .Expired => TailStatus { detail: "Tailnet identity expired", op: .TailStop },
+            .Connecting => TailStatus { detail: "Connecting…", op: .TailStop },
+            .Stopping => TailStatus { detail: "Disconnecting…" },
+            .Refreshing => TailStatus { detail: "Waiting for the network map", op: .TailStop },
+            .Unavailable | .Running => TailStatus { detail: "Tailnet service unavailable" },
+        }
+        .Connected { network, remote } => {
+            let result = TailStatus { op: .TailStop, host: network.local.name.clone(), remote: remote.clone() }
+            let online = 0u64
+            for peer in network.peers {
+                let state = match peer.presence {
+                    .Online => { online += 1; "Online" }
+                    .Offline => "Offline"
+                    .Unknown => "Unknown"
+                }
+                let name = radio_label(peer.name.split(".")[0])
+                result.peers.push(TailPeer { name, ip: peer.ip.clone(), state })
+            }
+            result.detail = "${network.local.ip}  ·  $online/${result.peers.len()} online"
+            result
+        }
     }
-    let result = TailStatus { op: .TailStop }
-    let lines = raw.trim().split("\n")
-    if lines.len() > 4098 { return unavailable }
-    let online = 0u64
-    let own = ""
-    for i in 0..lines.len() {
-        let parts = lines[i].split("\t")
-        if i > 0 && i+1 == lines.len() && parts.len() == 4 && parts[0] == "remote" {
-            if parts[2] != "443" && parts[2] != "8443" { return unavailable }
-            result.remote = parts[1].clone()
-            result.port = parts[2].clone()
-            result.expiry = radio_label(parts[3])
-            continue
-        }
-        if parts.len() != 3 || (try std.sys.IpAddr.parse(parts[1])).is_err() { return unavailable }
-        if i == 0 {
-            if parts[0] != "local" { return unavailable }
-            own = parts[1].clone()
-            result.host = parts[2].clone()
-            continue
-        }
-        let state = match parts[0] {
-            "online" => { online += 1; "Online" }
-            "offline" => "Offline"
-            "unknown" => "Unknown"
-            _ => return unavailable
-        }
-        let name = radio_label(parts[2].split(".")[0])
-        result.peers.push(TailPeer { name, ip: parts[1].clone(), state })
-    }
-    if own.is_empty() { return unavailable }
-    let count = result.peers.len()
-    result.detail = "$own  ·  $online/$count online"
-    result
 }
 
 priv fn tail_items(status: TailStatus) -> Vec<LaunchItem> {
     if status.op == .Idle { return [LaunchItem { action: .Radio(.Idle), name: "Check again" }] }
     let items: Vec<LaunchItem> = [LaunchItem { action: .Radio(status.op),
         name: if status.op == .TailStart { "Connect tailnet" } else { "Disconnect tailnet" } }]
-    if !status.remote.is_empty() {
+    if status.remote is .Some(remote) {
         let host = status.host
-        let state = match status.remote {
-            "ready" => "HTTPS", "warning" => "Check renewal", "pending" => "Requesting certificate…",
-            "http" => "HTTP over WireGuard", "renamed" => "Name changed", "failed" => "Check HTTPS",
-            "off" => "Off", _ => "Unavailable",
+        let state = match remote.state {
+            .Ready => "HTTPS", .Warning => "Check renewal", .Pending => "Requesting certificate…",
+            .Http => "HTTP over WireGuard", .Renamed => "Name changed", .Failed => "Check HTTPS",
+            .Off => "Off",
         }
         items.push(LaunchItem { action: .Info, name: "Remote Access", detail: state })
-        if status.remote == "ready" || status.remote == "warning" {
-            let url = if status.port == "443" { "https://$host" } else { "https://$host:8443" }
+        if remote.state == .Ready || remote.state == .Warning {
+            let url = if remote.port == 443 { "https://$host" } else { "https://$host:8443" }
             items.push(LaunchItem { action: .Info, name: url })
-            items.push(LaunchItem { action: .Info, name: "Certificate expires", detail: status.expiry.clone() })
+            items.push(LaunchItem { action: .Info, name: "Certificate expires", detail: radio_label(remote.expiry) })
         }
-        if status.remote != "ready" && status.remote != "pending" {
+        if remote.state != .Ready && remote.state != .Pending {
             items.push(LaunchItem { action: .Radio(.RemoteOn), name: "Enable Rex HTTPS", terms: host.clone() })
         }
-        if status.remote != "off" {
+        if remote.state != .Off {
             items.push(LaunchItem { action: .Radio(.RemoteOff), name: "Turn off Remote Access" })
         }
     }

@@ -1,8 +1,12 @@
 /// Linux-only Rex bridge. No public listener. Each direction buffers at
 /// most one read, and level-triggered polling applies backpressure.
-namespace blood_tailnet
+namespace rex_tailnet
 
-priv struct Config { priv dir: str, priv local: str, priv account: LocalOwner, priv startup: str = "" }
+priv struct Config {
+    priv pin: meshapi.Device
+    priv cache: str = ""
+    priv startup: bool = false
+}
 
 priv linear struct Channel {
     priv id: u64
@@ -46,40 +50,50 @@ priv fn online(local: str) -> bool needs { std.os.Libc } {
 
 // Rex queries its own device before binding the Serve socket. Only this
 // one request may use the saved local row while the tunnel is starting.
-priv fn startup_status(cfg: Config, path: str, now: u64) -> str {
-    if path != "/localapi/v0/status?peers=false" || cfg.startup.is_empty() { return "" }
-    lookup(cfg.startup, cfg.account, cfg.local, path, now)
-}
-
-priv fn answer(fd: std.os.Fd, mut cfg: Config, header: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
-    let words = header.split("\r\n")[0].split(" ")
-    let body = ""
-    if words.len() == 3 && words[0] == "GET" && (words[2] == "HTTP/1.1" || words[2] == "HTTP/1.0") {
-        let rows = std.sys.Fs.read_text("${cfg.dir}/owners") ?? ""
-        let now = std.sys.Clock.wall().ns.to_u64()
-        if !rows.is_empty() {
-            cfg.startup = ""
-            if online(cfg.local) { body = lookup(rows, cfg.account, cfg.local, words[1], now) }
-        } else { body = startup_status(cfg, words[1], now) }
+priv fn reply(mut cfg: Config, path: str, now: u64, online: bool) -> str
+    needs { meshapi.Identity, std.sys.Fs } {
+    if cfg.startup {
+        let me = meshapi.Identity.local() catch {
+            meshapi.Error.Unavailable => {
+                if path != "/localapi/v0/status?peers=false" || cfg.pin.expires <= now { return "" }
+                return meshlocal.self_status(cfg.pin)
+            }
+            meshapi.Error.Denied | meshapi.Error.Invalid | meshapi.Error.Expired => {
+                cfg.startup = false
+                return ""
+            }
+        }
+        cfg.startup = false
+        if !pinned(me, cfg.pin) { return "" }
+        if !cfg.cache.is_empty() {
+            std.sys.Fs.write_atomic(cfg.cache, meshlocal.local_record(me)) ?? return ""
+        }
     }
-    let status = if body.is_empty() { "403 Forbidden" } else { "200 OK" }
-    let out = std.bytes.Bytes.new()
-    out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
-    let _ = try std.os.send_all(fd, out.view_of())
+    if !online { return "" }
+    provide { OwnerIdentity(cfg.pin) } { meshlocal.localapi(path) ?? "" }
 }
 
-priv fn dial(mut c: Channel, cfg: Config, target: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+priv fn answer(fd: std.os.Fd, mut cfg: Config, header: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, meshapi.Identity } fails { std.os.Errno } {
+    let path = meshlocal.request_path(header)
+    let live = online(cfg.pin.ip)
+    let body = reply(mut cfg, path, std.sys.Clock.wall().ns.to_u64(), live)
+    let out = meshlocal.response(body)
+    std.os.send_all(fd, out.view_of())?
+}
+
+priv fn dial(mut c: Channel, cfg: Config, target: str) needs { std.os.Libc, meshapi.Network } fails { std.os.Errno } {
     let invalid = std.os.Errno { code: std.os.EINVAL }
-    let status = std.sys.Fs.read_text("${cfg.dir}/status") ?? fail invalid
-    if !mapped(status, cfg.local, target) { fail invalid }
+    let status = meshapi.Network.status() ?? fail invalid
+    if !mapped(status, cfg.pin.ip, target) { fail invalid }
     let addr = std.sys.SocketAddr.parse(target) ?? fail invalid
     let fd = std.os.from_raw(std.os.socket_stream()?)
     errdefer std.os.close_quiet(move fd)
-    let index = interface_index(fd, cfg.local)?
+    let index = interface_index(fd, cfg.pin.ip)?
     let raw = fd.borrow().raw_fd()
     // SO_BINDTOIFINDEX prevents fallback to a regular LAN route.
     let _ = std.os.Libc.setsockopt(raw, 1, 62, std.os.SockOpt { value: index }, 4)?
-    std.os.bind(fd, std.sys.SocketAddr.parse_ip(cfg.local, 0) ?? fail invalid)?
+    std.os.bind(fd, std.sys.SocketAddr.parse_ip(cfg.pin.ip, 0) ?? fail invalid)?
     std.os.fcntl_nonblocking(raw, true)?
     let (sa, len) = std.os.sockaddr_encode(addr)
     let _ = std.os.Libc.connect(raw, sa, len) catch {
@@ -117,7 +131,7 @@ priv fn flush(fd: std.os.Fd, mut queue: std.bytes.Bytes) needs { std.os.Libc } f
 }
 
 priv fn advance(mut c: Channel, mut cfg: Config, ev: std.sys.PollEvent) -> bool
-    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, meshapi.Network, meshapi.Identity } fails { std.os.Errno } {
     let client = ev.token.raw == c.id
     if ev.error { return false }
     let .Some(remote) = c.remote else {
@@ -125,7 +139,7 @@ priv fn advance(mut c: Channel, mut cfg: Config, ev: std.sys.PollEvent) -> bool
         if c.api {
             if c.tx.len() > 16384 { return false }
             if std.bytes.find(c.tx.view_of(), 0, c.tx.len(), b"\r\n\r\n") == c.tx.len() { return true }
-            answer(c.client, mut cfg, c.tx.to_str() ?? "")
+            answer(c.client, mut cfg, c.tx.to_str() ?? "")?
             return false
         }
         let end = std.bytes.find_byte(c.tx.view_of(), 0, c.tx.len(), '\n')
@@ -196,20 +210,22 @@ priv fn listen(mut poll: std.sys.Poller, path: str, id: u64) -> std.os.Fd
     move fd
 }
 
-priv fn bridge(dir: str, local: str, cache: str = "")
-    needs { std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
-    let rows = std.sys.Fs.read_text("$dir/owners") ?? ""
-    let startup = ""
-    if rows.is_empty() && !cache.is_empty() {
-        let saved = std.sys.Fs.read_text(cache) ?? ""
-        if saved.is_empty() { fail std.sys.io(.Invalid, cache) }
-        startup = saved.split("\n")[0].clone()
-        rows = startup.clone()
+pub fn bridge(dir: str, local: str, cache: str = "")
+    needs { std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, meshapi.Network, meshapi.Identity }
+    fails { std.os.Errno, std.sys.IoError } {
+    let startup = false
+    let pin = meshapi.Identity.local() catch {
+        meshapi.Error.Unavailable => {
+            if cache.is_empty() { fail std.sys.io(.NotFound, "node socket") }
+            startup = true
+            let saved = std.sys.Fs.read_text(cache) ?? fail std.sys.io(.Invalid, cache)
+            meshlocal.parse_local(saved, std.sys.Clock.wall().ns.to_u64()) ?? fail std.sys.io(.Invalid, cache)
+        }
+        _ => fail std.sys.io(.Invalid, "Blood Rex local identity")
     }
-    let .Some(account) = local_owner(rows, local, std.sys.Clock.wall().ns.to_u64()) else {
-        fail std.sys.io(.Invalid, "Blood Rex local identity")
-    }
-    let cfg = Config { dir: dir.clone(), local: local.clone(), account: move account, startup }
+    if !local.is_empty() && local != pin.ip { fail std.sys.io(.Invalid, "Blood Rex local address") }
+    if !startup && !cache.is_empty() { std.sys.Fs.write_atomic(cache, meshlocal.local_record(pin))? }
+    let cfg = Config { pin: move pin, cache: cache.clone(), startup }
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
     let api = listen(mut poll, "$dir/api.sock", 0)?

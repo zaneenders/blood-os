@@ -1,0 +1,57 @@
+/// Keep the line-oriented blood-tailnet CLI compatible with existing panels.
+namespace tailcontrol
+
+pub fn Remote.text(r: Remote) -> str {
+    let name = match r.state {
+        .Ready => "ready", .Pending => "pending", .Off => "off", .Failed => "failed",
+        .Http => "http", .Warning => "warning", .Renamed => "renamed",
+    }
+    "remote\t$name\t${r.port}\t${r.expiry}\n"
+}
+
+pub fn parse_remote(raw: str) -> Remote fails { Error } {
+    let parts = raw.trim().split("\t")
+    if parts.len() != 4 || parts[0] != "remote" || parts[3].contains("\n") || parts[3].contains("\r") { fail .Invalid }
+    let port: u16 = match parts[2] { "443" => 443, "8443" => 8443, _ => fail .Invalid }
+    let state: Access = match parts[1] {
+        "ready" => .Ready, "pending" => .Pending, "off" => .Off, "failed" => .Failed,
+        "http" => .Http, "warning" => .Warning, "renamed" => .Renamed, _ => fail .Invalid,
+    }
+    Remote { state, port, expiry: parts[3].clone() }
+}
+
+pub fn Report.text(r: Report) -> str {
+    match r {
+        .Inactive(state) => match state {
+            .Conflict => "conflict\n", .Stopped => "stopped\n", .Failed => "failed\n",
+            .ApprovalRequired => "approval\n", .Expired => "expired\n",
+            .Connecting => "connecting\n", .Stopping => "stopping\n", .Refreshing => "refreshing\n",
+            .Unavailable | .Running => "unavailable\n",
+        }
+        .Connected { network, remote } => {
+            let out = network.text()
+            if remote is .Some(access) { out.push(access.text()) }
+            out
+        }
+    }
+}
+
+pub fn parse(raw: str) -> Report {
+    let unavailable = Report.Inactive(.Unavailable)
+    if raw.len() > 2097152 { return unavailable }
+    let body = raw.trim()
+    match body {
+        "conflict" => return .Inactive(.Conflict), "stopped" => return .Inactive(.Stopped),
+        "failed" => return .Inactive(.Failed), "connecting" => return .Inactive(.Connecting),
+        "approval" => return .Inactive(.ApprovalRequired), "expired" => return .Inactive(.Expired),
+        "stopping" => return .Inactive(.Stopping), "refreshing" => return .Inactive(.Refreshing),
+        _ => (),
+    }
+    let end = body.find("\nremote\t") ?? body.len()
+    let network = meshapi.parse_status(body[0..end]) ?? return unavailable
+    let remote: Option<Remote> = .None
+    if end < body.len() {
+        remote = .Some(parse_remote(body[end+1..body.len()]) ?? return unavailable)
+    }
+    .Connected { network: move network, remote }
+}

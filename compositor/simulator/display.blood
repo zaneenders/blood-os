@@ -45,7 +45,11 @@ pub fn desktop.simulator.main() -> u8 {
     provide { DesktopHost, std.Unsafe, std.mem.Arena } {
         provide { linuxvt.Simulated } {
             provide { linuxvt.Driver } {
-                provide { console.VirtualPointer, KeyboardDriver, VirtualScreen } { start_desktop(.Disabled) }
+                let scenario = std.sys.Env.var("BLOOD_OS_TEST_TAILNET") ?? ""
+                let initial = virtual_tailnet(scenario)
+                provide { console.VirtualPointer, KeyboardDriver, VirtualScreen, VirtualRadios(initial) } {
+                    start_desktop()
+                }
             }
         }
     }

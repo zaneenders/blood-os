@@ -1,0 +1,61 @@
+/// Operations on the OS service and the independently managed Rex listener.
+/// Only the helper wires host layers. The UI consumes the typed result.
+namespace tailcontrol
+
+@derive(Copy, Eq, Show)
+pub enum Error { Unavailable, Invalid, Failed }
+
+@derive(Copy, Eq)
+pub enum State { Unavailable, Conflict, Stopped, Failed, ApprovalRequired, Expired, Connecting, Stopping, Refreshing, Running }
+
+@derive(Copy, Eq)
+pub enum Access { Off, Http, Pending, Ready, Warning, Renamed, Failed }
+
+@derive(Eq)
+pub struct Remote {
+    pub state: Access
+    pub port: u16 = 8443
+    pub expiry: str = "-"
+}
+
+@derive(Eq)
+pub enum Report {
+    Inactive(State)
+    Connected { network: meshapi.Status, remote: Option<Remote> }
+}
+
+pub service TailnetControl {
+    fn state() -> State fails { Error };
+    fn start() fails { Error };
+    fn stop() fails { Error };
+}
+
+pub service RemoteAccess {
+    fn status() -> Option<Remote> fails { Error };
+    fn enable(name: str, accept_terms: bool) fails { Error };
+    fn disable() fails { Error };
+}
+
+pub fn refresh() -> Report needs { meshapi.Network, TailnetControl, RemoteAccess } {
+    let state = TailnetControl.state() ?? .Unavailable
+    if state != .Running { return .Inactive(state) }
+    let map = meshapi.Network.status() catch {
+        meshapi.Error.Expired => return .Inactive(.Expired)
+        meshapi.Error.Unavailable => return .Inactive(.Refreshing)
+        meshapi.Error.Invalid | meshapi.Error.Denied => return .Inactive(.Unavailable)
+    }
+    let remote = RemoteAccess.status() ?? .None
+    .Connected { network: move map, remote }
+}
+
+pub layer FixedControl(value: State): TailnetControl {
+    fn state() -> State { value }
+    fn start() fails { Error } { fail .Unavailable }
+    fn stop() fails { Error } { fail .Unavailable }
+}
+
+pub layer FixedRemote(value: Option<Remote>): RemoteAccess {
+    fn status() -> Option<Remote> { value.clone() }
+    fn enable(name: str, accept_terms: bool) fails { Error } { fail .Unavailable }
+    fn disable() fails { Error } { fail .Unavailable }
+}

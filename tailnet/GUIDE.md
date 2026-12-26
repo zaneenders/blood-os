@@ -2,6 +2,35 @@
 
 **Experimental.** Keep an independent way back in. Choose one service per identity. The private Rex service owns a separate network namespace and can run beside stock Tailscale. The system-wide service skips startup when it sees `tailscale0`. Disconnecting either service can interrupt remote shells.
 
+## Service boundaries
+
+The upstream `btail` process owns enrollment, the authenticated map, WireGuard,
+MagicDNS and certificate issuance. Blood OS owns service lifetime, the network
+namespace, firewall, per-link resolver configuration and user consent. The
+[Rex adapter](../rex/tailnet/) owns the remote terminal policy, the two
+permitted dial ports and the [TLS listener](../rex/tailnet/https/).
+
+| Consumer | Blood services and layers |
+| --- | --- |
+| Desktop | The [panel](../compositor/tailnet.blood) displays a typed [report](../platform/tailnet/report.blood). The native radio loop runs the helper asynchronously. |
+| Helper | `SystemTailnet` implements `TailnetControl`. `RexRemote` implements `RemoteAccess`. The helper gets `meshapi.Network` from a public status file or the private node socket. |
+| Rex | `meshlocal.SocketIdentity` returns the local and remote devices from one map. `OwnerIdentity` checks the pinned local account and device and filters out other owners before the LocalAPI response is encoded. |
+| Simulator | `VirtualRadios` uses fixed network, control and remote-access layers. The simulator does not run host control commands. |
+
+The panel sends `desktop-status`, `desktop-start` and `desktop-stop` to
+`blood-tailnet`. The helper selects the system tunnel for a migrated host,
+the private user service for a private installation and the standalone system
+tunnel otherwise. Only a migrated host reports the Rex HTTPS controls.
+
+The standalone system service requests `--magic-dns --status /run/blood-tailnet`.
+Its group-readable status contains addresses, names and presence only. Migrated
+host and private Rex installations use `--api` to create a same-user, mode
+0600 node socket. The private namespace needs no status file. The node socket
+can identify devices belonging to other accounts. Keep it private. Rex uses
+the policy-filtered `api.sock` for LocalAPI and the separate `dial.sock`
+for outbound connections. Never substitute `node.sock` for Rex's authenticated
+Serve socket or personal CLI socket.
+
 ## Private Rex service
 
 Build and enroll as described below. Install Rex at `~/.local/bin/rex` with support for `tailnet://` and `--tailscaled-socket`. The user service requires Linux user namespaces, TUN, systemd's resolved stub, Bash, util-linux, iproute2, and slirp4netns. The native Blood helper authenticates Rex requests and relays TCP streams over blood0.
@@ -23,15 +52,14 @@ New Blood OS and Blood Rex instances prefer `$XDG_RUNTIME_DIR/blood-rex/server.s
 
 Use `blood-rex --list --socket "$XDG_RUNTIME_DIR/rex/server.sock"` to inspect the original server. To roll back, run `systemctl --user disable --now blood-rex` from an independent terminal, then reopen Blood Rex. Remove the user unit and run `systemctl --user daemon-reload` before switching to system-wide installation. Retain the enrolled identity. Changes to installed binaries take effect on the next service restart.
 
-Run `blood test blood_tailnet` for access and destination checks. Run `tailnet/test-rex.sh` to exercise a real Rex server in an isolated network with synthetic devices. For a live outbound check set `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_REX_LIVE_URL=https://PEER_FQDN` when running `blood test blood_rex -k 'live Blood Rex'`.
+Run `blood test rex_tailnet blood_tailnet tailcontrol bserve` for access and destination checks. Run `tailnet/test-rex.sh` to exercise a real Rex server in an isolated network with synthetic devices. For a live outbound check set `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_REX_LIVE_URL=https://PEER_FQDN` when running `blood test blood_rex -k 'live Blood Rex'`.
 
 ## Build and enroll once
 
-Install the [Blood OS build dependencies](../GUIDE.md#build-and-verify), systemd 254 or newer, systemd-resolved and polkit. You also need a Linux TUN device. The [WireGuard workspace](wireguard/workspace.blood) has a [separate lockfile](wireguard/package.lock) so the mesh and tailnet packages can use their own TLS dependency. Fetch both sets of dependencies from the project root as the desktop user.
+Install the [Blood OS build dependencies](../GUIDE.md#build-and-verify), systemd 254 or newer, systemd-resolved and polkit. You also need a Linux TUN device. Install OpenSSL and libevent development files with TLS support for the HTTPS listener. Run the build from the project root as the desktop user. The build reads the WireGuard commit from the workspace lock, archives it from `../blood-wireguard` or `BLOOD_WIREGUARD_SRC` when available, and fetches the exact commit from Git otherwise. It builds the CLI in a temporary directory with its own TLS lock. Uncommitted edits in the sibling checkout do not enter the build.
 
 ```sh
 blood pkg fetch
-(cd tailnet/wireguard && blood pkg fetch)
 tailnet/build.sh
 blood build --release desktop.main -o bin/blood-os
 umask 077
@@ -82,7 +110,9 @@ For a running hosted service in its own environment, run `blood-tailnet soak PEE
 
 For a host already migrated using the [host cutover](cutover/GUIDE.md), run `tailnet/build.sh` and `tailnet/upgrade-host.sh` as the desktop user. The latter requests sudo to update the protected system binaries and retains the prior versions in `/usr/local/lib/blood-rex-host/previous`. Reboot when you have console access and have saved your terminal work. Reconnect the Mac and run `tailnet/cutover/verify.sh PEER`.
 
-The pinned client supports the enrollment and desktop service commands shown above. Use the upstream CLI for the custom control server fixture. To update the pin, review both Git revisions in `tailnet/wireguard/client/package.blood`, then run `blood pkg lock` and `blood test` inside `tailnet/wireguard`. Keep the manifest and lock together.
+Upgrade the helper, CLI, launch scripts and unit together. For a host still using `--desktop`, the upgrade script preserves the existing unit settings, saves a copy of the unit and replaces its managed launch command. It leaves custom commands alone. Activate the new socket before switching to a single Rex server. For an existing private installation, rebuild and rerun `tailnet/install-rex.sh`, then restart the user unit from an independent terminal after saving work. A standalone system installation uses `tailnet/install.sh`.
+
+The same `bin/btail` handles login, the tunnel, local queries and certificates. To change the dependency, update the `meshapi` and `meshlocal` revisions together in the package manifests, then run `blood pkg lock`, `tailnet/build.sh` and the tests below. Publish the pinned WireGuard commit before building from an empty cache on another machine.
 
 ### Remote Access on a migrated host
 
@@ -108,7 +138,7 @@ Local certificate files remain private on disk. Disabling access does not revoke
 #### One Rex server on an HTTPS-only host
 
 On an already migrated HTTPS-only host with the personal Rex service and
-socket enabled, build `blood build --release blood_tailnet.main -o bin/blood-tailnet`
+socket enabled, build with `tailnet/build.sh`
 and run `bash tailnet/cutover/install-one-rex.sh`. Save work on
 both servers before rebooting. The desktop and CLI keep the personal server's
 state and host ID. The previous remote store stays on disk separately.
@@ -119,7 +149,7 @@ The Blood service supplies identity and dialing. Its local socket is an alias
 for the personal socket. HTTPS uses the separate authenticated Serve listener.
 At boot, the bridge can answer Rex's initial device status query using the
 unexpired local device row saved in `~/.local/state/blood-os/tailnet/rex-local`.
-No peer rows are saved. Remote access requires a live interface and owner map.
+No peer rows are saved. Remote access requires a live interface and an authenticated lookup on the node socket.
 During startup the desktop checks `$XDG_RUNTIME_DIR/rex/starting` and keeps
 processing input until systemd receives the server's ready notification.
 
@@ -144,15 +174,18 @@ the source device against the node owner and fresh network map.
 
 #### Building and testing
 
-Until a released dependency contains the certificate command, build with
-the matching blood-wireguard checkout at `../blood-wireguard` or set
-`BLOOD_WIREGUARD_SRC` to its path. `tailnet/build.sh` builds a separate
-`bin/btail-cert` and `bin/bserve` alongside the pinned tunnel. Build with a C
-compiler, OpenSSL and libevent with TLS support. The certificate client uses
-/usr/bin/openssl and /usr/bin/curl. Set `BSERVE` and `BTAIL_CERT` to override
-the executable paths. The host installer stages both tools without requesting
-a certificate. The first renewal check imports a valid existing server.pem
-into the private native directory and checks it before requesting a new order.
+Build the listener with a C compiler, OpenSSL and libevent with TLS support.
+The certificate client uses /usr/bin/openssl and /usr/bin/curl. The installer
+accepts `BSERVE` and `BTAIL` to override the executable paths. It stages the
+tools without requesting a certificate. The first renewal check imports a
+valid existing server.pem into the private native directory and checks it
+before requesting a new order.
+
+The listener binds to the tunnel address and interface on TCP 8443. A host
+can redirect port 443 to it. It accepts only the Rex control and data
+WebSocket routes and rebuilds the forwarding headers. Restart the listener
+after changing the node address, login, hostname or certificate. The Rex
+backend always verifies the actual source address through its own LocalAPI.
 
 The timer checks twice daily. The client handles the DNS proof using the
 existing identity. Keys and ACME state stay under
@@ -164,3 +197,12 @@ for failures. Keep service logs private.
 Run `tailnet/https/test-cert.sh` and `tailnet/https/test-remote.sh` for
 isolated workflow checks. Run `BSERVE=bin/bserve bash tailnet/test-rex.sh`
 to exercise HTTPS with synthetic peers and check that port 7297 stays closed.
+
+## Testing the desktop without a tunnel
+
+Run `blood test desktop -k tailnet` to exercise the actual controls with
+synthetic services. The private `desktop.simulator.main` program reads
+`BLOOD_OS_TEST_TAILNET` at startup. The default is a connected node with
+two peers. The other scenarios are `stopped`, `approval`, `connecting`,
+`refreshing`, `expired`, `unavailable`, `removed`, `ready` and `warning`.
+A simulated confirmation changes only the simulator's in-memory state.
